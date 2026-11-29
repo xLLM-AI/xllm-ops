@@ -1,21 +1,26 @@
 /**
- * CrossAttention kernel 主体：AIC（QK / PV）与 AIV（softmax / 归一化）。
+ * CrossAttention kernel body: AIC (QK / PV) and AIV (softmax / normalization).
  *
- * M2 形态：CV 直通，S / P / PV 全部不走 GM staging。
- *   QK：cube 结果留在 L0C，直接 Fixpipe 进两个 AIV sub 各自的 UB（S 环）
- *   softmax：AIV 用 RegBase（__VEC_SCOPE__ + RegTensor）在 UB 里做 online 折叠
- *            （gm=max(gm,块最大)，dm=exp(gm_old-gm_new)，P=exp(s*scale-gm)），
- *            P 直接 UB -> L1 的 A1 环槽（CopyUbufToCbuf，行主序转 NZ 分形）
- *   PV：cube 从 L1 的 A1 环槽直接 LoadData 到 L0A；每拍的 PV 单独出 L0C，
- *       逐拍 Fixpipe 进两个 sub 的 UB（PV 环），AIV 隔拍合并
- *       O_run = O_run * dm + PV；任务末 out = O_run / lsum 写回 GM
- * beat 流水（每个 KV tile 一个 beat）：
- *   AIC 按 CA_S_RING 分块预发射 QK，再逐拍 PV（P_READY 驱动）+ PV Fixpipe（PV_READY 驱动）
- *   AIV 逐拍 softmax，P 环 CA_P_RING 深，靠 P_FREE 回收 L1 槽；
- *   PV 环 CA_PV_RING 深，靠 PV_FREE 回收 UB 槽
- * 数值口径：online softmax（对齐 A3 / FlashAttention 的 running-max 合并）——
- *   每行维护运行最大 gm 与行和 lsum，逐拍 lsum = lsum * dm + 本拍行和；
- *   O_run 逐拍 O_run = O_run * dm + PV。exp 自变量恒 <= 0，无上钳截断误差。
+ * M2 shape: CV direct path -- S / P / PV never go through GM staging.
+ *   QK: the cube result stays in L0C and is Fixpiped straight into each of the two
+ *       AIV sub UBs (S ring).
+ *   softmax: AIV uses RegBase (__VEC_SCOPE__ + RegTensor) to fold the online
+ *            scheme inside UB (gm = max(gm, block max), dm = exp(gm_old - gm_new),
+ *            P = exp(s * scale - gm)); P goes UB -> L1 A1 ring slot directly
+ *            (CopyUbufToCbuf, row-major to NZ fractal).
+ *   PV: the cube LoadDatas P from the L1 A1 ring slot into L0A directly; each
+ *       beat's PV leaves L0C on its own, Fixpiped per beat into both subs' UB
+ *       (PV ring), and AIV merges one beat behind: O_run = O_run * dm + PV; at
+ *       task end out = O_run / lsum is written back to GM.
+ * Beat pipeline (one beat per KV tile):
+ *   AIC issue-aheads QK by CA_S_RING blocks, then runs PV per beat (P_READY
+ *   driven) plus the PV Fixpipe (PV_READY driven).
+ *   AIV softmaxes per beat; the P ring is CA_P_RING deep with L1 slots recycled
+ *   by P_FREE; the PV ring is CA_PV_RING deep with UB slots recycled by PV_FREE.
+ * Numerics: online softmax (aligned with A3 / FlashAttention running-max
+ *   merging) -- each row keeps a running max gm and a row sum lsum, folded per
+ *   beat as lsum = lsum * dm + this-beat row sum, and O_run = O_run * dm + PV.
+ *   The exp argument is always <= 0, so there is no upper-clamp truncation error.
  */
 #ifndef CROSS_ATTN_ARCH35_FUSION_KERNEL_H
 #define CROSS_ATTN_ARCH35_FUSION_KERNEL_H
@@ -25,8 +30,8 @@
 
 namespace ca {
 
-// arch35 侧 tiling 结构定义在 Xllm 命名空间（op_kernel/arch35/cross_attention_tiling.h），
-// host tiling 序列化与 kernel 读取共用同一 128B POD 布局
+// The arch35 tiling struct lives in namespace Xllm (op_kernel/arch35/cross_attention_tiling.h);
+// host serialization and kernel reads share the same 128B POD layout
 using Xllm::CrossAttentionTilingData;
 
 using AscendC::Add;
@@ -58,39 +63,41 @@ using AscendC::SetFlag;
 using AscendC::TPosition;
 using AscendC::WaitFlag;
 
-// RegBase 命名空间：AscendC::MicroAPI 只是 AscendC::Reg 的别名，且该别名仅在
-// __NPU_ARCH__==3510 的 pass 里生效；这里直接用 Reg，host pass 也能解析类型。
+// RegBase namespace: AscendC::MicroAPI is only an alias of AscendC::Reg and the alias is
+// active solely in the __NPU_ARCH__==3510 pass; use Reg directly so the host pass can
+// parse the types too.
 namespace Mapi = AscendC::Reg;
 
-// L0C -> UB 的 Fixpipe 配置：isFixPixelMerge（第二个参数）置 true 走 UB 目的地址
+// L0C -> UB Fixpipe config: isFixPixelMerge (second parameter) = true uses the UB
+// destination-address form
 constexpr AscendC::FixpipeConfig CA_CFG_ROW_MAJOR_UB = {AscendC::CO2Layout::ROW_MAJOR, true};
 
-// RegBase 的 Cast trait：fp32 -> 16bit。fp16 用 NO_SAT（softmax 输出必然在 [0,1]），
-// bf16 用 SAT（官方 arch35 算子的口径）。
+// RegBase Cast traits: fp32 -> 16bit. fp16 uses NO_SAT (softmax output is always in
+// [0,1]); bf16 uses SAT (the official arch35 operator convention).
 constexpr Mapi::CastTrait CA_CAST_F32_TO_FP16 = {Mapi::RegLayout::ZERO, Mapi::SatMode::NO_SAT,
                                                  Mapi::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
 constexpr Mapi::CastTrait CA_CAST_F32_TO_BF16 = {Mapi::RegLayout::ZERO, Mapi::SatMode::SAT,
                                                  Mapi::MaskMergeMode::ZEROING, AscendC::RoundMode::CAST_RINT};
 
-// ---- UB 标量区内部偏移（相对 CA_UB_SCAL）----
-constexpr uint32_t CA_SCAL_RED = 0;   // 64 float：ReduceMax/Exp 的落地缓冲
-constexpr uint32_t CA_SCAL_TMP = 384; // 32 float：merge 的分母
-constexpr uint32_t CA_SCAL_MRG = 512; // 64 float：merge 的组内最大 m*
+// ---- scalar-area sub offsets (relative to CA_UB_SCAL) ----
+constexpr uint32_t CA_SCAL_RED = 0;   // 64 floats: landing buffer for ReduceMax/Exp
+constexpr uint32_t CA_SCAL_TMP = 384; // 32 floats: merge denominators
+constexpr uint32_t CA_SCAL_MRG = 512; // 64 floats: per-group maxima m* for merge
 
-// 任务描述（AIC / AIV 各自从 tiling 独立解析）
+// Task descriptor (AIC / AIV each parse it independently from tiling)
 struct CaTaskDesc {
     uint32_t batchIdx;
     uint32_t kvHeadIdx;
     uint32_t qRowTileIdx;
-    uint32_t gTileIdx;  // group 内的 head 分档下标（groupSize <= 16 时恒为 0）
+    uint32_t gTileIdx;  // head-tier index inside the group (always 0 when groupSize <= 16)
     uint32_t kvSegIdx;
-    uint32_t nQ;      // 本 tile 实际的 q 行数
-    uint32_t g;       // 本 tile 覆盖的 head 数 = min(gPerTile, groupSize - gBase)
+    uint32_t nQ;      // actual q rows in this tile
+    uint32_t g;       // heads covered by this tile = min(gPerTile, groupSize - gBase)
     uint32_t rows;    // R = nQ * g
-    uint32_t kvLoops; // beat 数
+    uint32_t kvLoops; // beat count
     uint32_t segStartBlock;
     uint32_t segValid;
-    uint64_t qHeadBase; // q 行 0、本档首个 head 的元素偏移
+    uint64_t qHeadBase; // element offset of q row 0, first head of this tier
 };
 
 __aicore__ inline void ParseTask(const __gm__ CrossAttentionTilingData* t, uint32_t taskIdx,
@@ -105,7 +112,8 @@ __aicore__ inline void ParseTask(const __gm__ CrossAttentionTilingData* t, uint3
     d.kvHeadIdx = (rowBase / t->qRowTileNum) % t->kvHeads;
     d.batchIdx = rowBase / (t->qRowTileNum * t->kvHeads);
 
-    // 本 task 只覆盖 group 内从 gBase 起的 g 个 head（groupSize <= 16 时 gBase = 0、g = groupSize）
+    // This task covers only g heads of the group starting at gBase
+    // (gBase = 0 and g = groupSize when groupSize <= 16)
     const uint32_t gBase = d.gTileIdx * t->gPerTile;
     d.g = t->groupSize - gBase;
     if (d.g > t->gPerTile) {
@@ -144,9 +152,11 @@ __aicore__ inline void ParseTask(const __gm__ CrossAttentionTilingData* t, uint3
                   t->headDim;
 }
 
-// host 的 kSeg 只能按 maxNumBlocksPerBatch（容量）决定，实际 kvLen 小的时候会多切出
-// 若干空段，而 kSeg > 1 的代价是两个全局栅栏 + 一拍 merge 往返（实测 b=1 小 kv 约 6~8 µs）。
-// 各核用同一份 lens 推出「生效段数」：实际 block 数不足一段时直接退回 kSeg==1 的收尾路径。
+// The host picks kSeg only from maxNumBlocksPerBatch (capacity), so a small actual kvLen
+// leaves extra empty segments, and kSeg > 1 costs two global barriers plus one merge
+// round-trip (measured ~6-8 us for b=1 small kv). Each core derives the "effective
+// segment count" from the same lens: when the real block count fits in one segment, fall
+// back to the kSeg==1 epilogue path.
 __aicore__ inline uint32_t CaEffSeg(const __gm__ CrossAttentionTilingData* t,
                                     const GlobalTensor<int64_t>& lensGm)
 {
@@ -173,7 +183,7 @@ __aicore__ inline uint32_t CaEffSeg(const __gm__ CrossAttentionTilingData* t,
 }
 
 // ---------------------------------------------------------------------------
-// AIC：QK / PV
+// AIC: QK / PV
 // ---------------------------------------------------------------------------
 template <typename T>
 class CrossAttentionAic {
@@ -182,7 +192,8 @@ public:
                                 __gm__ uint8_t* value, __gm__ uint8_t* blockTable, __gm__ uint8_t* actualKvLens,
                                 __gm__ uint8_t* workspace)
     {
-        // M2 不再需要 S / O 的 staging workspace；P 也走 CV 通道进 L1，workspace 里只剩 merge 槽
+        // M2 no longer needs the S / O staging workspace; P also travels the CV channel
+        // into L1, so the workspace holds only the merge slots
         tiling_ = t;
         qGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(query));
         kGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(key));
@@ -200,10 +211,12 @@ public:
     {
         PrimeBeatFlags();
 
-        // 任务链按“上一任务尾块 QK 一发出就预约下一任务的前置搬运”组织：
-        // 任务 j 的 Q 面板与 K 首窗在任务 j-1 的 PV 期间就已经在 MTE2 上跑，
-        // 任务边界的 GM 延迟不再串在 QK 链之前（原来每次切任务要等 Q + 4 个 K 面板落地）。
-        // 首个任务同样走这条路：Q / K / V 三段一起发，不再 Q 落地后才发 K。
+        // Task chain organized so that as soon as the previous task's tail QK is issued,
+        // the next task's front loads are booked: task j's Q panel and first K window are
+        // already running on MTE2 during task (j-1)'s PV, so the GM latency at task
+        // boundaries no longer serializes in front of the QK chain (previously every task
+        // switch waited for Q + 4 K panels to land). The first task takes the same path:
+        // Q / K / V are issued together instead of K waiting for Q to land.
         CaTaskDesc cur;
         uint32_t taskIdx = coreIdx_;
         bool haveCur = false;
@@ -216,7 +229,8 @@ public:
             taskIdx += tiling_->usedCoreNum;
         }
         if (haveCur) {
-            // 冷启动无任何在途计算，V 首窗可以并进前置搬运一起发（跨任务时不行：V 槽还被本任务占着）
+            // Cold start has nothing in flight, so the V first window joins the front
+            // prefetch; across tasks that is impossible (slots still held by this task)
             PrefetchFront(cur, true);
         }
         while (haveCur) {
@@ -237,9 +251,11 @@ public:
             haveCur = haveNext;
         }
 
-        // kSeg > 1：AIV 合并前需要所有核的 merge 槽都写完。SyncAll<true>（AIV-only）在本场景
-        // 不保证跨核可见，改用 AIC+AIV 全局栅栏：AIV 经本核 AIC 中转，AIC 之间再做全局同步。
-        // 实际 block 数不足一段时 effSeg_ 已退回 1，两侧都不再进这条路径。
+        // kSeg > 1: the AIV merge requires every core's merge slot to be written.
+        // SyncAll<true> (AIV-only) does not guarantee cross-core visibility here, so use
+        // the AIC+AIV global barrier: AIV relays through its own AIC, and the AICs sync
+        // globally. When the real block count fits in one segment, effSeg_ has already
+        // dropped to 1 and neither side enters this path.
         if (effSeg_ > 1u) {
             AscendC::SyncAll<false>();
         }
@@ -250,45 +266,57 @@ private:
     {
         const uint32_t loops = d.kvLoops;
         loops_ = loops;
-        // Q 面板已由上一任务尾块（或冷启动）搬进 L1，这里只等落地再切 L0A。
+        // The Q panel was already moved into L1 by the previous task's tail block (or the
+        // cold start); here only wait for the landing, then switch into L0A.
         PrepQ(d);
-        // V 的首个窗口只在任务头补：之后由 PvBeat 提前 CA_V_L1_SLOTS-1 拍滚动预取。
+        // The V first window is primed only at the task head; afterwards PvBeat rolls the
+        // prefetch CA_V_L1_SLOTS-1 beats ahead.
         if (!vHead_) {
             PrefetchVHead(d);
         }
         vHead_ = false;
-        // 滚动调度（单拍粒度，不再按 S 环块两段式）：
-        //   序言：把前一个 S 环深的 QK 全部预发射（AIV 同时做 softmax），并在每拍 QK 之后
-        //         把 +CA_S_RING 拍的 K 预取进刚被 SplitB 释放的 L1 槽。
-        //         CA_QK_LEAD（序言深度）试过 8 拍：QK 把 CUBE 的发射窗口从 PV 前面抢走，
-        //         kv=700 从 29.5 退化到 32.3 µs，故维持与 S 环同深（见设计文档 15.11）。
-        //   主体：每拍先做 PV(i)，再发 QK(i+CA_QK_LEAD)。QK 始终领先 PV 一个 S 环深，
-        //         所以 P(i+1) 早在 PV(i) 之前就已由 AIV 产出，P 的拍内预取可以跨拍连续生效，
-        //         不再像按块调度那样在每个块首拍暴露一次 P_READY。
-        //         PV 仍连续推进（QK 排在同一拍末尾），不会打断 CUBE 的 PV 链。
-        // L0B 的 K/V 面板共用一对槽，slot 由 l0Slot_ 跨 QK/PV 连续交替。
+        // Rolling schedule (single-beat granularity, no longer the two-phase S-ring-block
+        // scheme):
+        //   Prologue: issue-ahead all QK of one S-ring depth (AIV softmaxes in parallel),
+        //         and after each QK prefetch the K of beat +CA_S_RING into the L1 slot
+        //         just freed by SplitB. CA_QK_LEAD (prologue depth) was tried at 8: QK
+        //         steals the CUBE issue window from PV, kv=700 degraded 29.5 -> 32.3 us,
+        //         so it stays equal to the S-ring depth (see design doc 15.11).
+        //   Body: per beat run PV(i) first, then issue QK(i+CA_QK_LEAD). QK stays one
+        //         S-ring depth ahead of PV, so P(i+1) is produced by AIV well before
+        //         PV(i) and the within-beat P prefetch keeps working across beats -- no
+        //         more P_READY exposure at each block head as in the block-wise schedule.
+        //         PV still advances continuously (QK queues at the same beat's tail) and
+        //         does not interrupt the CUBE PV chain.
+        // L0B K/V panels share one slot pair; the slot alternates globally across QK/PV
+        // via l0Slot_.
         const uint32_t pro = (loops < CA_QK_LEAD) ? loops : CA_QK_LEAD;
         for (uint32_t j = 0; j < pro; ++j) {
             if (j >= CA_S_RING) {
-                // S 槽 j%CA_S_RING 的上一任占用者（第 j-CA_S_RING 拍）已被 AIV 读走
+                // The previous occupant of S slot j%CA_S_RING (beat j-CA_S_RING) has been
+                // read by AIV
                 WaitSFree();
             }
             QkBeat(d, j);
             NotifySReady();
-            // K 的 L1 槽在 QkBeat 的 SplitB 之后归还，这里立刻补 +CA_S_RING 拍的那一份
+            // The K L1 slot is returned after QkBeat's SplitB; refill it with beat
+            // +CA_S_RING immediately
             if (j + CA_S_RING < loops) {
                 PrefetchK(d, j + CA_S_RING);
             }
         }
         for (uint32_t i = 0; i < loops; ++i) {
-            // 尾段把下一任务的 Q 与 K 首窗压进 MTE2：此时本任务的 K 槽已全部归还，
-            // 剩下的 PV 拍覆盖这 144 KB 的 GM 时间。V 不带（槽仍被本任务尾拍占着）。
+            // In the tail stretch, push the next task's Q and first K window into MTE2:
+            // all K slots of this task are returned by now and the remaining PV beats
+            // cover this 144 KB of GM time. V is not included (its slots are still held
+            // by this task's tail PV beats).
             if (next != nullptr && i == ((loops >= 2u) ? (loops - 2u) : 0u)) {
                 PrefetchFront(*next, false);
             }
             PvBeat(d, i);
             if (i + pro < loops) {
-                // 环槽 (i+pro)%CA_S_RING 的上一任占用者（第 i+pro-CA_S_RING 拍）已被 AIV 读走
+                // The previous occupant of ring slot (i+pro)%CA_S_RING (beat
+                // i+pro-CA_S_RING) has been read by AIV
                 WaitSFree();
                 QkBeat(d, i + pro);
                 NotifySReady();
@@ -298,23 +326,27 @@ private:
             }
         }
 
-        // 信用排空：S_FREE 每拍产出一份，AIC 只在超出环深时消费，任务结束时补齐不足一个环深的部分，
-        // 保证计数跨任务守恒。（P_FREE 方向相反：AIC 是生产者，不需要消费。）
+        // Credit drain: S_FREE produces one per beat and AIC consumes only beyond ring
+        // depth, so at task end make up the shortfall of less than one ring depth to keep
+        // the count conserved across tasks. (P_FREE is opposite: AIC is the producer and
+        // never consumes.)
         const uint32_t drainS = loops < CA_S_RING ? loops : CA_S_RING;
         for (uint32_t k = 0; k < drainS; ++k) {
             WaitSFree();
         }
 
-        // PV_FREE 与 S_FREE 同构：AIV 每拍产出一份，AIC 只在超出 PV 环深时消费，
-        // 任务末补齐不足一个环深的部分，保证计数跨任务守恒（online：PV 逐拍进 UB，
-        // O_run 在 AIV 侧维护，任务末不再有 O 投递 / O_READY / O_FREE）。
+        // PV_FREE mirrors S_FREE: AIV produces one per beat, AIC consumes only beyond the
+        // PV ring depth, and the tail makes up the shortfall to keep the count conserved
+        // across tasks (online: PV enters UB per beat and O_run lives on the AIV side, so
+        // there is no O delivery / O_READY / O_FREE at task end anymore).
         const uint32_t drainPV = loops < CA_PV_RING ? loops : CA_PV_RING;
         for (uint32_t k = 0; k < drainPV; ++k) {
             WaitPvFree();
         }
     }
 
-    // ---- AIC 侧核间握手（mode 4 intra block，按 sub 分 id，见 cross_attention_common.h） ----
+    // ---- AIC cross-core handshake (mode 4 intra block, ids split per sub; see
+    // cross_attention_common.h) ----
     __aicore__ inline void NotifySReady()
     {
         CrossCoreSetFlag<4, PIPE_FIX>(CA_FLAG_S_READY);
@@ -335,8 +367,9 @@ private:
 
     __aicore__ inline void WaitPReady()
     {
-        // 默认挂在 PIPE_S（标量）上：CV 直通下这两个等待只用于“P 已写完/已读走”的
-        // 顺序，实测挂到 PIPE_MTE1 会在多拍形状上引入死锁，退回默认。
+        // Kept on the default PIPE_S (scalar): under the CV-direct path these waits only
+        // order "P written / read", and moving them to PIPE_MTE1 measured deadlocks on
+        // multi-beat shapes, so stay on the default.
         CrossCoreWaitFlag<4>(CA_FLAG_P_READY);
         CrossCoreWaitFlag<4>(CA_FLAG_P_READY + CA_FLAG_SUB_STRIDE);
     }
@@ -353,7 +386,7 @@ private:
         CrossCoreWaitFlag<4>(CA_FLAG_PV_FREE + CA_FLAG_SUB_STRIDE);
     }
 
-    // AIV 已完成对 S 环槽的读取（两个 sub 各一份信用）
+    // AIV finished reading the S ring slot (one credit per sub)
     __aicore__ inline void WaitSFree()
     {
         CrossCoreWaitFlag<4>(CA_FLAG_S_FREE);
@@ -385,12 +418,16 @@ private:
         DataCopy(b1, src[off], nd);
     }
 
-    // A 面板的 L1 布局有两种，由 rows 是否能被 CA_BLOCK_CUBE 整除决定：
-    //   interleaved（rows%16==0）：整面板当一个大 NZ 矩阵，分形序 k_block*nbCount+m_block。
-    //     Nd2Nz 的 dstNzC0Stride 取 rows（d 方向分块步长 = rows 个 32B），一个描述符搬完整个
-    //     面板 —— MTE2 的瓶颈是描述符个数（实测约 0.131 µs/条，与字节数无关），所以这样最省。
-    //   blocked（尾块 rows%16!=0）：按 16 行一个分块分别搬、块间连续，每块内 dstNzC0Stride=16。
-    //     rows 不是 16 的倍数时 d 方向分块步长会落在分形半中间，只能退回这种搬法。
+    // The A panel has two L1 layouts, decided by whether rows is divisible by
+    // CA_BLOCK_CUBE:
+    //   interleaved (rows%16==0): treat the whole panel as one big NZ matrix, fractal
+    //     order k_block*nbCount+m_block. Nd2Nz dstNzC0Stride = rows (d-direction block
+    //     stride = rows x 32B), one descriptor moves the entire panel -- MTE2's bottleneck
+    //     is the descriptor count (measured ~0.131 us each, independent of bytes), so this
+    //     is the cheapest.
+    //   blocked (tail, rows%16!=0): move per 16-row block contiguously, dstNzC0Stride=16
+    //     inside each block. When rows is not a multiple of 16 the d-direction stride
+    //     would land mid-fractal, so only this layout works.
     static constexpr bool CaInterleaved(uint32_t rows)
     {
         return (rows % CA_BLOCK_CUBE) == 0u;
@@ -400,8 +437,9 @@ private:
     {
         const uint32_t g = d.g;
         if (CaInterleaved(d.rows)) {
-            // 一个 q 行的 g 个头在 GM 里连续（行内步长 headDim），q 行之间隔 qHeads*headDim；
-            // 落到 L1 的整面板 NZ 上，每个矩阵 p 的基址就是 p*g 行，矩阵间步长 g*C0 均匀。
+            // One q row's g heads are contiguous in GM (intra-row stride headDim) and q
+            // rows are spaced by qHeads*headDim; in the whole-panel NZ layout on L1 each
+            // matrix p starts at row p*g with a uniform inter-matrix stride g*C0.
             Nd2NzParams nd;
             nd.ndNum = static_cast<uint16_t>(d.nQ);
             nd.nValue = static_cast<uint16_t>(g);
@@ -433,10 +471,11 @@ private:
         }
     }
 
-    // 整面板恒等搬运：L1 的 interleaved 面板（Nd2Nz 的 dstNzC0Stride = rows）与 L0A 的
-    // Zn 布局逐字节相同，所以一次 M = rows 的 Mmad 只需要一条描述符：
-    //   mStep = 全部 m 分块，kStep = 8 个 k 分形，源/目的跨 k 分形的步长同为 nbCount。
-    // 和 SplitA(interleaved=true) 的区别只在目的端：后者把每个 16 行分块摊平，供逐块 Mmad。
+    // Whole-panel identity move: the interleaved L1 panel (Nd2Nz dstNzC0Stride = rows) is
+    // byte-identical to the L0A Zn layout, so one Mmad with M = rows needs a single
+    // descriptor: mStep = all m blocks, kStep = 8 k fractals, src/dst stride across k
+    // fractals both nbCount. Differs from SplitA(interleaved=true) only at the
+    // destination, which flattens each 16-row block for per-block Mmad.
     __aicore__ inline void SplitAWhole(LocalTensor<T>& a2, LocalTensor<T>& a1, uint32_t nbCount)
     {
         LoadData2DParamsV2 ld;
@@ -452,8 +491,9 @@ private:
 
     __aicore__ inline void SplitA(LocalTensor<T>& a2, LocalTensor<T>& a1, uint32_t nbCount, bool interleaved)
     {
-        // 每 16 行分块一次 L1->L0A：目的端两种布局下都连续（dstStride=1），
-        // 源端 interleaved 时同一 m 分块的 8 个 k 分形相隔 nbCount 个分形。
+        // One L1->L0A move per 16-row block: the destination is contiguous under both
+        // layouts (dstStride=1); the source, when interleaved, has the 8 k fractals of the
+        // same m block spaced nbCount fractals apart.
         LoadData2DParamsV2 ld;
         ld.mStartPosition = 0;
         ld.kStartPosition = 0;
@@ -469,7 +509,8 @@ private:
         }
     }
 
-    // K 按 (kv, hd) 行主序存入 L1 后即等于 (K=hd, N=kv) 的 Zn 布局，直接搬运
+    // K stored into L1 in (kv, hd) row-major already equals the (K=hd, N=kv) Zn layout, so
+    // move it directly
     __aicore__ inline void SplitBForQk(LocalTensor<T>& b2, LocalTensor<T>& b1)
     {
         LoadData2DParams ld;
@@ -480,7 +521,7 @@ private:
         LoadData(b2, b1, ld);
     }
 
-    // V 为 (K=kv, N=hd) 行主序，需要 Nz -> Zn 的在途转置
+    // V is (K=kv, N=hd) row-major and needs an in-flight Nz -> Zn transpose
     __aicore__ inline void SplitBForPv(LocalTensor<T>& b2, LocalTensor<T>& b1)
     {
         constexpr uint32_t dstOffset = (CA_HEAD_DIM / CA_BLOCK_CUBE) * CA_BLOCK_CUBE * CA_C0;
@@ -496,27 +537,32 @@ private:
         }
     }
 
-    // ---- 跨拍反向依赖（AIC 内 L1 / L0 复用） ----
-    // L0B 一对槽由 QK 的 K 面板与 PV 的 V 面板共用，按拍全局奇偶交替（l0Slot_）：
-    // 下一拍可以往另一个槽里做 L1->L0 搬运，不必等上一拍 Mmad 算完，从而把 MTE1 藏进 Mmad。
-    // L0A 的 P 面板同样双槽；Q 面板任务级只装一次，拍内不再产生 A 依赖。
-    // 头文件只导出 EVENT_ID0..3，4..7 直接用整型字面量（硬件事件 ID 共 8 个）
+    // ---- cross-beat reverse dependencies (AIC-internal L1 / L0 reuse) ----
+    // The L0B slot pair is shared by the QK K panel and the PV V panel, alternating by
+    // global beat parity (l0Slot_): the next beat can do its L1->L0 move into the other
+    // slot without waiting for this beat's Mmad, hiding MTE1 inside Mmad. L0A's P panel is
+    // double-slotted the same way; the Q panel is loaded once per task and produces no
+    // intra-beat A dependency. Only EVENT_ID0..3 are exported as symbols; 4..7 use integer
+    // literals (8 hardware event ids per type)
     static constexpr int32_t CA_L0B_S0 = EVENT_ID2;
     static constexpr int32_t CA_L0B_S1 = EVENT_ID3;
     static constexpr int32_t CA_PV_A_S0 = EVENT_ID0;
     static constexpr int32_t CA_PV_A_S1 = EVENT_ID1;
-    static constexpr int32_t CA_L1_Q = 4;      // Q 的 L1 面板（每任务一次）
+    static constexpr int32_t CA_L1_Q = 4;      // Q's L1 panel (once per task)
 
-    // L1 环槽的两组依赖，同类型内各占 8 个 id。MTE2_MTE1：Q 0 / V 1~2 / K 4~7；
-    // MTE1_MTE2：KFree 0,5,6,7 / VFree 1,2 / Q 4。
-    // P 走 A5 的 CV 通道（AIV 的 MTE3 直接写 L1），不再是 AIC 的 MTE2 副本，id 3 空闲。
-    //   MTE1_MTE2（槽可覆写信用，生产者在 MTE1 读完拍置位，消费者在 MTE2 搬入前置位）
+    // Two dependency families for the L1 ring slots, 8 ids each. MTE2_MTE1: Q 0 /
+    // V 1~2 / K 4~7; MTE1_MTE2: KFree 0,5,6,7 / VFree 1,2 / Q 4.
+    // P travels the A5 CV channel (AIV's MTE3 writes L1 directly) instead of an AIC MTE2
+    // copy, freeing id 3.
+    //   MTE1_MTE2 (slot-overwritable credit; producer sets it when MTE1 finishes reading,
+    //   consumer sets it before the MTE2 move-in)
     static constexpr int32_t KFreeId(uint32_t slot)
     {
         return (slot == 0u) ? 5 : ((slot == 1u) ? 6 : ((slot == 2u) ? 7 : 0));
     }
     static constexpr int32_t VFreeId(uint32_t slot) { return 1 + static_cast<int32_t>(slot); }
-    //   MTE2_MTE1（本拍副本已落 L1，ED0 留给 Q 的即时屏障）
+    //   MTE2_MTE1 (this beat's copy landed in L1; ED0 is reserved for the Q immediate
+    //   barrier)
     static constexpr int32_t KCopyId(uint32_t slot) { return 4 + static_cast<int32_t>(slot); }
     static constexpr int32_t VCopyId(uint32_t slot) { return 1 + static_cast<int32_t>(slot); }
 
@@ -532,12 +578,15 @@ private:
     __aicore__ inline void PrimeBeatFlags()
     {
         SetFlag<HardEvent::MTE1_MTE2>(CA_L1_Q);
-        // S 的 L0C 双槽信用：QkBeat 每拍等一份“上一轮 fixpipe 已读完”，首拍由这里预置
+        // S L0C dual-slot credit: QkBeat waits each beat for "the previous fixpipe read
+        // the same slot"; the first credit is primed here
         SetFlag<HardEvent::FIX_M>(EVENT_ID0);
-        // PV 的 L0C 双槽信用：PvBeat 每拍等一份“上一轮 PV fixpipe 已读完”，首拍由这里预置
+        // PV L0C dual-slot credit: PvBeat waits each beat for "the previous PV fixpipe
+        // read the same slot"; primed here for the first beat
         SetFlag<HardEvent::FIX_M>(EVENT_ID1);
-        // K / V 每个 L1 槽各预置一份“可覆写”信用，供各任务首个预取窗口消费；
-        // K/V 每拍都是一次“置位 + 消费”，所以信用数跨任务守恒（见 RunTask / PvBeat）。
+        // One "overwritable" credit per K / V L1 slot, consumed by each task's first
+        // prefetch window; K/V set+consume exactly once per beat, so credits stay
+        // conserved across tasks (see RunTask / PvBeat).
         for (uint32_t s = 0; s < CA_K_L1_SLOTS; ++s) {
             SetFlag<HardEvent::MTE1_MTE2>(KFreeId(s));
         }
@@ -553,16 +602,19 @@ private:
     static constexpr int32_t L0BSlotId(uint32_t slot) { return (slot == 0u) ? CA_L0B_S0 : CA_L0B_S1; }
     static constexpr int32_t PvASlotId(uint32_t slot) { return (slot == 0u) ? CA_PV_A_S0 : CA_PV_A_S1; }
 
-    // S 环槽（AIV 的两个 sub 用同一套字节偏移，物理 UB 各自独立）
+    // S ring slot (the two AIV subs use identical byte offsets; their physical UB regions
+    // are independent)
     __aicore__ inline uint32_t UbSlot(uint32_t ring, uint32_t slotBytes) const
     {
         return CA_UB_S + (ring % CA_S_RING) * slotBytes;
     }
 
-    // ---- 前置搬运（只发不等） ----
-    // 冷启动与跨任务预取共用：只发 Q 进 L1 与 K 首窗进 L1 环槽，不插任何等待计算的屏障。
-    // 前者把 Q 的 GM 延迟与 K 的并行起来，后者把整段 GM 延迟挪到上一任务的 PV 之下。
-    // withV 只在冷启动为 true：跨任务时 V 的 3 个槽还被本任务尾拍的 PV 占着。
+    // ---- front prefetch (issue only, never wait) ----
+    // Shared by cold start and cross-task prefetch: issue Q into L1 and the first K
+    // window into the L1 ring slots with no compute-waiting barriers inserted. The former
+    // overlaps Q's GM latency with K's; the latter moves the whole GM latency under the
+    // previous task's PV. withV is true only at cold start: across tasks all
+    // CA_V_L1_SLOTS V slots are still held by this task's tail PV beats.
     __aicore__ inline void PrefetchFront(const CaTaskDesc& d, bool withV)
     {
         LocalTensor<T> a1(TPosition::A1, CA_A1_ADDR_Q, CA_A_ELEMS);
@@ -582,8 +634,9 @@ private:
         }
     }
 
-    // 单拍 K 预取：滚动调度里每发完一拍 QK，立刻补 +CA_S_RING 拍的那一份。
-    // 调用点必须紧跟在 QkBeat 之后——该槽的 MTE1_MTE2 信用刚由那次 SplitB 归还。
+    // Single-beat K prefetch: right after each issued QK in the rolling schedule, refill
+    // beat +CA_S_RING. Call sites must immediately follow QkBeat -- the slot's
+    // MTE1_MTE2 credit was just returned by that SplitB.
     __aicore__ inline void PrefetchK(const CaTaskDesc& d, uint32_t beat)
     {
         const uint32_t ks = beat % CA_K_L1_SLOTS;
@@ -593,7 +646,8 @@ private:
         SetFlag<HardEvent::MTE2_MTE1>(KCopyId(ks));
     }
 
-    // V 的首个窗口：前 CA_V_L1_SLOTS 拍一次发满，之后由 PvBeat 逐拍滚动预取
+    // V first window: fill all CA_V_L1_SLOTS beats at once at the task head; afterwards
+    // PvBeat rolls the prefetch one beat at a time
     __aicore__ inline void PrefetchVHead(const CaTaskDesc& d)
     {
         const uint32_t vn = (d.kvLoops < CA_V_L1_SLOTS) ? d.kvLoops : CA_V_L1_SLOTS;
@@ -607,7 +661,8 @@ private:
         vHead_ = true;
     }
 
-    // 任务头：等 Q 落 L1（前置搬运已发过），再切到 L0A，之后所有拍直接复用 Q 面板。
+    // Task head: wait for Q to land in L1 (front prefetch already issued it), then switch
+    // into L0A; every later beat reuses the Q panel.
     __aicore__ inline void PrepQ(const CaTaskDesc& d)
     {
         LocalTensor<T> a1(TPosition::A1, CA_A1_ADDR_Q, CA_A_ELEMS);
@@ -615,7 +670,7 @@ private:
         WaitFlag<HardEvent::MTE2_MTE1>(EVENT_ID0);
         const uint32_t nbCount = CaCeilDiv(d.rows, CA_BLOCK_CUBE);
         if ((d.rows % CA_BLOCK_CUBE == 0u) && (nbCount > 1u)) {
-            // 与 QkBeat 的大 M 口径配对：L1 的 interleaved 面板原样搬进 L0A
+            // Paired with QkBeat's big-M form: move the interleaved L1 panel into L0A as-is
             SplitAWhole(a2, a1, nbCount);
         } else {
             SplitA(a2, a1, nbCount, CaInterleaved(d.rows));
@@ -635,25 +690,30 @@ private:
         LocalTensor<float> co1(TPosition::CO1, CA_CO1_ADDR_Q + (beat & 1u) * CA_CO1_S_SLOT_BYTES,
                                CA_MAX_R * CA_HEAD_DIM);
 
-        // 本拍的 K 已在 RunTask 的预取窗口里发过，这里只等它落 L1；MTE2 早已跑到当前拍之前。
+        // This beat's K was already issued in RunTask's prefetch window; only wait for the
+        // L1 landing here -- MTE2 has long run ahead of the current beat.
         WaitFlag<HardEvent::MTE2_MTE1>(KCopyId(ks));
 
-        // 该 L0B 槽的上一任 Mmad 读完后才能覆写
+        // The L0B slot can be overwritten only after its previous Mmad finished reading
         WaitFlag<HardEvent::M_MTE1>(L0BSlotId(slot));
         SplitBForQk(b2, b1);
         SetFlag<HardEvent::MTE1_MTE2>(KFreeId(ks));
         SetFlag<HardEvent::MTE1_M>(EVENT_ID1);
         WaitFlag<HardEvent::MTE1_M>(EVENT_ID1);
 
-        // S 在 L0C 里按拍奇偶双槽：本拍 Mmad 只等 beat-2 的 fixpipe 读完同槽。
-        // 单槽时这里必须等本拍 fixpipe 把 S 全部搬进 UB 才能进下一拍（每拍固定 0.29 µs 气泡），
-        // 双槽后这个等待降到 2 拍之前，实测即可消失。
+        // S uses two L0C slots by beat parity: this beat's Mmad only waits for beat-2's
+        // fixpipe readout of the same slot. With one slot, every beat had to wait for its
+        // own fixpipe to drain S into UB before the next Mmad (a fixed 0.29 us bubble per
+        // beat measured); the dual slot pushes the wait two beats back and the bubble
+        // disappeared in measurement.
         WaitFlag<HardEvent::FIX_M>(EVENT_ID0);
         const uint32_t nbCount = CaCeilDiv(d.rows, CA_BLOCK_CUBE);
-        // rows 是 16 的整数倍且不止一个分块时，把整个 A 面板当一个大 NZ 矩阵、一次 Mmad 算完：
-        // 每拍 8 条 m=16 的 Mmad 各自只有 32 cycle 的数学量，实测单条要 49 cycle
-        // （见 profile：aic_mac_time 11.86 µs / 438 条），碎片化的发射开销占掉 1/3。
-        // 尾块（rows 不是 16 的倍数）仍退回逐分块，此时 L0C 是并列的 16 行瓦片。
+        // When rows is a multiple of 16 with more than one block, treat the whole A panel
+        // as one big NZ matrix and compute it with a single Mmad: each beat's 8 m=16 Mmad
+        // issues carry only 32 cycles of math but measure 49 cycles per issue (profile:
+        // aic_mac_time 11.86 us / 438 issues), so the fragmented issue overhead eats ~1/3.
+        // The tail block (rows not a multiple of 16) still falls back to per-block Mmad,
+        // where L0C holds parallel 16-row tiles.
         const bool bigM = (d.rows % CA_BLOCK_CUBE == 0u) && (nbCount > 1u);
         MmadParams mp;
         mp.m = static_cast<uint16_t>(bigM ? d.rows : CA_BLOCK_CUBE);
@@ -673,8 +733,9 @@ private:
         SetFlag<HardEvent::M_FIX>(EVENT_ID0);
         WaitFlag<HardEvent::M_FIX>(EVENT_ID0);
 
-        // S 直接从 L0C 进两个 AIV sub 的 UB：按 sub 行区间分别投递，subBlockId 选择目标 UB。
-        // 行区间与 AIV 侧的 CaSubBegin/CaSubRows 完全一致，且都是 16 行对齐。
+        // S goes from L0C straight into the two AIV subs' UB: deliver by sub row range;
+        // subBlockId picks the target UB. The ranges match AIV-side CaSubBegin/CaSubRows
+        // exactly and are 16-row aligned.
         const uint32_t ubOff = UbSlot(beat, CA_S_SLOT_BYTES);
         for (uint32_t sub = 0; sub < 2u; ++sub) {
             const uint32_t nRows = CaSubRows(d.rows, sub);
@@ -684,13 +745,15 @@ private:
             const uint32_t begin = CaSubBegin(d.rows, sub);
             LocalTensor<float> dst(TPosition::VECCALC, ubOff, CA_UB_ROWS * CA_HEAD_DIM);
             if (bigM) {
-                // 大 M：L0C 是一个 rows x 128 的 NZ 矩阵，C0 步长 = rows，sub 一条就能搬完
+                // Big M: L0C holds one rows x 128 NZ matrix with C0 stride = rows, so a
+                // single Fixpipe per sub suffices
                 FixpipeWide(dst, co1, begin, nRows, sub, CA_KV_TILE, d.rows);
             } else {
                 FixpipeRows(dst, co1, begin, nRows, sub, CA_KV_TILE);
             }
         }
-        // 只还信用不等：本槽的下一个使用者是 beat+2 的 Mmad，它会在那里等。
+        // Return the credit without waiting: the slot's next user is beat+2's Mmad, which
+        // will wait there.
         SetFlag<HardEvent::FIX_M>(EVENT_ID0);
     }
 
@@ -706,19 +769,23 @@ private:
         LocalTensor<T> b2(TPosition::B2, slot * CA_B2_SLOT_BYTES, CA_B_ELEMS);
         LocalTensor<float> co1(TPosition::CO1, CA_CO1_ADDR_P + (pSeq_ & 1u) * CA_CO1_P_SLOT_BYTES,
                                CA_MAX_R * CA_HEAD_DIM);
-        // P 由 AIV 通过 A5 的 CV 通道直接写进 L1 的 A1 环槽，两个 sub 各写自己的行段。
-        // AIC 侧没有 GM 读回与 Nd2Nz：P_READY 一到，L1 里的就是 L0A 要的分形序。
-        // L0A 的 P 槽空出来保证 Mmad(beat-2) 已结束，而 SplitA 在 MTE1 上按序，
-        // 故 SplitA(beat-4) 必然完成 —— L1 的 P 槽（beat%CA_P_RING）可以安全覆写。
+        // P was written by AIV through the A5 CV channel directly into the L1 A1 ring
+        // slot, each sub writing its own rows. There is no GM read-back or Nd2Nz on the
+        // AIC side: once P_READY arrives, L1 already holds the fractal order L0A needs.
+        // The free L0A P slot guarantees Mmad(beat-2) finished, and SplitA is ordered on
+        // MTE1, so SplitA(beat-4) must have completed -- the L1 P slot
+        // (beat%CA_P_RING) can be safely overwritten.
         WaitFlag<HardEvent::M_MTE1>(PvASlotId(aslot));
 
-        // 本拍的 V 由前 CA_V_L1_SLOTS 拍的预取（或任务头窗口）送进 L1
+        // This beat's V was placed into L1 by the prefetch CA_V_L1_SLOTS beats back (or
+        // the task-head window)
         WaitFlag<HardEvent::MTE2_MTE1>(VCopyId(vs));
 
         WaitFlag<HardEvent::M_MTE1>(L0BSlotId(slot));
         SplitBForPv(b2, b1);
-        // 归还本槽信用，并立刻把它用在 beat+CA_V_L1_SLOTS 拍的预取上：
-        // 那一拍要用的正是这个槽，此时 MTE1 已读完，可以安全覆写。
+        // Return this slot's credit and immediately spend it on the beat+CA_V_L1_SLOTS
+        // prefetch: that beat uses exactly this slot, MTE1 has finished reading it, so
+        // overwriting is safe.
         SetFlag<HardEvent::MTE1_MTE2>(VFreeId(vs));
         const uint32_t pf = beat + CA_V_L1_SLOTS;
         if (pf < loops_) {
@@ -728,15 +795,18 @@ private:
         }
         SetFlag<HardEvent::MTE1_M>(EVENT_ID1);
 
-        // 本拍的 P 已由 AIV 经 CV 通道写进 L1 环槽，两个 sub 都写完才能读。
-        // 等到 SplitA 之前再等，把 AIV 的等待期藏在本拍的 V 搬运 / SplitB 之下。
+        // This beat's P was written by AIV into the L1 ring slot via CV; both subs must
+        // finish before reading. Deferring the wait until just before SplitA hides AIV's
+        // latency under this beat's V move / SplitB.
         WaitPReady();
         const uint32_t nbCount = CaCeilDiv(d.rows, CA_BLOCK_CUBE);
-        // P 的 L1 布局跟 QK 的 Q 一样分两种：
-        //   rows 是 16 的整数倍且有多块时走「整面板交错」（C0 步长 = rows），配 SplitAWhole
-        //   恒等搬运 + 单条 Mmad(m=rows)，与 QK 的大 M 口径一致；
-        //   尾块（rows%16 != 0）或单块仍走 16 行分块布局（块基址 nb*16*128，块内 C0 步长 16），
-        //   与 CopyPToL1 的写入口径、与旧 GM 回程版的 Nd2Nz 输出逐字节一致。
+        // P's L1 layout follows QK's Q with two variants:
+        //   when rows is a multiple of 16 with several blocks, use the whole-panel
+        //   interleaved layout (C0 stride = rows) with SplitAWhole's identity move and a
+        //   single Mmad(m=rows), matching QK's big-M form;
+        //   the tail block (rows%16 != 0) or a single block keeps the 16-row blocked
+        //   layout (block base nb*16*128, intra-block C0 stride 16), byte-identical to
+        //   CopyPToL1's write form and to the old GM round-trip Nd2Nz output.
         const bool wideP = (d.rows % CA_BLOCK_CUBE == 0u) && (nbCount > 1u);
         if (wideP) {
             SplitAWhole(a2, a1, nbCount);
@@ -744,22 +814,27 @@ private:
             SplitA(a2, a1, nbCount, false);
         }
         SetFlag<HardEvent::MTE1_M>(EVENT_ID0);
-        // P 的 L1 槽已经读进 L0A，可以还信用让 AIV 覆写（CA_P_RING 深）
+        // The P L1 slot has been copied into L0A; return the credit so AIV can overwrite
+        // it (CA_P_RING deep)
         NotifyPFree();
 
         WaitFlag<HardEvent::MTE1_M>(EVENT_ID0);
         WaitFlag<HardEvent::MTE1_M>(EVENT_ID1);
 
-        // online：本拍 PV 单独出一个 L0C 槽（按 pSeq_ 奇偶双缓冲，与 QK 的 S 同构），
-        // 不再跨拍累加。本槽的上一任 Mmad 的 fixpipe 读完（FIX_M 信用）才能覆写。
+        // Online: this beat's PV occupies its own L0C slot (parity double buffer by
+        // pSeq_, same shape as QK's S) with no cross-beat accumulation. The slot can be
+        // overwritten only after the previous occupant's Mmad fixpipe has read it
+        // (FIX_M credit).
         WaitFlag<HardEvent::FIX_M>(EVENT_ID1);
-        // 同一份 V 面板供所有 16 行分块复用；每拍 cmatrixInitVal=true，输出即本拍 PV
+        // One shared V panel serves all 16-row blocks; cmatrixInitVal=true every beat, so
+        // the output is exactly this beat's PV
         MmadParams mp;
         mp.m = static_cast<uint16_t>(wideP ? d.rows : CA_BLOCK_CUBE);
         mp.n = static_cast<uint16_t>(CA_KV_TILE);
         mp.k = static_cast<uint16_t>(CA_HEAD_DIM);
         if (wideP) {
-            // 大 M：一条 Mmad 出整个 rows x 128，PV 在 L0C 里是完整 NZ 矩阵（C0 步长 = rows）
+            // Big M: a single Mmad emits the whole rows x 128; PV is a complete NZ matrix
+            // in L0C (C0 stride = rows)
             mp.cmatrixInitVal = true;
             Mmad(co1, a2, b2, mp);
         } else {
@@ -770,12 +845,14 @@ private:
         }
         SetFlag<HardEvent::M_MTE1>(L0BSlotId(slot));
         SetFlag<HardEvent::M_MTE1>(PvASlotId(aslot));
-        // M_FIX 自配对屏障：本拍 Mmad 落地后 fixpipe 才能读（与 QkBeat 的 EVENT_ID0 同法）
+        // Self-paired M_FIX barrier: this beat's Mmad must land before fixpipe reads it
+        // (same trick as QkBeat's EVENT_ID0)
         SetFlag<HardEvent::M_FIX>(EVENT_ID1);
         WaitFlag<HardEvent::M_FIX>(EVENT_ID1);
 
-        // 本拍 PV 直接从 L0C 投递到两个 AIV sub 各自的 UB 环槽（PV_READY 驱动，
-        // PV_FREE 按 sub 回收信用；空行 sub 的 AIV 也照常消费/归还，配对不失衡）
+        // This beat's PV goes from L0C straight into each AIV sub's UB ring slot (PV_READY
+        // drives, PV_FREE returns credits per sub; the AIV of an empty row range still
+        // consumes/returns normally, so the pairing never skews)
         if (beat >= CA_PV_RING) {
             WaitPvFree();
         }
@@ -787,7 +864,7 @@ private:
             }
             const uint32_t begin = CaSubBegin(d.rows, sub);
             LocalTensor<float> dst(TPosition::VECCALC, pvUbOff, CA_UB_ROWS * CA_HEAD_DIM);
-            // 与 wideP 同条件：大 M 单条 Mmad 的 PV 在 L0C 里是完整 NZ 矩阵
+            // Same condition as wideP: the big-M single-Mmad PV is a full NZ matrix in L0C
             if (wideP) {
                 FixpipeWide(dst, co1, begin, nRows, sub, CA_HEAD_DIM, d.rows);
             } else {
@@ -795,17 +872,20 @@ private:
             }
         }
         NotifyPvReady();
-        // 只还信用不等：本槽的下一个使用者是 pSeq_+2 的 Mmad，它会在那里等
+        // Return the credit without waiting: the slot's next user is the Mmad at
+        // pSeq_+2, which waits there
         SetFlag<HardEvent::FIX_M>(EVENT_ID1);
         l0Slot_ ^= 1u;
         pvASlot_ ^= 1u;
         ++pSeq_;
     }
 
-    // L0C 里的每个 16 行分块都是一次独立 Mmad 的结果，在 L0C 中是并列的 16x128 瓦片，
-    // 并不是一个 32x128 的 NZ 矩阵。Fixpipe 一次读 mSize 行时会按矩阵内的 m1 跨步索引，
-    // mSize>16 就会读到别的瓦片（症状：每 32 行里第二个 16 行块错）。因此按 16 行逐块投递。
-    // 大 M 单条 Mmad 的路径改用下面的 FixpipeWide（L0C 是完整 NZ 矩阵，C0 步长 = M）。
+    // In the per-block path each 16-row block in L0C is the result of an independent Mmad,
+    // sitting as parallel 16x128 tiles rather than one 32x128 NZ matrix. A Fixpipe reading
+    // mSize rows strides by m1 within a matrix, so mSize>16 would read across tiles
+    // (symptom: the second 16-row chunk of every 32 rows is wrong). Hence deliver per
+    // 16-row block. The big-M single-Mmad path uses FixpipeWide below (L0C is a complete
+    // NZ matrix, C0 stride = M).
     __aicore__ inline void FixpipeRows(LocalTensor<float> dst, LocalTensor<float> co1, uint32_t begin,
                                        uint32_t nRows, uint32_t sub, uint32_t nSize)
     {
@@ -821,8 +901,9 @@ private:
         }
     }
 
-    // 大 M 路径：一次 Mmad 算出完整的 rows x nSize NZ 矩阵，L0C 的 C0 步长就是 mStride(=M)。
-    // 每个 sub 只有一条 fixpipe，起始地址是「第 begin 行在第一个 n 分形里的位置」= begin*C0。
+    // Big-M path: one Mmad computes the full rows x nSize NZ matrix, so L0C's C0 stride is
+    // mStride(=M). Each sub issues a single Fixpipe whose start address is "row begin in
+    // the first n fractal" = begin*C0.
     __aicore__ inline void FixpipeWide(LocalTensor<float> dst, LocalTensor<float> co1, uint32_t begin,
                                        uint32_t nRows, uint32_t sub, uint32_t nSize, uint32_t mStride)
     {
@@ -835,8 +916,9 @@ private:
         Fixpipe<float, float, CA_CFG_ROW_MAJOR_UB>(dst, co1[begin * CA_C0], fp);
     }
 
-    // 任务末不再投递 O：online 口径下 O_run 全程在 AIV 的 UB 里逐拍合并（见 OUpdateBeat），
-    // L0C 的 PV 槽逐拍已被 fixpipe 排空，任务边界只剩 PV_FREE 信用补齐（见 RunTask）。
+    // No O delivery at task end: under the online scheme O_run is merged per beat in the
+    // AIV's UB (see OUpdateBeat), the L0C PV slots are drained by fixpipe per beat, and
+    // only the PV_FREE credit top-up remains at the task boundary (see RunTask).
 
     const __gm__ CrossAttentionTilingData* tiling_;
     GlobalTensor<T> qGm_;
@@ -845,20 +927,21 @@ private:
     GlobalTensor<int32_t> btGm_;
     GlobalTensor<int64_t> lensGm_;
     uint32_t coreIdx_;
-    uint32_t l0Slot_;  // L0B 共用槽指针（QK/PV 连续交替）
-    uint32_t pvASlot_; // L0A 中 P 面板双槽指针
-    uint32_t loops_;   // 当前任务的 KV 拍数（V 滚动预取的边界）
-    bool vHead_;       // 本任务的 V 首窗已由 PrefetchFront 发过
-    uint32_t effSeg_;  // 按实际 kvLen 推出的生效段数（1 = 不需要 merge）
-    // P 的 L1 环槽号必须用跨任务连续的拍号，和 AIV 侧的 pUbSeq_ 一一对应：
-    // 若按任务内的 beat 取槽，单拍任务会一直用 0 号槽，而 P_FREE 的等待条件是
-    // beat >= CA_P_RING，跨任务时永远不触发 —— AIV 会在 AIC 还没读走上一任务的
-    // P 时就把它覆写掉（现象：kv 极小的单拍形状错得最重）。
+    uint32_t l0Slot_;  // shared L0B slot pointer (alternates across QK/PV)
+    uint32_t pvASlot_; // double-slot pointer of the P panel in L0A
+    uint32_t loops_;   // KV beat count of the current task (V rolling prefetch bound)
+    bool vHead_;       // this task's V head window already issued via PrefetchFront
+    uint32_t effSeg_;  // effective segment count derived from actual kvLen (1 = no merge)
+    // P's L1 ring slot number must use the global beat counter continuing across tasks,
+    // mirroring AIV's pUbSeq_: with a per-task beat index, single-beat tasks would always
+    // use slot 0 while the P_FREE wait condition beat >= CA_P_RING never fires across
+    // tasks -- AIV would overwrite the previous task's P before AIC reads it (symptom:
+    // minimal-kv single-beat shapes were wrong the worst).
     uint32_t pSeq_ = 0u;
 };
 
 // ---------------------------------------------------------------------------
-// AIV：softmax / 归一化 / merge
+// AIV: softmax / normalization / merge
 // ---------------------------------------------------------------------------
 template <typename T>
 class CrossAttentionAiv {
@@ -872,7 +955,8 @@ public:
         mergeGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(workspace));
         coreIdx_ = GetBlockIdx() >> 1;
         subIdx_ = GetSubBlockIdx();
-        // 标量表量在 Init 阶段一次性读入标量寄存器：向量指令的标量操作数直接取 GM 值不可靠
+        // Scalar tiling values are read once into scalar registers at Init: taking a GM
+        // value directly as a vector instruction's scalar operand is unreliable
         scaleV_ = t->scaleValue;
         begin_ = 0u;
         nRows_ = 0u;
@@ -886,7 +970,8 @@ public:
             CaTaskDesc d;
             ParseTask(tiling_, taskIdx, lensGm_, d);
             if (d.kvLoops == 0) {
-                // m/l 区按 sub 分区，两个 sub 各写自己的区域，不能只让 sub0 写
+                // The m/l area is partitioned per sub; each sub writes its own region, so
+                // sub0 alone must not write it
                 if (effSeg_ > 1u) {
                     WriteSentinelSlot(taskIdx, d);
                 }
@@ -896,7 +981,8 @@ public:
         }
 
         if (effSeg_ > 1u) {
-            // 与 AIC 侧成对出现：AIC+AIV 全局栅栏，保证各核 merge 槽已落地
+            // Paired with the AIC side: the AIC+AIV global barrier guarantees every
+            // core's merge slots have landed
             AscendC::SyncAll<false>();
             for (uint32_t taskIdx = coreIdx_; taskIdx < tiling_->totalTaskNum; taskIdx += tiling_->usedCoreNum) {
                 CaTaskDesc d;
@@ -909,7 +995,7 @@ public:
     }
 
 private:
-    // ---- UB 视图（全部按字节偏移构造，不用 TPipe） ----
+    // ---- UB views (all built by byte offset, no TPipe) ----
     __aicore__ inline __local_mem__ float* UbF32(uint32_t off) const
     {
         LocalTensor<float> t(TPosition::VECCALC, off, 8);
@@ -932,7 +1018,7 @@ private:
         return LocalTensor<T>(TPosition::VECCALC, off, elems);
     }
 
-    // ---- AIV 侧核间握手（mode 4 intra block，只用自己的 sub id） ----
+    // ---- AIV cross-core handshake (mode 4 intra block, only this sub's ids) ----
     __aicore__ inline void WaitSReady()
     {
         CrossCoreWaitFlag<4>(CA_FLAG_S_READY + static_cast<uint16_t>(subIdx_) * CA_FLAG_SUB_STRIDE);
@@ -943,7 +1029,8 @@ private:
         CrossCoreSetFlag<4, PIPE_MTE3>(CA_FLAG_P_READY + static_cast<uint16_t>(subIdx_) * CA_FLAG_SUB_STRIDE);
     }
 
-    // S 槽已读进 UB，可以还给 AIC 覆写。调用点必须在 S 的向量读取全部落地之后。
+    // The S slot has been read into UB and can be returned for AIC overwrite. Call sites
+    // must come after all vector reads of S have landed.
     __aicore__ inline void NotifySFree()
     {
         CrossCoreSetFlag<4, PIPE_V>(CA_FLAG_S_FREE + static_cast<uint16_t>(subIdx_) * CA_FLAG_SUB_STRIDE);
@@ -951,7 +1038,7 @@ private:
 
     __aicore__ inline void WaitPFree()
     {
-        // 默认挂在 PIPE_S 上（同上：挂 MTE3 会引入死锁）。
+        // Kept on the default PIPE_S (same reason as above: on MTE3 it deadlocks).
         CrossCoreWaitFlag<4>(CA_FLAG_P_FREE + static_cast<uint16_t>(subIdx_) * CA_FLAG_SUB_STRIDE);
     }
 
@@ -959,13 +1046,14 @@ private:
     {
         CrossCoreWaitFlag<4>(CA_FLAG_PV_READY + static_cast<uint16_t>(subIdx_) * CA_FLAG_SUB_STRIDE);
     }
-    // 本拍 PV 已并入 O_run，AIC 可以覆写该 sub 的 PV 环槽
+    // This beat's PV has been merged into O_run and AIC may overwrite this sub's PV ring
+    // slot
     __aicore__ inline void NotifyPvFree()
     {
         CrossCoreSetFlag<4, PIPE_V>(CA_FLAG_PV_FREE + static_cast<uint16_t>(subIdx_) * CA_FLAG_SUB_STRIDE);
     }
 
-    // ---- 标量 + 向量混合工具 ----
+    // ---- scalar + vector mixed helpers ----
     __aicore__ inline float ExpScalar(float x)
     {
         LocalTensor<float> red = UbF32Tensor(CA_UB_SCAL + CA_SCAL_RED, 64);
@@ -985,8 +1073,9 @@ private:
         PipeBarrier<PIPE_V>();
     }
 
-    // 每任务的 online 行状态复位：gm 从 CA_MINV 起折，lsum 从 0 起累。
-    // 都用向量写（与 SoftmaxRows / StoreML 的 V_S 屏障口径一致，避免标量-向量跨管道竞态）。
+    // Reset the per-task online row state: gm starts folded from CA_MINV, lsum starts at
+    // 0. Both written by the vector pipe (matching the V_S barrier discipline of
+    // SoftmaxRows / StoreML, avoiding scalar-vector cross-pipe races).
     __aicore__ inline void InitRowState()
     {
         LocalTensor<float> rowm = UbF32Tensor(CA_UB_ROWM, CA_UB_ROWM_ELEMS);
@@ -1003,15 +1092,18 @@ private:
         ZeroOAcc();
         InitRowState();
         const uint32_t loops = d.kvLoops;
-        // 本任务首拍的跨任务全局拍号（与 AIC 的 pSeq_ 同源，用于 PV / dm 环槽配对）
+        // This task's first-beat global sequence number (same origin as AIC's pSeq_, pairs
+        // the PV / dm ring slots)
         const uint32_t pvBase = pUbSeq_;
         for (uint32_t i = 0; i < loops; ++i) {
             SoftmaxBeat(d, i);
         }
-        // 收尾：任务最后一拍的 PV 必须并进 O_run——它既补全 O_run / PV_READY / PV_FREE
-        // 的配对，又是 AIC 任务末 PV_FREE 补齐能收齐信用的前提。
+        // Epilogue: the last beat's PV must still be merged into O_run -- it completes the
+        // O_run / PV_READY / PV_FREE pairing and is the precondition for AIC's task-end
+        // PV_FREE credit top-up to collect all credits.
         OUpdateBeat(pvBase + loops - 1u);
-        // P_FREE 是 AIC 每拍产出一份、本侧只在超出环深时消费，任务末补齐
+        // P_FREE is produced per beat by AIC and consumed here only beyond ring depth;
+        // make up the shortfall at task end
         const uint32_t drainP = loops < CA_P_RING ? loops : CA_P_RING;
         for (uint32_t k = 0; k < drainP; ++k) {
             WaitPFree();
@@ -1024,9 +1116,11 @@ private:
         }
     }
 
-    // 掩码行：列 [0, nReal) 置 clampVal，其余列置 CA_MINV。每拍建两份：
-    //   CA_UB_MASKB（clampVal=CA_BIGV）：max pass 用，无效列压成 CA_MINV 不参与取最大
-    //   CA_UB_MASK （clampVal=SoftClampV）：P pass 用，减完 gm 后上钳（online 下恒不生效，纯保险）
+    // Mask row: columns [0, nReal) take clampVal, the rest CA_MINV. Built twice per beat:
+    //   CA_UB_MASKB (clampVal=CA_BIGV): for the max pass -- invalid columns pushed to
+    //     CA_MINV so they never win the max
+    //   CA_UB_MASK (clampVal=SoftClampV): for the P pass -- upper clamp after subtracting
+    //     gm (never effective under online, pure insurance)
     __aicore__ inline void BuildMaskRow(uint32_t ubOff, uint32_t nReal, float clampVal)
     {
         __local_mem__ float* maskPtr = UbF32(ubOff);
@@ -1034,15 +1128,16 @@ private:
         {
             Mapi::RegTensor<float> vA, vB;
             uint32_t cFull = 64u;
-            // UpdateMask 是「取剩余个数并后置递减」，超过一个向量宽度时行为不确定，
-            // 这里显式限幅到 <= 64。
+            // UpdateMask "takes the remaining count and post-decrements"; behavior past
+            // one vector width is undefined, so clamp explicitly to <= 64.
             uint32_t c0 = (nReal < 64u) ? nReal : 64u;
             uint32_t c1 = (nReal > 64u) ? (nReal - 64u) : 0u;
             Mapi::MaskReg mFull = Mapi::UpdateMask<float>(cFull);
             Mapi::MaskReg m0 = Mapi::UpdateMask<float>(c0);
             Mapi::MaskReg m1 = Mapi::UpdateMask<float>(c1);
-            // 注意：Duplicate 带 mask 时默认是 ZEROING（未选中 lane 清零），会把
-            // 前一次铺好的 CA_MINV 抹成 0；必须显式用 MERGING 保留 dst 的旧值。
+            // Note: Duplicate with a mask defaults to ZEROING (unselected lanes cleared),
+            // which would wipe the previously laid CA_MINV to 0; MERGING is required to
+            // keep the destination's old values.
             Mapi::Duplicate(vA, CA_MINV, mFull);
             Mapi::Duplicate<float, Mapi::MaskMergeMode::MERGING>(vA, clampVal, m0);
             Mapi::DataCopy<float, Mapi::StoreDist::DIST_NORM>(maskPtr, vA, mFull);
@@ -1052,24 +1147,32 @@ private:
         }
     }
 
-    // 本 dtype 的 P 保险钳位：online 口径下减完运行 gm 后有效列的自变量恒 <= 0，
-    // 这个上钳只在异常路径兜底（见公共头），不再是截断手段。
+    // The P safety clamp for this dtype: under online, after subtracting the running gm the
+    // argument of valid columns is always <= 0, so this upper clamp only backstops
+    // abnormal paths (see the common header) and is no longer a truncator.
     __aicore__ inline float SoftClampV() const
     {
         return AscendC::IsSameType<T, half>::value ? CA_SOFT_CLAMP_FP16 : CA_SOFT_CLAMP_BF16;
     }
 
-    // 一拍 online softmax（FA2 口径，逐行折叠，含 1/scale 与两份掩码，见 SoftmaxBeat）：
-    //   1) 本拍行最大 lm（BIGV 掩码压无效列），gm = max(gm, lm) 写回 CA_UB_ROWM；
-    //      原始差值 (gm_old - gm_new) 按 lane 0 落 CA_UB_DM 环槽暂存；
-    //   2) scope 2 BRC 读回差值（跨 scope + V_S 屏障后可见，同旧版 ComputeRowMax ->
-    //      SoftmaxRows 读 ROWM 的口径），exp 得 dm，覆写回同一槽供隔拍 OUpdateBeat 广播读；
-    //   3) P = exp(scale*S - gm)（减完再 Min 掩码：无效列压 CA_MINV，exp 归零），
-    //      转 T 写 P 的 UB 环槽（与改动前口径一致）；
-    //   4) lsum = lsum * dm + rowsum(P)，直接落 CA_UB_LSUM（列 0，广播读写口径同 gm），
-    //      任务末不再有元素级 lacc / ReduceRows。
-    // 必须逐行而不是全块最大：P 是 16bit，块最大当整块偏移时，行间 logit 跨度超过约 16.6
-    // 会让整行的 exp 在 fp16 里下溢成 0。
+    // One online-softmax beat (FA2 form, per-row folding, incl. 1/scale and both masks;
+    // see SoftmaxBeat):
+    //   1) this beat's row max lm (BIGV mask pushes invalid columns away),
+    //      gm = max(gm, lm) written back to CA_UB_ROWM; the raw difference
+    //      (gm_old - gm_new) parks at lane 0 of the CA_UB_DM ring slot;
+    //   2) scope 2 BRC reads the difference back (visible across scopes with the V_S
+    //      barrier, same discipline as the old ComputeRowMax -> SoftmaxRows ROWM read),
+    //      exp yields dm, overwritten into the same slot for OUpdateBeat's broadcast read
+    //      one beat later;
+    //   3) P = exp(scale*S - gm) (Min mask applied after subtraction: invalid columns
+    //      forced to CA_MINV so exp zeroes them), cast to T into P's UB ring slot (same
+    //      form as before this change);
+    //   4) lsum = lsum * dm + rowsum(P), landed directly in CA_UB_LSUM (column 0, same
+    //      broadcast read/write discipline as gm); no element-wise lacc / ReduceRows at
+    //      task end anymore.
+    // Per-row instead of block max is mandatory: P is 16-bit, and with the block max as a
+    // single offset, a cross-row logit span beyond ~16.6 underflows every exp of some row
+    // to 0 in fp16.
     __aicore__ inline void SoftmaxRows(__local_mem__ float* sPtr, uint32_t pseq)
     {
         __local_mem__ float* lsumPtr = UbF32(CA_UB_LSUM);
@@ -1080,7 +1183,7 @@ private:
         __local_mem__ T* pPtr = UbT(CA_UB_P + (pseq % CA_P_UB_SLOTS) * CA_UB_P_SLOT_BYTES);
         const uint16_t nRows = static_cast<uint16_t>(nRows_);
         const float scale = scaleV_;
-        // scope 1：逐行折叠 gm 落 ROWM，(gm_old - gm_new) 的 lane 0 落 dm 槽暂存
+        // scope 1: fold gm per row into ROWM; park (gm_old - gm_new) at lane 0 of the dm slot
         __VEC_SCOPE__
         {
             Mapi::RegTensor<float> vS0, vS1, vA0, vA1, vNB0, vNB1;
@@ -1096,14 +1199,16 @@ private:
                 Mapi::DataCopy<float, Mapi::LoadDist::DIST_NORM>(vS1, sPtr + ro + 64);
                 Mapi::Muls(vS0, vS0, scale, mFull);
                 Mapi::Muls(vS1, vS1, scale, mFull);
-                // 本拍行最大：无效列压 CA_MINV，不参与
+                // This beat's row max: invalid columns pushed to CA_MINV, never contenders
                 Mapi::Min(vA0, vS0, vNB0, mFull);
                 Mapi::Min(vA1, vS1, vNB1, mFull);
                 Mapi::Max(vA0, vA0, vA1, mFull);
                 Mapi::ReduceMax(vR, vA0, mFull);
-                // 折叠运行最大：vR 只有 lane 0 有效，vHm 的其余 lane 仍是 gm_old 的广播值；
-                // 落 ROWM 的 lane 0 即新 gm，BRC 读回口径只取 lane 0，scope 2 拿到的就是
-                // 干净的标量 gm 全 lane 广播。差值同理只保留 lane 0。
+                // Fold the running max: only vR's lane 0 is valid and vHm's other lanes
+                // still hold the broadcast gm_old; the lane 0 landed in ROWM is the new
+                // gm, and since BRC reads take only lane 0, scope 2 receives a clean
+                // scalar gm broadcast to all lanes. The difference likewise keeps
+                // lane 0 only.
                 Mapi::DataCopy<float, Mapi::LoadDist::DIST_BRC_B32>(vOld, rowmPtr + rm);
                 Mapi::Max(vHm, vOld, vR, mFull);
                 Mapi::DataCopy<float, Mapi::StoreDist::DIST_NORM>(rowmPtr + rm, vHm, mFull);
@@ -1111,11 +1216,14 @@ private:
                 Mapi::DataCopy<float, Mapi::StoreDist::DIST_NORM>(dmPtr + rm, vDraw, mFull);
             }
         }
-        // scope 1 的写入要跨 scope 才对 scope 2 的 BRC 读可见：SetFlag/WaitFlag V_S 让标量
-        // 管道等向量管道排空，后续 vcopy 发射时数据已落地（旧版 ComputeRowMax 同款）。
+        // Scope 1's writes must cross the scope boundary to be visible to scope 2's BRC
+        // reads: SetFlag/WaitFlag V_S makes the scalar pipe wait for the vector pipe to
+        // drain, so the data has landed when the later vcopy issues (same as the old
+        // ComputeRowMax).
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
-        // scope 2：BRC 读回 gm/dm 标量广播，算 P、dm 覆写、lsum 折叠与 P 落 16bit 环槽
+        // scope 2: BRC-read the gm/dm scalar broadcasts; compute P, overwrite dm into its
+        // slot, fold lsum, and land P as 16bit into the ring slot
         __VEC_SCOPE__
         {
             Mapi::RegTensor<float> vS0, vS1, vA0, vN0, vN1;
@@ -1131,9 +1239,10 @@ private:
                 Mapi::DataCopy<float, Mapi::LoadDist::DIST_BRC_B32>(vHm, rowmPtr + rm);
                 Mapi::DataCopy<float, Mapi::LoadDist::DIST_BRC_B32>(vDm, dmPtr + rm);
                 Mapi::Exp(vDm, vDm, mFull);
-                // dm 覆写回同槽：全 lane 一致，OUpdateBeat 的 BRC 读不受脏 lane 影响
+                // Overwrite dm back into the same slot: all lanes equal, so OUpdateBeat's
+                // BRC read is immune to dirty lanes
                 Mapi::DataCopy<float, Mapi::StoreDist::DIST_NORM>(dmPtr + rm, vDm, mFull);
-                // P = exp(scale*S - gm)：有效列自变量恒 <= 0
+                // P = exp(scale*S - gm): valid columns' argument is always <= 0
                 Mapi::DataCopy<float, Mapi::LoadDist::DIST_NORM>(vS0, sPtr + ro);
                 Mapi::DataCopy<float, Mapi::LoadDist::DIST_NORM>(vS1, sPtr + ro + 64);
                 Mapi::Muls(vS0, vS0, scale, mFull);
@@ -1144,30 +1253,34 @@ private:
                 Mapi::Min(vS1, vS1, vN1, mFull);
                 Mapi::Exp(vS0, vS0, mFull);
                 Mapi::Exp(vS1, vS1, mFull);
-                // lsum = lsum * dm + rowsum（ReduceSum 只有 lane 0 有效，落位后按列 0 广播读）
+                // lsum = lsum * dm + rowsum (ReduceSum's lane 0 only; land it, then read
+                // back broadcast via column 0)
                 Mapi::Add(vA0, vS0, vS1, mFull);
                 Mapi::ReduceSum(vLs, vA0, mFull);
                 Mapi::DataCopy<float, Mapi::LoadDist::DIST_BRC_B32>(vLo, lsumPtr + rm);
                 Mapi::Mul(vLo, vLo, vDm, mFull);
                 Mapi::Add(vLo, vLo, vLs, mFull);
                 Mapi::DataCopy<float, Mapi::StoreDist::DIST_NORM>(lsumPtr + rm, vLo, mFull);
-                // P 转 16bit 进 UB 环槽
+                // Cast P to 16bit into the UB ring slot
                 CaCastF32To(vT0, vS0, mFull);
                 CaCastF32To(vT1, vS1, mFull);
                 Mapi::DataCopy<T, Mapi::StoreDist::DIST_PACK_B32>(pPtr + ro, vT0, mFull);
                 Mapi::DataCopy<T, Mapi::StoreDist::DIST_PACK_B32>(pPtr + ro + 64, vT1, mFull);
             }
         }
-        // gm / lsum / dm 都在向量管道里写完：StoreML 与 OUpdateBeat 的后续读
-        // （标量 GetValue / 向量广播）依赖这次同步，口径与改动前的 ComputeRowMax 一致。
+        // gm / lsum / dm are all written on the vector pipe: StoreML and OUpdateBeat's
+        // later reads (scalar GetValue / vector broadcast) depend on this sync, same
+        // discipline as the pre-change ComputeRowMax.
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
     }
 
-    // 隔拍合并：把 pvseq 那一拍的 PV（AIC 逐拍 fixpipe 进 CA_UB_PV 环槽）并入 O_run：
-    //   O_run = O_run * dm + PV，dm 用 SoftmaxRows 同拍号写好的 CA_UB_DM 环槽按行广播读。
-    // 空行 sub（rows <= 16 时的 sub1）没有向量工作，但 PV_READY / PV_FREE 必须照常消费 /
-    // 归还：AIC 的 NotifyPvReady / WaitPvFree 都是按 sub 成对发的，缺一份就会死锁。
+    // One-beat-delayed merge: fold beat pvseq's PV (Fixpiped by AIC into the CA_UB_PV ring
+    // slot) into O_run: O_run = O_run * dm + PV, with dm read row-broadcast from the
+    // CA_UB_DM ring slot written by SoftmaxRows under the same sequence number.
+    // The sub with no rows (sub1 when rows <= 16) has no vector work but must still
+    // consume / return PV_READY / PV_FREE: AIC's NotifyPvReady / WaitPvFree are issued per
+    // sub in pairs, and a missing half deadlocks.
     __aicore__ inline void OUpdateBeat(uint32_t pvseq)
     {
         WaitPvReady();
@@ -1197,7 +1310,8 @@ private:
                 }
             }
         }
-        // PV 槽与 dm 槽都已读完（PIPE_V 上置位保证向量读取完成），AIC 可以覆写
+        // Both the PV slot and the dm slot have been read (set on PIPE_V guarantees the
+        // vector reads finished); AIC may overwrite
         NotifyPvFree();
     }
 
@@ -1210,27 +1324,34 @@ private:
         }
     }
 
-    // P：UB 行主序 -> L1 的 A1 环槽，走 A5 的 CV 通道（UB -> L1，硬件是 copy_ubuf_to_cbuf）。
-    // 不经 GM、也不需要 TPipe：AIV 的 MTE3 直接把 32B 片段写进 L1 的 NZ 分形。
-    // UB 里每个 16 列组是一段连续 32B，相邻行隔 CA_HEAD_DIM*2 = 256B，画面见下面的按列描述符。
-    // 落点与改动前 AIC 侧 Nd2Nz 的输出布局逐字节一致，因此 AIC 侧去掉 GM 读回与 Nd2Nz，直接 SplitA。
+    // P: UB row-major -> L1 A1 ring slot via the A5 CV channel (UB -> L1, hardware
+    // copy_ubuf_to_cbuf). No GM and no TPipe needed: AIV's MTE3 writes 32B chunks straight
+    // into L1's NZ fractals. In UB each 16-column group is one contiguous 32B and
+    // adjacent rows are CA_HEAD_DIM*2 = 256B apart; see the per-column descriptors below.
+    // The landing layout is byte-identical to the old AIC-side Nd2Nz output, so the AIC
+    // side dropped the GM read-back and Nd2Nz and does SplitA directly.
     __aicore__ inline void CopyPToL1(const CaTaskDesc& d, uint32_t beat, uint32_t pseq)
     {
-        // 槽号与 AIC 的 pSeq_ 同源：跨任务连续，否则单拍任务会反复压 0 号槽。
+        // Slot number shares its origin with AIC's pSeq_: continuing across tasks,
+        // otherwise single-beat tasks would keep pounding slot 0.
         const uint32_t slot = pseq % CA_P_RING;
         LocalTensor<T> pU(TPosition::VECCALC, CA_UB_P + (pseq % CA_P_UB_SLOTS) * CA_UB_P_SLOT_BYTES,
                           CA_UB_ROWS * CA_HEAD_DIM);
         LocalTensor<T> pL1(TPosition::A1, CA_A1_ADDR_P + slot * CA_P_SLOT_BYTES, CA_A_ELEMS);
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        // 按 16 列组下发：一条描述符 = 一个 16 行分块里的一个 16 列组。源侧相邻行隔
-        // 8 个 32B 块（CA_HEAD_DIM*2 = 256B），目的侧同一分形内 16 个 32B 连续
-        // （dstStride = 0），下一个列组换一个分形（+512B = 32 个 32B 块）。
-        // 描述符数 = 分块数 x 8，比逐行写法（行数 x 1）少一半，且 MTE3 的 burst 数不变。
-        // 落点与逐行写法逐字节一致，AIC 侧仍然直接 SplitA。
-        // 大 M 口径（与 PvBeat 的 wideP 同条件）：P 的 L1 布局改成整面板交错，第 g 个
-        // 16 列组的分形基址 = g*rows*16，本 sub 的行段在分形里连续。每条描述符仍不跨
-        // 16 行（硬件 dst 同分形内连续，跨分形块就要换基址），只是基址按列组整段排。
+        // Issue per 16-column group: one descriptor = one 16-column group within one
+        // 16-row block. Source: adjacent rows are 8 32B chunks apart
+        // (CA_HEAD_DIM*2 = 256B). Destination: 16 32B chunks are contiguous inside the
+        // same fractal (dstStride = 0), and the next column group moves to the next
+        // fractal (+512B = 32 chunks). Descriptor count = blocks x 8, half of the
+        // per-row form (rows x 1) with the same MTE3 burst count; the landing is
+        // byte-identical so AIC still does SplitA directly.
+        // Big-M form (same condition as PvBeat's wideP): P's L1 layout switches to
+        // whole-panel interleaved, the fractal base of column group g = g*rows*16, and
+        // this sub's row range is contiguous inside the fractal. Descriptors still never
+        // cross 16 rows (hardware dst is contiguous inside one fractal; crossing blocks
+        // means switching bases) -- only the bases are laid out per column group.
         const uint32_t nbCount = CaCeilDiv(d.rows, CA_BLOCK_CUBE);
         const bool wideP = (d.rows % CA_BLOCK_CUBE == 0u) && (nbCount > 1u);
         for (uint32_t c = 0; c < CaCeilDiv(nRows_, CA_BLOCK_CUBE); ++c) {
@@ -1240,62 +1361,70 @@ private:
             const uint32_t rowBase = begin_ + c * CA_BLOCK_CUBE;
             const uint32_t blkBase = wideP ? 0u : (rowBase / CA_BLOCK_CUBE) * CA_BLOCK_CUBE * CA_HEAD_DIM;
             DataCopyParams cp;
-            cp.blockCount = static_cast<uint16_t>(cnt);                              // 本分块的行数
-            cp.blockLen = 1u;                                                        // 32B = 16 个 T
-            cp.srcStride = static_cast<uint16_t>(CA_HEAD_DIM / CA_C0 - 1u);           // 跨行 7 个 32B
-            cp.dstStride = 0u;                                                       // 分形内连续
+            cp.blockCount = static_cast<uint16_t>(cnt);                              // rows in this block
+            cp.blockLen = 1u;                                                        // 32B = 16 T
+            cp.srcStride = static_cast<uint16_t>(CA_HEAD_DIM / CA_C0 - 1u);           // 7 chunks between rows
+            cp.dstStride = 0u;                                                       // contiguous in fractal
             for (uint32_t g = 0; g < CA_HEAD_DIM / CA_C0; ++g) {
                 const uint32_t dstOff = wideP ? (g * d.rows * CA_C0 + rowBase * CA_C0)
                                               : (blkBase + g * CA_BLOCK_CUBE * CA_C0);
                 DataCopy(pL1[dstOff], pU[ubBase + g * CA_C0], cp);
             }
         }
-        // 8 条描述符全部发完才置 P_READY（flag 挂在 MTE3 上，天然排在它们之后）
+        // P_READY set only after all descriptors issued (the flag rides MTE3, naturally
+        // queued behind them)
         PipeBarrier<PIPE_MTE3>();
         NotifyPReady();
-        // 该 UB 槽 CA_P_UB_SLOTS 拍之后才被向量覆写：这里只置信用，本拍不等，
-        // 让这笔 MTE3 压在下一拍的向量之下。等待点见 SoftmaxBeat。
-        // 用 id 2/3，避开 OUTPUT 缓冲的 MTE3_V(EVENT_ID0)，否则两次 Set 一次 Wait 会合并。
+        // This UB slot is not overwritten by the vector pipe until CA_P_UB_SLOTS beats
+        // later: only set the credit here, no wait in this beat, letting the MTE3 overlap
+        // the next beat's vector work. Wait site: see SoftmaxBeat. Uses ids 2/3 to stay
+        // apart from the OUTPUT buffer's MTE3_V(EVENT_ID0), otherwise two Sets against
+        // one Wait would merge.
         SetFlag<HardEvent::MTE3_V>((pseq % CA_P_UB_SLOTS) == 0u ? CA_PUB_S0 : CA_PUB_S1);
     }
 
     __aicore__ inline void SoftmaxBeat(const CaTaskDesc& d, uint32_t beat)
     {
-        // P 的 UB 槽号跨任务连续递增：单拍任务下 beat 每任务从 0 重启，
-        // 若按 beat 取槽，信用（SetFlag/WaitFlag）会在任务边界上错位。
+        // P's UB slot number increases continuously across tasks: with a single-beat
+        // task, beat restarts at 0 every task, and slotting by beat would misalign the
+        // credits (SetFlag/WaitFlag) at task boundaries.
         const uint32_t pseq = pUbSeq_;
         ++pUbSeq_;
         WaitSReady();
         __local_mem__ float* sPtr = UbF32(CA_UB_S + (beat % CA_S_RING) * CA_S_SLOT_BYTES);
 
-        // 本拍的有效列数（尾块需要掩码）
+        // Valid columns this beat (tail block needs the mask)
         const uint32_t nRealBase = beat * CA_KV_TILE;
         uint32_t nReal = (d.segValid > nRealBase) ? (d.segValid - nRealBase) : 0u;
         if (nReal > CA_KV_TILE) {
             nReal = CA_KV_TILE;
         }
         if (nReal == 0u) {
-            nReal = 1u; // ParseTask 保证 kvLoops 与 segValid 一致，这里只做兜底
+            nReal = 1u; // ParseTask keeps kvLoops and segValid consistent; this is only a floor guard
         }
 
         if (nRows_ != 0u) {
-            // online 口径：每拍都要折行最大。两份掩码行各建一份：BIGV 版供 max pass
-            //（无效列压 CA_MINV 不参与取最大），SoftClamp 版供 P pass（无效列 exp 归零）
+            // Online: fold the row max every beat. Build both mask rows: the BIGV one for
+            // the max pass (invalid columns never win), the SoftClamp one for the P pass
+            // (invalid columns exp to zero)
             BuildMaskRow(CA_UB_MASKB, nReal, CA_BIGV);
             BuildMaskRow(CA_UB_MASK, nReal, SoftClampV());
-            // 本拍要写的 P 槽上一轮的 MTE3 必须读完（信用在 CA_P_UB_SLOTS 拍之前置位）
+            // The previous round's MTE3 of the P slot being written this beat must have
+            // finished reading (credit set CA_P_UB_SLOTS beats earlier)
             if (pseq >= CA_P_UB_SLOTS) {
                 WaitFlag<HardEvent::MTE3_V>((pseq % CA_P_UB_SLOTS) == 0u ? CA_PUB_S0 : CA_PUB_S1);
             }
             SoftmaxRows(sPtr, pseq);
         }
-        // S 槽已读完（PIPE_V 上置位，保证向量读取完成），AIC 可以覆写
+        // S slot fully read (set on PIPE_V guarantees the vector reads); AIC may overwrite
         NotifySFree();
 
-        // 任务边界已由 RunTask 末尾的 S_FREE / PV_FREE 信用补齐兜住（AIV 把本任务最后一拍的
-        // S 与 PV 全部消费完才归还最后的信用，AIC 收到才进下一个任务），所以跨任务不需要
-        // 额外的 P_FREE 保护；而按 pseq 判会在多任务之后触发跨任务的等待，mode 4 的 flag
-        // 只是事件寄存器，AIC 早期置的位不会累积，实测 b=8 kv=300 直接死锁。
+        // Task boundaries are already covered by RunTask's tail S_FREE / PV_FREE credit
+        // top-ups (the AIV consumes this task's last S and PV beats fully before
+        // returning the final credits, and AIC waits for them before the next task), so no
+        // extra P_FREE guard is needed across tasks; gating on pseq would trigger
+        // cross-task waits after several tasks, and mode-4 flags are event registers only
+        // -- bits AIC set early do not accumulate; measured b=8 kv=300 deadlocked outright.
         if (beat >= CA_P_RING) {
             WaitPFree();
         }
@@ -1305,16 +1434,17 @@ private:
             NotifyPReady();
         }
 
-        // 隔拍合并：本拍 P 已发出，把上一拍的 PV 并进 O_run——PV(beat-1) 的 Mmad + fixpipe
-        // 链与本拍 softmax 重叠，这里的等待通常已落地；最后一拍在 RunTask 收尾处补。
+        // One-beat-delayed merge: this beat's P is out, so fold the previous beat's PV
+        // into O_run -- the PV(beat-1) Mmad + fixpipe chain overlaps this beat's softmax
+        // and normally landed already; the last beat is topped up in RunTask's epilogue.
         if (beat > 0u) {
             OUpdateBeat(pseq - 1u);
         }
     }
 
-    // out = O / l，转 T 落到 CA_UB_OUT
-    // 1/l 不再用标量逐行求：直接按行广播 l 做向量 Div，省掉 StoreInverseL 的
-    // 32 次 GetValue/SetValue 与两对 V_S / S_V 同步。
+    // out = O / l, cast to T into CA_UB_OUT
+    // No scalar per-row reciprocal anymore: broadcast l per row and use a vector Div,
+    // saving StoreInverseL's 32 GetValue/SetValue pairs and two V_S / S_V syncs.
     __aicore__ inline void ScaleAndCast()
     {
         __local_mem__ float* oPtr = UbF32(CA_UB_O);
@@ -1351,10 +1481,11 @@ private:
                tiling_->headDim;
     }
 
-    // 输出行回写 GM：同一 q 行内的 groupSize 个 head 在 GM 里相邻，相邻 q 行之间固定跳
-    // qHeads 个 head，因此整段可以用一个多块描述符发完。原来每个 q 行单独一次 DataCopy，
-    // q=64 形状每任务 8~16 次 1 KB 小搬运，每次都要付固定的搬运启动开销（实测 0.07~0.2 µs/次），
-    // 这是 AIV 侧 MTE3 占比偏高的直接原因之一。
+    // Output row write-back to GM: the groupSize heads of one q row are adjacent in GM and
+    // adjacent q rows jump by a fixed qHeads heads, so one multi-block descriptor covers
+    // the whole range. The old per-q-row DataCopy meant 8-16 tiny 1 KB moves per task on
+    // q=64 shapes, each paying the fixed copy-startup overhead (measured 0.07-0.2 us
+    // each) -- a direct cause of AIV's elevated MTE3 share.
     __aicore__ inline void CopyRowsToGm(const CaTaskDesc& d, const LocalTensor<T>& src, uint32_t begin,
                                         uint32_t rows)
     {
@@ -1366,7 +1497,7 @@ private:
             DataCopyParams cp;
             cp.blockCount = static_cast<uint16_t>(rows / g);
             cp.blockLen = static_cast<uint16_t>(blkBytes / 32u);
-            cp.srcStride = 0; // UB 侧各块连续
+            cp.srcStride = 0; // UB-side chunks contiguous
             cp.dstStride = static_cast<uint16_t>(gapBytes / 32u);
             DataCopy(outGm_[OutputElem(d, begin)], src, cp);
             return;
@@ -1386,9 +1517,10 @@ private:
 
     __aicore__ inline void WriteOutput(const CaTaskDesc& d)
     {
-        // online：O_run / lsum 已由逐拍 SoftmaxRows + OUpdateBeat（含 RunTask 收尾补拍）备齐，
-        // 不再有 ReduceRows 与 O 缓冲信用；本 sub 分不到行时直接返回（PV 配对应 SoftmaxBeat /
-        // OUpdateBeat 已按拍成对处理完）。
+        // Online: O_run / lsum are already prepared by the per-beat SoftmaxRows +
+        // OUpdateBeat (incl. RunTask's final top-up beat); no ReduceRows and no O-buffer
+        // credits remain. Return directly when this sub gets no rows (the PV pairing was
+        // fully handled per beat in SoftmaxBeat / OUpdateBeat).
         if (nRows_ == 0u) {
             return;
         }
@@ -1396,10 +1528,12 @@ private:
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         LocalTensor<T> outL = UbTTensor(CA_UB_OUT, CA_UB_ROWS * CA_HEAD_DIM);
-        // 同一 q 行内的 groupSize 个 head 在 GM 里相邻，相邻 q 行之间固定跳 qHeads 个 head，
-        // 整段用一个多块描述符发完（见 CopyRowsToGm）。
+        // The groupSize heads of one q row are adjacent in GM and adjacent q rows jump by
+        // a fixed qHeads heads; one multi-block descriptor for the whole range (see
+        // CopyRowsToGm).
         CopyRowsToGm(d, outL, begin_, nRows_);
-        // OUT 缓冲下一任务要被向量覆写：等本轮 MTE3 读完
+        // The OUT buffer is overwritten by the vector pipe in the next task: wait for this
+        // round's MTE3 reads
         SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
     }
@@ -1418,7 +1552,8 @@ private:
         return (static_cast<uint64_t>(taskIdx) * tiling_->mergeSlotBytes) / sizeof(float);
     }
 
-    // m/l 区：两个 AIV sub 各有独立 2*CA_MAX_R 个 float，避免同核 sub0/sub1 互相覆盖
+    // m/l area: each of the two AIV subs has its own 2*CA_MAX_R floats, so same-core
+    // sub0/sub1 cannot clobber each other
     __aicore__ inline uint64_t MLSlotElem(uint32_t taskIdx) const
     {
         const uint32_t rows = tiling_->rowsPerTask;
@@ -1431,7 +1566,8 @@ private:
         (void)d;
         LocalTensor<float> mL = UbF32Tensor(CA_UB_ML, 2 * CA_MAX_R);
         LocalTensor<float> lsum = UbF32Tensor(CA_UB_LSUM, CA_UB_ROWS * 64);
-        // 每行的 m 取本 sub 的 CA_UB_ROWM（online 逐拍折叠后的最终运行最大）
+        // Per-row m comes from this sub's CA_UB_ROWM (the final running max after per-beat
+        // online folding)
         LocalTensor<float> rowm = UbF32Tensor(CA_UB_ROWM, CA_UB_ROWS * 64);
         SetFlag<HardEvent::V_S>(EVENT_ID0);
         WaitFlag<HardEvent::V_S>(EVENT_ID0);
@@ -1440,7 +1576,7 @@ private:
             if (r >= begin_ && (r - begin_) < nRows_) {
                 mv = rowm.GetValue((r - begin_) * 64);
             }
-            mL.SetValue(r, mv); // m：逐行独立，kSeg>1 合并时取组内最大
+            mL.SetValue(r, mv); // m: per-row independent; merge across kSeg takes the group max
             float lv = 0.0f;
             if (r >= begin_ && (r - begin_) < nRows_) {
                 lv = lsum.GetValue((r - begin_) * 64);
@@ -1452,7 +1588,8 @@ private:
         SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
         DataCopy(mergeGm_[MLSlotElem(taskIdx)], mL, 2 * CA_MAX_R);
-        // 必须在跨核 SyncAll 之前确保 mL 落地，否则合并方读到 l=0 会把整行清零
+        // mL must land before the cross-core SyncAll, otherwise the merging side reads
+        // l=0 and zeroes the whole row
         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
     }
@@ -1478,26 +1615,27 @@ private:
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
         LocalTensor<float> oL = UbF32Tensor(CA_UB_O, CA_UB_ROWS * CA_HEAD_DIM);
-        // merge 槽里本 sub 的行是连续的，一次 DataCopy 搬完
+        // This sub's rows in the merge slot are contiguous; one DataCopy covers them
         DataCopy(mergeGm_[base + static_cast<uint64_t>(begin_) * CA_HEAD_DIM], oL, nRows_ * CA_HEAD_DIM);
         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
         StoreML(TaskIdxOfSeg(d, d.kvSegIdx), d);
     }
 
-    // kSeg > 1：把一个 (batch, kvHead, qRowTile) 下各 segment 的 O / l 用组内最大 m* 归一后合并
+    // kSeg > 1: merge the O / l of every segment under one (batch, kvHead, qRowTile),
+    // renormalized by the group maximum m*
     __aicore__ inline void MergeTask(const CaTaskDesc& d)
     {
         const uint32_t begin = CaSubBegin(d.rows, subIdx_);
         const uint32_t nRows = CaSubRows(d.rows, subIdx_);
         LocalTensor<float> mL = UbF32Tensor(CA_UB_ML, 2 * CA_MAX_R);
-        // merge 累加器按本 sub 的 nRows 分配，行号用本 sub 内局部下标
+        // The merge accumulator is sized to this sub's nRows; row indices are sub-local
         LocalTensor<float> totO = UbF32Tensor(CA_UB_MRG, CA_UB_ROWS * CA_HEAD_DIM);
         LocalTensor<float> oL = UbF32Tensor(CA_UB_O, CA_UB_ROWS * CA_HEAD_DIM);
         LocalTensor<float> mStar = UbF32Tensor(CA_UB_SCAL + CA_SCAL_MRG, CA_MAX_R);
         LocalTensor<float> denL = UbF32Tensor(CA_UB_SCAL + CA_SCAL_TMP, 32);
 
-        // 1) 组内最大值 m*
+        // 1) group maximum m*
         for (uint32_t i = 0; i < nRows; ++i) {
             mStar.SetValue(i, CA_MINV);
         }
@@ -1514,8 +1652,7 @@ private:
             }
         }
 
-        // 2) 累加 O 与分母
-        // 累加 O 与分母
+        // 2) accumulate O and the denominators
         Duplicate(totO, 0.0f, CA_UB_ROWS * CA_HEAD_DIM);
         for (uint32_t i = 0; i < nRows; ++i) {
             denL.SetValue(i, 0.0f);
@@ -1547,15 +1684,16 @@ private:
             PipeBarrier<PIPE_V>();
             Add(totO, totO, oL, nRows * CA_HEAD_DIM);
             PipeBarrier<PIPE_V>();
-            // oL 在下一轮被重新 DataCopy 覆盖：必须等本轮 V 读完，否则丢数据
+            // oL gets re-DataCopied next round: must wait for this round's V reads or data
+            // is lost
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         }
 
-        // 3) 归一化并写回
+        // 3) normalize and write back
         LocalTensor<T> outL = UbTTensor(CA_UB_OUT, CA_UB_ROWS * CA_HEAD_DIM);
-        // 先在 UB 里把本 sub 的所有行都归一化/转型完，再一次性同步给 MTE3：
-        // 原来每行一对 V_MTE3 / MTE3_V，32 行就是 64 次往返。
+        // Normalize/cast all of this sub's rows in UB first, then sync to MTE3 once: the
+        // old per-row V_MTE3 / MTE3_V pairs meant 64 round-trips for 32 rows.
         for (uint32_t i = 0; i < nRows; ++i) {
             const float den = denL.GetValue(i);
             const float inv = den > 0.0f ? (1.0f / den) : 0.0f;
@@ -1564,7 +1702,8 @@ private:
         }
         SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
         WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
-        // 相邻 q 行在 GM 里按固定间隔排布，整段用一个多块描述符发完（见 CopyRowsToGm）
+        // Adjacent q rows sit at a fixed GM spacing; one multi-block descriptor for the
+        // whole range (see CopyRowsToGm)
         CopyRowsToGm(d, outL, begin, nRows);
         SetFlag<HardEvent::MTE3_S>(EVENT_ID0);
         WaitFlag<HardEvent::MTE3_S>(EVENT_ID0);
@@ -1579,12 +1718,13 @@ private:
     uint32_t begin_;
     uint32_t nRows_;
     float scaleV_;
-    uint32_t effSeg_;  // 按实际 kvLen 推出的生效段数（1 = 不需要 merge）
-    // P 的 UB 双槽信用：事件 id 用 2/3，与 OUTPUT 缓冲的 MTE3_V(EVENT_ID0) 隔离。
-    // 同一 id 上 Set/Wait 必须严格交替，所以槽号用跨任务连续的 pUbSeq_ 而不是 beat。
+    uint32_t effSeg_;  // effective segment count derived from actual kvLen (1 = no merge)
+    // P's UB dual-slot credits: event ids 2/3, isolated from the OUTPUT buffer's
+    // MTE3_V(EVENT_ID0). Set/Wait on one id must strictly alternate, hence the slot number
+    // uses the cross-task-continuous pUbSeq_ instead of beat.
     static constexpr int32_t CA_PUB_S0 = 2;
     static constexpr int32_t CA_PUB_S1 = 3;
-    uint32_t pUbSeq_ = 0u;  // 跨任务连续的 P 拍号
+    uint32_t pUbSeq_ = 0u;  // cross-task-continuous P beat counter
 };
 
 } // namespace ca
