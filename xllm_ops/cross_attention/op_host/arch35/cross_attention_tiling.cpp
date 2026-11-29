@@ -72,8 +72,11 @@ int32_t ComputeCrossAttentionTiling(const CrossAttentionShape& shape, float scal
     if (coreNum > CA_MAX_CORE) {
         coreNum = CA_MAX_CORE;
     }
-    const uint32_t kSegMax = shape.maxNumBlocksPerBatch < 4u ? shape.maxNumBlocksPerBatch : 4u;
-    const uint32_t kSeg = ClampU32(coreNum / baseTaskNum, 1u, kSegMax);
+    // kSeg <= 4 is the measured sweet spot: 8 segments neither helps long KV
+    // (kv2048 b=1: 41.0 vs 41.8 us) nor short KV (regresses), and each extra
+    // segment costs a merge-slot write + barrier round.
+    const uint32_t kSegCap = shape.maxNumBlocksPerBatch < 4u ? shape.maxNumBlocksPerBatch : 4u;
+    const uint32_t kSeg = ClampU32(coreNum / baseTaskNum, 1u, kSegCap);
     const uint32_t totalTaskNum = baseTaskNum * kSeg;
     const uint32_t usedCoreNum = totalTaskNum < coreNum ? totalTaskNum : coreNum;
 

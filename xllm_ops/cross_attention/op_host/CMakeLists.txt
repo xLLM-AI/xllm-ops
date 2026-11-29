@@ -15,45 +15,33 @@ if (BUILD_OPEN_PROJECT)
     )
 endif()
 
-# Compile options are grouped per compute unit so that a joint build
-# ("-c ascend910b;ascend950") cannot leak one CATLASS_ARCH into the other kernels.
-# Ascend950 (arch35 / DAV_3510) needs the 3510 catlass constants (BYTE_PER_BLK_FP=64, MX_*) plus the
-# CV channel; the Atlas A2/A3 path keeps 2201.
+# One kernel is generated per build, so the options follow the current
+# ASCEND_COMPUTE_UNIT via an if switch instead of per-compute-unit registration.
+# Ascend950 (arch35 / DAV_3510) needs the 3510 catlass constants (BYTE_PER_BLK_FP=64, MX_*)
+# plus the CV channel, and registers tilingKey 3510 to match its 128B tiling data
+# (the default key 0 keeps the A2 catlass 112B layout); the Atlas A2/A3 path keeps 2201.
+string(TOLOWER "${ASCEND_COMPUTE_UNIT}" _CA_UNIT_LOWER)
+if(_CA_UNIT_LOWER MATCHES "ascend950")
+    set(CA_ARCH_OPTS
+        -DCATLASS_ARCH=3510
+        -DENABLE_CV_COMM_VIA_SSBUF=true
+        --tiling_key=3510)
+else()
+    set(CA_ARCH_OPTS
+        -DCATLASS_ARCH=2201)
+endif()
+
 add_ops_compile_options(
     OP_NAME CrossAttention
-    COMPUTE_UNIT "ascend910b;ascend910_9391;ascend910_9381;ascend910_9372;ascend910_9392;ascend910_9382;ascend910_9362"
     OPTIONS --cce-auto-sync=on
             -Wno-deprecated-declarations
             -Werror
             -Wno-error
             -g
-            -DCATLASS_ARCH=2201
+            ${CA_ARCH_OPTS}
             -I${CANN_3RD_LIB_PATH}/catlass/include
             -I${CMAKE_CURRENT_LIST_DIR}/../third_party/catlass/include
             -I${CMAKE_CURRENT_LIST_DIR}/../../../
-)
-
-add_ops_compile_options(
-    OP_NAME CrossAttention
-    COMPUTE_UNIT ascend950
-    OPTIONS --cce-auto-sync=on
-            -Wno-deprecated-declarations
-            -Werror
-            -Wno-error
-            -g
-            -DCATLASS_ARCH=3510
-            -DENABLE_CV_COMM_VIA_SSBUF=true
-            -I${CANN_3RD_LIB_PATH}/catlass/include
-            -I${CMAKE_CURRENT_LIST_DIR}/../third_party/catlass/include
-            -I${CMAKE_CURRENT_LIST_DIR}/../../../
-)
-
-# Ascend950 kernel json 以 tilingKey 3510 注册，匹配 CrossAttention_3510 的
-# 128B tiling 数据（默认 key 0 沿用 A2 catlass 的 112B 布局）
-add_ops_tiling_keys(
-    OP_NAME CrossAttention
-    COMPUTE_UNIT ascend950
-    TILING_KEYS 3510
 )
 
 if (NOT BUILD_OPS_RTY_KERNEL)
