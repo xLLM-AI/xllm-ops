@@ -202,7 +202,7 @@ def scatter_nd_update_v2_npu(var, indices, updates, strides):
 
 
 # quant_lightning_indexer_v2_metadata_va (AICPU-only metadata producer for the
-# QLI v3 candidate path): builds the 1024 x int32 per-core tiling metadata that
+# QLI V2 candidate path): builds the 1024 x int32 per-core tiling metadata that
 # the fused top-k kernel consumes. Every tensor input is optional; the output
 # device is resolved from the first present tensor. Returns the 1024-length
 # int32 metadata tensor.
