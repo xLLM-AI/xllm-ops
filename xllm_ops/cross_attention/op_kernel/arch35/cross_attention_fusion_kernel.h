@@ -97,8 +97,11 @@ struct CaTaskDesc {
     uint32_t kvLoops; // beat count
     uint32_t segStartBlock;
     uint32_t segValid;
+    uint32_t winGen;    // F1: task identity stamping the AIC block-table window cache
     uint64_t qHeadBase; // element offset of q row 0, first head of this tier
 };
+
+#include "cross_attention_tailfill.h"
 
 __aicore__ inline void ParseTask(const __gm__ CrossAttentionTilingData* t, uint32_t taskIdx,
                                  const GlobalTensor<int64_t>& lensGm, CaTaskDesc& d)
@@ -146,6 +149,7 @@ __aicore__ inline void ParseTask(const __gm__ CrossAttentionTilingData* t, uint3
     }
     d.segValid = static_cast<uint32_t>(valid);
     d.kvLoops = CaCeilDiv(d.segValid, t->kvTile);
+    d.winGen = taskIdx;
 
     d.qHeadBase = ((static_cast<uint64_t>(d.batchIdx) * t->qSeqlen + qRowStart) * t->qHeads +
                    static_cast<uint64_t>(d.kvHeadIdx) * t->groupSize + gBase) *
@@ -205,7 +209,19 @@ public:
         pvASlot_ = 0u;
         vHead_ = false;
         effSeg_ = CaEffSeg(t, lensGm_);
+        // F1: hoist the tiling constants the hot path used to re-read from GM on every
+        // access into one load per launch.
+        tc_.Load(t);
+        winGen_ = 0xFFFFFFFFu;
+        winN_ = 0u;
     }
+
+    // F1: register-resident tiling constants (loaded in Init; AIC hot path never
+    // touches tiling_ GM again inside the beat loops below)
+    CaTilingConst tc_;
+    int32_t physWin_[CA_BT_WIN]; // F1: block-table rows of the current task
+    uint32_t winGen_;            // task stamp owning physWin_
+    uint32_t winN_;              // valid rows in physWin_
 
     __aicore__ inline void Process()
     {
@@ -220,13 +236,13 @@ public:
         CaTaskDesc cur;
         uint32_t taskIdx = coreIdx_;
         bool haveCur = false;
-        while (taskIdx < tiling_->totalTaskNum) {
+        while (taskIdx < tc_.totalTaskNum) {
             ParseTask(tiling_, taskIdx, lensGm_, cur);
             if (cur.kvLoops != 0u) {
                 haveCur = true;
                 break;
             }
-            taskIdx += tiling_->usedCoreNum;
+            taskIdx += tc_.usedCoreNum;
         }
         if (haveCur) {
             // Cold start has nothing in flight, so the V first window joins the front
@@ -393,25 +409,66 @@ private:
         CrossCoreWaitFlag<4>(CA_FLAG_S_FREE + CA_FLAG_SUB_STRIDE);
     }
 
-    __aicore__ inline uint64_t KVElemBase(const CaTaskDesc& d, uint32_t beat) const
+    __aicore__ inline uint64_t KVElemBase(const CaTaskDesc& d, uint32_t beat)
     {
-        const uint32_t logicalBlock = d.segStartBlock + beat;
-        const int32_t physBlock =
-            btGm_.GetValue(static_cast<int64_t>(d.batchIdx) * tiling_->maxNumBlocksPerBatch + logicalBlock);
-        uint64_t off = static_cast<uint64_t>(physBlock) * tiling_->blockSize * tiling_->kvHeads * tiling_->headDim;
-        off += static_cast<uint64_t>(d.kvHeadIdx) * tiling_->headDim;
+        // F1: one block-table window load per task instead of a __gm__ scalar GetValue
+        // per beat (the old path re-read maxNumBlocksPerBatch/blockSize/kvHeads/headDim
+        // plus the row every call). kSeg==1 shapes (the tuning set after F2) fill an
+        // 8-row window on first use of each task; window overflow falls back to the
+        // direct read. kSeg>1 keeps the original per-call read exactly.
+        int32_t physBlock;
+        if (tc_.kSeg == 1u) {
+            if (d.winGen != winGen_) {
+                winGen_ = d.winGen;
+                winN_ = (d.kvLoops < CA_BT_WIN) ? d.kvLoops : CA_BT_WIN;
+                const int64_t rowBase = static_cast<int64_t>(d.batchIdx) * tc_.maxBlocks + d.segStartBlock;
+                for (uint32_t i = 0; i < winN_; ++i) {
+                    physWin_[i] = btGm_.GetValue(rowBase + static_cast<int64_t>(i));
+                }
+            }
+            const uint32_t logicalBlock = d.segStartBlock + beat;
+            physBlock = (beat < winN_)
+                            ? physWin_[beat]
+                            : btGm_.GetValue(static_cast<int64_t>(d.batchIdx) * tc_.maxBlocks + logicalBlock);
+        } else {
+            const uint32_t logicalBlock = d.segStartBlock + beat;
+            physBlock =
+                btGm_.GetValue(static_cast<int64_t>(d.batchIdx) * tc_.maxBlocks + logicalBlock);
+        }
+        uint64_t off = static_cast<uint64_t>(physBlock) * tc_.blockSize * tc_.kvHeads * tc_.headDim;
+        off += static_cast<uint64_t>(d.kvHeadIdx) * tc_.headDim;
         return off;
     }
 
-    __aicore__ inline void BuildKV(const CaTaskDesc& d, uint32_t beat, LocalTensor<T>& b1, GlobalTensor<T>& src)
+    __aicore__ inline void BuildKV(const CaTaskDesc& d, uint32_t beat, LocalTensor<T>& b1, GlobalTensor<T>& src,
+                                   bool vPanel = false)
     {
         const uint64_t off = KVElemBase(d, beat);
+        // F3: the tail beat of the single-segment path loads only the valid rows.
+        // Rows above the trim keep stale L1 bytes; they are value-safe because
+        // softmax masks S columns beyond kvLen to CA_MINV (exp -> exact 0), so the
+        // stale K columns contribute nothing to P and the stale V rows are
+        // multiplied by exact-zero P columns (stale data on this path is always
+        // finite: prior-task panels or zero-init L1 -- a fill+flag redesign to
+        // force zeros was implemented, probed, and removed: the MTE3 fill raced
+        // same-slot MTE2 loads of later beats and corrupted valid rows; probes in
+        // implementation/work). K trims to the exact rows (its straddle S columns
+        // are masked, so Nd2Nz's pad content is irrelevant); V trims to a 16-row
+        // boundary so the straddle rows hold real data instead of pads. kSeg>1
+        // shapes keep the original full-block load untouched.
+        uint32_t nValue = CA_KV_TILE;
+        if (tc_.kSeg == 1u && (beat + 1u) * tc_.kvTile > d.segValid) {
+            nValue = d.segValid - beat * tc_.kvTile;
+            if (vPanel) {
+                nValue = CaAlignUp(nValue, CA_BLOCK_CUBE);
+            }
+        }
         Nd2NzParams nd;
         nd.ndNum = 1;
-        nd.nValue = CA_KV_TILE;
+        nd.nValue = static_cast<uint16_t>(nValue);
         nd.dValue = CA_HEAD_DIM;
         nd.srcNdMatrixStride = 0;
-        nd.srcDValue = tiling_->kvHeads * tiling_->headDim;
+        nd.srcDValue = tc_.kvHeads * tc_.headDim;
         nd.dstNzC0Stride = CA_KV_TILE;
         nd.dstNzNStride = 1;
         nd.dstNzMatrixStride = 0;
@@ -655,7 +712,7 @@ private:
             const uint32_t vs = i % CA_V_L1_SLOTS;
             WaitFlag<HardEvent::MTE1_MTE2>(VFreeId(vs));
             LocalTensor<T> b1(TPosition::B1, VL1Off(i), CA_B_ELEMS);
-            BuildKV(d, i, b1, vGm_);
+            BuildKV(d, i, b1, vGm_, true);
             SetFlag<HardEvent::MTE2_MTE1>(VCopyId(vs));
         }
         vHead_ = true;
@@ -790,7 +847,7 @@ private:
         const uint32_t pf = beat + CA_V_L1_SLOTS;
         if (pf < loops_) {
             WaitFlag<HardEvent::MTE1_MTE2>(VFreeId(vs));
-            BuildKV(d, pf, b1, vGm_);
+            BuildKV(d, pf, b1, vGm_, true);
             SetFlag<HardEvent::MTE2_MTE1>(VCopyId(vs));
         }
         SetFlag<HardEvent::MTE1_M>(EVENT_ID1);

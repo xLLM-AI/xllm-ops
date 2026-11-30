@@ -76,7 +76,14 @@ int32_t ComputeCrossAttentionTiling(const CrossAttentionShape& shape, float scal
     // (kv2048 b=1: 41.0 vs 41.8 us) nor short KV (regresses), and each extra
     // segment costs a merge-slot write + barrier round.
     const uint32_t kSegCap = shape.maxNumBlocksPerBatch < 4u ? shape.maxNumBlocksPerBatch : 4u;
-    const uint32_t kSeg = ClampU32(coreNum / baseTaskNum, 1u, kSegCap);
+    // F2: the multi-segment path costs two global barriers plus one fp32 GM merge
+    // round-trip per task (measured step ~5-6 us for b=1 at kv >= 300, analysis
+    // round1 s2). While the whole batch fits in <= 8 blocks (one <= 1024-token
+    // window) the split can never pay for itself, so force a single segment; every
+    // merge-derived quantity below shrinks consistently (mergeSlotBytes /
+    // mergeTotal become 0, mergeSegBlocks covers all blocks).
+    const uint32_t kSegEffCap = shape.maxNumBlocksPerBatch <= 8u ? 1u : kSegCap;
+    const uint32_t kSeg = ClampU32(coreNum / baseTaskNum, 1u, kSegEffCap);
     const uint32_t totalTaskNum = baseTaskNum * kSeg;
     const uint32_t usedCoreNum = totalTaskNum < coreNum ? totalTaskNum : coreNum;
 
