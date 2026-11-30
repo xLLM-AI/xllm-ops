@@ -653,3 +653,92 @@ def test_capacity_exceeds_query_rows_high_slot_graph_reorder(case_factory, rope)
         for key, value in saved.items():
             assert torch.equal(layer[key].cpu(), value)
     assert pointers == {key: value.data_ptr() for key, value in c.state.items()}
+
+
+def test_rope_grouped_serve_general_batch_sizes_and_padding(case_factory):
+    """Non-8/16 grouped RoPE Serve handles live multi-row verify and padded tails."""
+    c = case_factory(rope=True, rows=24, pages=16, capacity=24)
+    desc = []
+    append = []
+    rowmap = []
+    for i in range(8):
+        desc.append([0, i + 1, 260 + i, i])
+        append.append(c.physical(0, 259 + i))
+        rowmap.append(list(range(8)) + [0] * 16)
+    for i in range(8):
+        desc.append([1, i + 1, 270 + i, 8 + i])
+        append.append(c.physical(1, 269 + i))
+        rowmap.append(list(range(8, 16)) + [0] * 16)
+    for i in range(8):
+        desc.append([0, 0, 0, 16 + i])
+        append.append(-1)
+        rowmap.append([0] * 24)
+    c.desc.copy_(npu(desc))
+    c.append.copy_(npu(append))
+    c.map.copy_(npu(rowmap))
+    c.set_tokens([0, 127, 128, 258, 259, 260, 263, 269, 270, -1, 9999])
+    before = c.snapshots()
+    c.execute()
+    c.check(before)
+
+    for i in range(8):
+        desc[i][2] = 261 + i
+        append[i] = c.physical(0, 260 + i)
+        desc[8 + i][2] = 271 + i
+        append[8 + i] = c.physical(1, 270 + i)
+    c.desc.copy_(npu(desc))
+    c.append.copy_(npu(append))
+    for layer in c.layers:
+        layer["current"].add_(17)
+        layer["current_rope"].add_(19)
+    c.set_tokens(
+        [0, 1, 127, 128, 129, 258, 259, 260, 261, 269, 270, 271, -1, 9999]
+    )
+    before = c.snapshots()
+    c.execute()
+    c.check(before)
+
+
+def test_rope_grouped_serve_shared_and_distinct_physical_pages(case_factory):
+    """Physical (block, offset) grouping merges shared pages without aliasing distinct blocks."""
+    c = case_factory(rope=True, rows=6, pages=12, capacity=6)
+    c.table = npu([[3, 4, 5, 6], [3, 7, 8, 9]])
+    c.desc.copy_(
+        npu([[req, i + 1, 260 + i, req * 3 + i] for req in range(2) for i in range(3)])
+    )
+    c.append.copy_(
+        npu([c.physical(req, 259 + i) for req in range(2) for i in range(3)])
+    )
+    c.map.copy_(
+        npu(
+            [
+                [req * 3, req * 3 + 1, req * 3 + 2, 0, 0, 0]
+                for req in range(2)
+                for _ in range(3)
+            ]
+        )
+    )
+    c.set_tokens([0, 127, 128, 255, 258, 259, 260, 261])
+    before = c.snapshots()
+    c.execute()
+    c.check(before)
+
+    c.state["count"].zero_()
+    c.desc.copy_(npu([[req, 0, 260, req * 3 + i] for req in range(2) for i in range(3)]))
+    c.append.fill_(-1)
+    c.set_tokens([0, 127, 128, 255, 258, 259])
+    before = c.snapshots()
+    c.execute()
+    c.check(before)
+
+
+def test_rope_grouped_serve_flush_boundary(case_factory):
+    """Overflowing per-worker kGroupEntries flushes and resets without dropping misses."""
+    c = case_factory(rope=True, rows=64, pages=36, capacity=64)
+    c.desc.copy_(npu([[row % 2, 0, CAPACITY, row] for row in range(64)]))
+    c.append.fill_(-1)
+    c.topk.fill_(-1)
+    c.topk[:, 0, :2048].copy_(npu(list(range(2048))))
+    before = c.snapshots()
+    c.execute()
+    c.check(before)
