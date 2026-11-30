@@ -155,6 +155,7 @@ class SparseKvPlan final {
   static constexpr int32_t kBufferCount = 14;
   static constexpr int32_t kMetadataValidCountOffset = 0;
   static constexpr int32_t kMetadataBufferBytes = 3 * 32;
+  static constexpr int32_t kMaxExactFp32Integer = 1 << 24;
   static constexpr int32_t kWorkBufferBytes =
       kBufferCount * kMaxTopK * kInt32Bytes + kMetadataBufferBytes;
 
@@ -333,9 +334,10 @@ class SparseKvPlan final {
     // indexer output, after potentially invalid scored positions. Scan every
     // physical position instead of taking the first min(KV length, top-k).
     int32_t valid_count = 0;
-    if constexpr (CompactIndices) {
-      // NoPE uses the same FP32 token range already required by Sort. Reuse
-      // sort scratch before Sort starts; keep original top-k ranks unchanged.
+    if (CompactIndices ||
+        (ExportPlan && row.visible_kv_length <= kMaxExactFp32Integer)) {
+      // Reuse sort scratch before Sort starts; keep original top-k ranks
+      // unchanged.
       LocalTensor<float> tokens_float = sort_temp;
       LocalTensor<uint8_t> positive_mask =
           sorted_pairs.ReinterpretCast<uint8_t>();
@@ -592,17 +594,34 @@ class SparseKvPlan final {
       set_wait_flag<HardEvent::MTE2_S>(HardEvent::MTE2_S);
       DataCopyPad(plan_tokens_[topk_offset], source_tokens, topk_copy_params);
       set_wait_flag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
-      for (int32_t rank = 0; rank < topk_count_; ++rank) {
-        const int32_t value = sparse_indices.GetValue(rank);
-        if (value < -1) sparse_indices.SetValue(rank, -value - 2);
-      }
-      // The immutable miss plan is already published. Order the scalar
-      // decoding before MTE3 publishes the separate attention indices.
-      set_wait_flag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+      set_wait_flag<HardEvent::S_V>(HardEvent::S_V);
+      LocalTensor<float> attention_indices =
+          source_index_storage.ReinterpretCast<float>();
+      Cast(attention_indices,
+           sparse_indices,
+           RoundMode::CAST_ROUND,
+           topk_count_);
+      PipeBarrier<PIPE_V>();
+      Adds(attention_indices, attention_indices, 1.0F, topk_count_);
+      PipeBarrier<PIPE_V>();
+      Abs(attention_indices, attention_indices, topk_count_);
+      PipeBarrier<PIPE_V>();
+      Adds(attention_indices, attention_indices, -1.0F, topk_count_);
+      PipeBarrier<PIPE_V>();
+      Cast(source_index_storage,
+           attention_indices,
+           RoundMode::CAST_ROUND,
+           topk_count_);
+      PipeBarrier<PIPE_V>();
+      set_wait_flag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+      DataCopyPad(selection_sparse_indices_[topk_offset],
+                  source_index_storage,
+                  topk_copy_params);
+    } else {
+      DataCopyPad(selection_sparse_indices_[topk_offset],
+                  sparse_indices,
+                  topk_copy_params);
     }
-    DataCopyPad(selection_sparse_indices_[topk_offset],
-                sparse_indices,
-                topk_copy_params);
     if constexpr (CompactIndices) {
       // Keep the original positional miss encoding for Serve. Compact only
       // the independent attention output, preserving duplicate multiplicity
