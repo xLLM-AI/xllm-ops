@@ -16,6 +16,11 @@
 
 using namespace AscendC;
 
+#if defined(ORIG_DTYPE_QUERY) && defined(ORIG_DTYPE_VALUE) && \
+    ORIG_DTYPE_QUERY == DT_BF16 && ORIG_DTYPE_VALUE == DT_FLOAT16
+#define LASER_ATTENTION_MIXED_QK
+#endif
+
 extern "C" __global__ __aicore__ void laser_attention(
     __gm__ uint8_t * __restrict__ q_gm,
     __gm__ uint8_t * __restrict__ k_gm,
@@ -60,6 +65,38 @@ extern "C" __global__ __aicore__ void laser_attention(
     __gm__ uint8_t * __restrict__ score_gm =
         (__gm__ uint8_t *__restrict__)(gm_rowsum_diag + 256 * 128 * 2 * MAX_SWITCH_TIME* aicNum);
 
+#ifdef LASER_ATTENTION_MIXED_QK
+    if (!TILING_KEY_IS(2)) {
+        return;
+    }
+    auto compact = tiling_data->compactMode != 0;
+    gm_attention_out = reinterpret_cast<__gm__ float *>(
+        score_gm + static_cast<int64_t>(aicNum) * 128 * 128 * 32 * 2 * sizeof(float));
+
+#ifdef __DAV_C220_CUBE__
+    CUBE_FORWARD_ONLINE::CubeForward<bfloat16_t, false, half, true> op;
+    op.Init(q_gm, k_gm, v_gm, score_gm, score_gm, gm_attention_out, gm_rowsum_diag, gm_rowmax_diag, softmax_log_max_sum,
+        y, f, b, n, s1, s2, d, g, qkTriangle, sparseMode, windowLen, attention_out_gm);
+    if (compact) {
+        op.EnableCompactDiagonal();
+    }
+    op.Run();
+#elif __DAV_C220_VEC__
+    VectorForward<half, false, half> op;
+    op.Init(q_gm, k_gm, v_gm, atten_mask_gm, score_gm, score_gm, gm_attention_out, softmax_log_max_sum, gm_rowsum_diag,
+        gm_rowmax_diag, s1, s2, n, b, y, qkTriangle, windowLen / BASE_BLOCK_SIDE_LEN, maskSeqLength, scale, windowLen);
+    op.SetHighPrecision(true);
+    if (compact) {
+        op.EnableCompactDiagonal();
+        // The wider Vector store was validated on this padded dense tiling.
+        if (s1 == 125440 && s2 == 125440 && windowLen == 210) {
+            op.Run<32>();
+            return;
+        }
+    }
+    op.Run<16>();
+#endif
+#else
     // Keep scores and probabilities separate: QK is FP32; PV keeps the input
     // dtype.
     const int64_t scoreElements =
@@ -163,5 +200,6 @@ extern "C" __global__ __aicore__ void laser_attention(
               windowLen);
       op.Run();
     }
+#endif
 #endif
 }

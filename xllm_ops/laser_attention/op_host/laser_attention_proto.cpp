@@ -58,7 +58,8 @@ static ge::graphStatus LaserAttentionInferDtype(gert::InferDataTypeContext *cont
     }
     const ge::DataType queryDtype = context->GetInputDataType(0);
     context->SetOutputDataType(0, ge::DT_FLOAT);
-    context->SetOutputDataType(1, ge::DT_FLOAT);
+    const bool mixed = queryDtype == ge::DT_BF16 && context->GetInputDataType(2) == ge::DT_FLOAT16;
+    context->SetOutputDataType(1, mixed ? ge::DT_BF16 : ge::DT_FLOAT);
     return ge::GRAPH_SUCCESS;
 }
 

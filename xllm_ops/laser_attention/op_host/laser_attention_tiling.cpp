@@ -16,6 +16,8 @@
 
 #include "laser_attention_tiling.h"
 
+#include <cstring>
+
 #include <string>
 #include <cinttypes>
 
@@ -164,6 +166,10 @@ ge::graphStatus LaserAttentionTiling::Tiling4LaserAttention(gert::TilingContext*
     }
 
     const auto qkvShape = queryShape->GetStorageShape(); // [batchSize, headNum, seqSize, headDim]
+    if (qkvShape.GetDimNum() != 4 || keyShape->GetStorageShape().GetDimNum() != 4 ||
+        valueShape->GetStorageShape().GetDimNum() != 4) {
+        return ge::GRAPH_FAILED;
+    }
     int32_t batchSize = qkvShape.GetDim(0);
     int32_t headNum = *pHeadNum;
     int32_t seqSize = qkvShape.GetDim(2);
@@ -193,7 +199,7 @@ ge::graphStatus LaserAttentionTiling::Tiling4LaserAttention(gert::TilingContext*
     int32_t windowLen = 0;
     int32_t queryDim = queryShape->GetStorageShape().GetDim(1);
     int32_t keyDim = keyShape->GetStorageShape().GetDim(1);
-    if (keyDim <= 0) {
+    if (keyDim <= 0 || queryDim % keyDim != 0) {
         return ge::GRAPH_FAILED;
     }
     if (queryDim != keyDim) {
@@ -211,9 +217,7 @@ ge::graphStatus LaserAttentionTiling::Tiling4LaserAttention(gert::TilingContext*
     tilingData.set_windowLen(windowLen);
     tilingData.set_isHighPrecision(*isHighPrecision);
 
-    DoTiling(context);
-
-    return ge::GRAPH_SUCCESS;
+    return DoTiling(context);
 }
 
 static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
@@ -222,7 +226,10 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
         return ge::GRAPH_FAILED;
     }
     LaserAttentionTiling tiling;
-    tiling.Tiling4LaserAttention(context);
+    if (tiling.Tiling4LaserAttention(context) != ge::GRAPH_SUCCESS ||
+        tiling.CheckTiling(context) != ge::GRAPH_SUCCESS) {
+        return ge::GRAPH_FAILED;
+    }
 
     // set block_dim & workspace
     const auto platformInfo = context->GetPlatformInfo();
@@ -236,11 +243,6 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
     } else {
         context->SetBlockDim(aicNum);
     }
-    const auto inputData = context->GetInputTensor(0);
-    if (inputData == nullptr) {
-      return ge::GRAPH_FAILED;
-    }
-    auto dtype = inputData->GetDataType();
     auto workspaces = context->GetWorkspaceSizes(1);
     if (workspaces == nullptr) {
         return ge::GRAPH_FAILED;
@@ -255,8 +257,17 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
 
     auto groupNum = coreGrouNum * coreNumPerGroup;
     auto rowSumSize = batchSize * headNum * seqSize * sizeof(float);
-    const size_t blocksPerCore = dtype == ge::DT_BF16 ? 8 : 64;
-    const size_t scoreBytes = dtype == ge::DT_BF16
+    const auto query = context->GetInputDesc(0);
+    const auto key = context->GetInputDesc(1);
+    const auto value = context->GetInputDesc(2);
+    if (query == nullptr || key == nullptr || value == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    const auto dtype = query->GetDataType();
+    const bool mixed = dtype == ge::DT_BF16 && value->GetDataType() == ge::DT_FLOAT16;
+    const bool uniformBf16 = dtype == ge::DT_BF16 && !mixed;
+    const size_t blocksPerCore = uniformBf16 ? 8 : 64;
+    const size_t scoreBytes = uniformBf16
                                   ? sizeof(float) + sizeof(uint16_t)
                                   : sizeof(uint16_t);
     const size_t scoreWorkspace =
@@ -264,17 +275,51 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
     workspaces[0] = scoreWorkspace + groupNum * 256 * 128 * 8 * 2 * 4 * 2 +
                     rowSumSize + workspaceSize;
 
+    tiling.tilingData.set_compactMode(0);
+    if (mixed) {
+        const auto &qShape = context->GetInputShape(0)->GetStorageShape();
+        const auto &kShape = context->GetInputShape(1)->GetStorageShape();
+        const auto &vShape = context->GetInputShape(2)->GetStorageShape();
+        const auto layout = context->GetAttrs()->GetAttrPointer<char>(2);
+        const int32_t qRows = tiling.tilingData.get_qSeqLength();
+        const int32_t kvRows = tiling.tilingData.get_kSeqLength();
+        const int32_t headDim = tiling.tilingData.get_headDim();
+        const int32_t tailMask = tiling.tilingData.get_windowLen();
+        const auto keepProb = context->GetAttrs()->GetAttrPointer<float>(3);
+        constexpr int32_t rowAlignment = 256;
+        constexpr int32_t maxMixedRows = 147456;
+        if (ascendcPlatform.GetSocVersion() != platform_ascendc::SocVersion::ASCEND910_93 ||
+            groupNum != 24 || key->GetDataType() != ge::DT_BF16 || layout == nullptr ||
+            std::strcmp(layout, "BNSD") != 0 ||
+            keepProb == nullptr || *keepProb != 1.0f ||
+            context->GetOptionalInputShape(3) != nullptr ||
+            context->GetOptionalInputShape(4) != nullptr ||
+            context->GetOptionalInputShape(5) != nullptr ||
+            batchSize != 1 || kShape.GetDim(0) != 1 || vShape.GetDim(0) != 1 ||
+            qShape.GetDim(1) != headNum || kShape.GetDim(1) != vShape.GetDim(1) ||
+            headDim != 128 || kShape.GetDim(3) != headDim || vShape.GetDim(3) != headDim ||
+            qShape.GetDim(2) <= 0 || qShape.GetDim(2) > maxMixedRows ||
+            kShape.GetDim(2) <= 0 || kShape.GetDim(2) > maxMixedRows ||
+            vShape.GetDim(2) != kShape.GetDim(2) ||
+            qRows % rowAlignment != 0 || kvRows % rowAlignment != 0 ||
+            tailMask < 0 || tailMask >= rowAlignment) {
+            return ge::GRAPH_FAILED;
+        }
+        constexpr int32_t minCompactRows = 32768;
+        const bool compact = headNum == 3 && kShape.GetDim(1) == 1 &&
+            qRows == kvRows && qRows >= minCompactRows;
+        tiling.tilingData.set_compactMode(compact);
+        // The mixed kernel stores PV accumulation in FP32 outside of its BF16 output.
+        workspaces[0] += batchSize * headNum * qRows * headDim * sizeof(float);
+        context->SetTilingKey(2);
+    } else {
+        context->SetTilingKey(dtype == ge::DT_BF16 ? 1 : 0);
+    }
+
     tiling.tilingData.SaveToBuffer(context->GetRawTilingData()->GetData(),
         context->GetRawTilingData()->GetCapacity());
     context->GetRawTilingData()->SetDataSize(tiling.tilingData.GetDataSize());
-
-    if (dtype == ge::DT_BF16) {
-        context->SetTilingKey(1);
-    } else {
-        context->SetTilingKey(0); // FP16
-    }
-
-    return tiling.CheckTiling(context);
+    return ge::GRAPH_SUCCESS;
 }
 
 ge::graphStatus TilingPrepareForLaserAttention(gert::TilingParseContext* context)

@@ -76,7 +76,13 @@ public:
         }
     }
 
+    template <int32_t RowmaxStoreRows = 16>
     __aicore__ inline void Run();
+    __aicore__ inline void EnableCompactDiagonal()
+    {
+        compact_diagonal_ = true;
+        address.EnableDenseRoundMapping();
+    }
     __aicore__ inline void SetHighPrecision(bool isHighPrecision)
     {
         this->isHighPrecision = isHighPrecision;
@@ -206,12 +212,16 @@ private:
                                             bool sparse_flag,
                                             int32_t lines);
 
+    __aicore__ __inline__ void LoadScore(const PARAM_SHORT_SEQ_MAX &param,
+        __gm__ WORKSPACE_T *score, __ubuf__ INPUT_T *target);
+    __aicore__ __inline__ void PrefetchScore(int32_t bank, const PARAM_SHORT_SEQ_MAX &param,
+        __gm__ WORKSPACE_T *score, __ubuf__ INPUT_T *target);
     __aicore__ __inline__ void process_line_phase_one_for_short_seq_max(bool is_head_section,
         bool is_tail_section, int32_t qk_triangle, PARAM_SHORT_SEQ_MAX param,
         int32_t ping_pong_flag, bool first_line, __gm__ WORKSPACE_T * attn_score_gm,
         __gm__ INPUT_T * attn_mask_gm, UB_FOR_SHORT_LEN_ATTN_SCORE ub_attn, bool sparse_flag, int32_t lines,
         __ubuf__ INPUT_T* maxJVectorUbAddr, __ubuf__ INPUT_T* lastMaxJVectorUbAddr,
-        __ubuf__ INPUT_T* subMaxValueResultVectorUbAddr, int rowsPerDiag, int rowmax_build_step);
+        __ubuf__ INPUT_T* subMaxValueResultVectorUbAddr, int rowsPerDiag, int rowmax_build_step, bool score_prefetched);
     __aicore__ __inline__ void process_line_phase_one_for_short_seq_exp_and_rowsum(int32_t qk_triangle,
                                                                     PARAM_SHORT_SEQ_MAX param,
                                                                     int32_t ping_pong_flag,
@@ -221,6 +231,7 @@ private:
                                                                     int32_t offset,
                                                                     int32_t lines,
                                                                     bool sparse_flag);
+    template <int32_t RowmaxStoreRows>
     __aicore__ __inline__ void attention_score_short_double_line_one(int32_t sectionLoop, int32_t sectionNum,
         int32_t qk_triangle,  int32_t section_block_nums, int32_t tri_matrix_mask_offset,   // 128*128的三角阵中取第n行
         int32_t each_vector_proc_line_num, int32_t local_section_start_line_offset, bool isa_head_section,
@@ -298,6 +309,7 @@ private:
     float SCALE;
     // INPUT_T SCALE;
     INPUT_T FP16_SMALL_NUM = 5.9604644775390625e-8;
+    bool compact_diagonal_ = false;
     int32_t block_per_core = IF_BF16 ? 8 : 64;
     int32_t ky = 2;
     int32_t SIZE_FP32 = 4;
@@ -769,7 +781,11 @@ VectorForward<INPUT_T, IF_BF16, WORKSPACE_T>::RunBfloat16() {
   set_vector_mask((uint64_t)-1, (uint64_t)-1);
 }
 template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T>
-__aicore__ inline void VectorForward<INPUT_T, IF_BF16, WORKSPACE_T>::Run() {
+template <int32_t RowmaxStoreRows>
+__aicore__ inline void VectorForward<INPUT_T,
+    IF_BF16, WORKSPACE_T>
+::Run()
+{
   if constexpr (IF_BF16) {
     RunBfloat16();
   } else {
@@ -831,12 +847,18 @@ __aicore__ inline void VectorForward<INPUT_T, IF_BF16, WORKSPACE_T>::Run() {
                 rowPerTime = 16;
             }
 
-            rowPerTime = 4;
+            // The compact dense path bounds each padded K section to 32 tiles.
+            // With eight rows each bank needs 32,768 half elements.
+            constexpr int32_t maxWideSectionBlocks = 32;
+            const bool wide = compact_diagonal_ && !section.sparseFlag && section.isTriangle == 0 &&
+                sectionBlockNum > 0 && sectionBlockNum <= maxWideSectionBlocks &&
+                section.processLineNum % 8 == 0;
+            rowPerTime = wide ? 8 : 4;
             allocate_ubuf_for_short_seq_attn_score(&ub_short_seq_attn);
 
             diagExpMaxJMatUbAddr = ub_short_seq_attn.diagExpMaxJMatPingUbAddr;
 
-            attention_score_short_double_line_one(sectionLoop, section.sectionNum, section.isTriangle,
+            attention_score_short_double_line_one<RowmaxStoreRows>(sectionLoop, section.sectionNum, section.isTriangle,
                 section.sectionBlockNums[sectionLoop], section.matrixMaskOffset, section.processLineNum,
                 section.sectionBlockOffset[sectionLoop], section.isHeadSection[sectionLoop],
                 section.isTailSection[sectionLoop], section.diagOffset[sectionLoop],
@@ -887,6 +909,8 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
 ::allocate_ubuf_for_short_seq_attn_score(UB_FOR_SHORT_LEN_ATTN_SCORE * ub_attn_score)
 {
     int32_t offset = 512;
+    const bool wide = rowPerTime == 8;
+    const int32_t score_elements = MAX_LENG_PER_UB_PROC * (wide ? 2 : 1);
     int32_t section_num = 8;
 
     ub_attn_score -> buf_for_cacl_rowmax_fp16 = reinterpret_cast<__ubuf__ INPUT_T *>((uintptr_t)offset);      //  32K
@@ -894,24 +918,26 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
 
     // 2k *4;
     ub_attn_score -> buf_for_vbrcb_rowmax_fp16 = reinterpret_cast<__ubuf__ INPUT_T *>((uintptr_t)offset);     //  1K
-    offset += BASE_BLOCK_SIDE_LEN * SIZE_FP16 * rowPerTime * 2;
+    offset += wide ? 512 : BASE_BLOCK_SIDE_LEN * SIZE_FP16 * rowPerTime * 2;
 
     ub_attn_score -> buf_for_cacl_final_rowmax_fp16 = reinterpret_cast<__ubuf__ INPUT_T *>((uintptr_t)offset);
-    offset += BASE_BLOCK_SIDE_LEN * 2 * rowPerTime * SIZE_FP16 * 2;
+    offset += wide ? 4096 : BASE_BLOCK_SIDE_LEN * 2 * rowPerTime * SIZE_FP16 * 2;
 
     // ub_attn_score -> buf_for_cacl_final_rowmax_fp32 = reinterpret_cast<__ubuf__ float *>((uintptr_t)offset);
 
     ub_attn_score -> buf_for_record_rowmax_fp32= reinterpret_cast<__ubuf__ float *>((uintptr_t)offset);
-    offset += BASE_BLOCK_SIDE_LEN/2*ROUND_UP_8(rowPerTime)* SIZE_FP32 * 2;
+    offset += wide ? 512 : BASE_BLOCK_SIDE_LEN/2*ROUND_UP_8(rowPerTime)* SIZE_FP32 * 2;
 
     //  32K 无pingpong
     ub_attn_score -> cur_buf_for_vbrcb_rowmax_fp32 = reinterpret_cast<__ubuf__ float *>((uintptr_t)offset);
-    offset += BASE_BLOCK_SIDE_LEN * rowPerTime * SIZE_FP32;     // 精修
+    offset += wide ? 512 : BASE_BLOCK_SIDE_LEN * rowPerTime * SIZE_FP32;     // 精修
 
-    offset = 512 + MAX_LENG_PER_UB_PROC * SIZE_FP32;
+    if (!wide) {
+        offset = 512 + MAX_LENG_PER_UB_PROC * SIZE_FP32;
+    }
     //  fp16 attention score 32K
     ub_attn_score -> buf_for_load_attn_score_fp16 = reinterpret_cast<__ubuf__ INPUT_T *>((uintptr_t)offset);
-    offset += MAX_LENG_PER_UB_PROC * SIZE_FP16 * 2;
+    offset += score_elements * SIZE_FP16 * 2;
 
     ub_attn_score -> buf_for_diag_fp32 = reinterpret_cast<__ubuf__ float *>((uintptr_t)offset);
     offset += BASE_BLOCK_SIDE_LEN/2 * SIZE_FP32 * 2;
@@ -939,7 +965,7 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
     offset += BASE_BLOCK_SIDE_LEN/2*BASE_BLOCK_SIDE_LEN* SIZE_FP32;
 
     ub_attn_score -> pp_buf_for_attn_score_fp16[1] = ub_attn_score -> buf_for_load_attn_score_fp16 +
-        MAX_LENG_PER_UB_PROC;
+        score_elements;
     ub_attn_score -> pp_buf_for_attn_score_fp16[0] = ub_attn_score -> buf_for_load_attn_score_fp16;
 
     ub_attn_score -> pp_buf_for_load_one_block_tri_mask_fp16[1] =
@@ -1343,6 +1369,25 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
 /**
 * 8192长度以下的序列计算max
 */
+template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T>
+__aicore__ __inline__ void VectorForward<INPUT_T, IF_BF16, WORKSPACE_T>::LoadScore(
+    const PARAM_SHORT_SEQ_MAX &param, __gm__ WORKSPACE_T *score, __ubuf__ INPUT_T *target)
+{
+    copy_gm_to_ubuf(target, score + param.section_start_line_offset, 0, param.section_block_num,
+        BASE_BLOCK_SIDE_LEN * rowPerTime / 16,
+        (BASE_BLOCK_DATA_NUM - rowPerTime * BASE_BLOCK_SIDE_LEN) / 16, 0);
+}
+
+template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T>
+__aicore__ __inline__ void VectorForward<INPUT_T, IF_BF16, WORKSPACE_T>::PrefetchScore(
+    int32_t bank, const PARAM_SHORT_SEQ_MAX &param, __gm__ WORKSPACE_T *score, __ubuf__ INPUT_T *target)
+{
+    const auto id = bank == 0 ? EVENT_ID0 : EVENT_ID1;
+    wait_flag(PIPE_MTE3, PIPE_MTE2, id);
+    LoadScore(param, score, target);
+    set_flag(PIPE_MTE2, PIPE_V, id);
+}
+
 template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inline__ void VectorForward<INPUT_T,
     IF_BF16, WORKSPACE_T>::process_line_phase_one_for_short_seq_max(bool is_head_section,
     bool is_tail_section, int32_t qk_triangle, PARAM_SHORT_SEQ_MAX param, int32_t ping_pong_flag,
@@ -1352,7 +1397,7 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
     __ubuf__ INPUT_T* lastMaxJVectorUbAddr,
     __ubuf__ INPUT_T* subMaxValueResultVectorUbAddr,
     int rowsPerDiag,
-    int rowmax_build_step)
+    int rowmax_build_step, bool score_prefetched)
 // 折半求
 {
     event_t event_ids[] = {EVENT_ID1, EVENT_ID2, EVENT_ID3, EVENT_ID4, EVENT_ID5, EVENT_ID6};
@@ -1388,14 +1433,9 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
     __ubuf__ float * cur_buf_for_score_fp32 = (__ubuf__ float *)ub_attn.buf_for_cacl_rowmax_fp16;
     // 读取Score;
 
-    copy_gm_to_ubuf(
-        cur_buf_for_attn_score_fp16,
-        attn_score_gm + param.section_start_line_offset,     // param.section_start_line_offset  待确认为什么？？
-        0,                  // sid 一般0
-        param.section_block_num,    // 整行两个section全搬运进来
-        BASE_BLOCK_SIDE_LEN * rowPerTime / 16,               // burst_len 32B unit
-        (BASE_BLOCK_DATA_NUM - rowPerTime * BASE_BLOCK_SIDE_LEN) / 16,     // src stride 即burst stride   128*127/16
-        0);
+    if (!score_prefetched) {
+        LoadScore(param, attn_score_gm, cur_buf_for_attn_score_fp16);
+    }
 
     int32_t cur_core_index = get_block_idx();
     int32_t vector_id = get_subblockid();
@@ -1429,11 +1469,23 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
             srcGap / 16,     // src stride 即burst stride // src gap // gm中连续存储，
             0); // dst stride
     }
-    set_flag(PIPE_MTE2, PIPE_V, event_id);
+    if (!score_prefetched) {
+        set_flag(PIPE_MTE2, PIPE_V, event_id);
+    }
     wait_flag(PIPE_MTE2, PIPE_V, event_id);
 
-    vmuls(cur_buf_for_attn_score_fp16, cur_buf_for_attn_score_fp16,
-        (INPUT_T)SCALE, param.section_block_num * rowPerTime, 1, 1, 8, 8);
+    int32_t scale_repeats = param.section_block_num * rowPerTime;
+    constexpr int32_t repeat_limit = 255;
+    constexpr int32_t half_repeats = 128;
+    if (scale_repeats > repeat_limit) {
+        vmuls(cur_buf_for_attn_score_fp16, cur_buf_for_attn_score_fp16,
+            (INPUT_T)SCALE, half_repeats, 1, 1, 8, 8);
+        auto tail = cur_buf_for_attn_score_fp16 + half_repeats * BASE_BLOCK_SIDE_LEN;
+        vmuls(tail, tail, (INPUT_T)SCALE, scale_repeats - half_repeats, 1, 1, 8, 8);
+    } else {
+        vmuls(cur_buf_for_attn_score_fp16, cur_buf_for_attn_score_fp16,
+            (INPUT_T)SCALE, scale_repeats, 1, 1, 8, 8);
+    }
     pipe_barrier(PIPE_V);
 
     if ((is_tail_section) && (windowLen != 0))
@@ -1557,7 +1609,9 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
 
     set_vector_mask((uint64_t)-1, (uint64_t)-1);
 
-    vconv_f322f16(cur_buf_for_vbrcb_rowmax_fp16, cur_buf_for_vbrcb_rowmax_fp32, 1, 1, 1, 4, 8);
+    // Each conversion repeat covers the broadcast for four query rows.
+    vconv_f322f16(cur_buf_for_vbrcb_rowmax_fp16, cur_buf_for_vbrcb_rowmax_fp32,
+        rowPerTime == 8 ? 2 : 1, 1, 1, 4, 8);
     pipe_barrier(PIPE_V);
 }
 
@@ -1589,6 +1643,11 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
                     cur_buf_for_vbrcb_rowmax_fp16 + i * 16,
                     param.section_block_num,
                         1, 1, 0, rowPerTime * 8, rowPerTime * 8, 0);
+                if (rowPerTime != 8) {
+                    pipe_barrier(PIPE_V);
+                }
+            }
+            if (rowPerTime == 8) {
                 pipe_barrier(PIPE_V);
             }
         }
@@ -1608,9 +1667,17 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
         }
     }
     //  128/64=2
-    vexp(cur_buf_for_attn_score_fp16, cur_buf_for_attn_score_fp16, param.section_block_num * rowPerTime *
-        BASE_BLOCK_SIDE_LEN / BLOCK_NUM_8 / data_num_per_blk,   // 5 * 128 * 8   / 64    5 * 2 * 8
-        1, 1, 8, 8);
+    const int32_t exp_repeats = param.section_block_num * rowPerTime *
+        BASE_BLOCK_SIDE_LEN / BLOCK_NUM_8 / data_num_per_blk;
+    constexpr int32_t repeat_limit = 255;
+    constexpr int32_t half_repeats = 128;
+    if (exp_repeats > repeat_limit) {
+        vexp(cur_buf_for_attn_score_fp16, cur_buf_for_attn_score_fp16, half_repeats, 1, 1, 8, 8);
+        auto tail = cur_buf_for_attn_score_fp16 + half_repeats * BASE_BLOCK_SIDE_LEN;
+        vexp(tail, tail, exp_repeats - half_repeats, 1, 1, 8, 8);
+    } else {
+        vexp(cur_buf_for_attn_score_fp16, cur_buf_for_attn_score_fp16, exp_repeats, 1, 1, 8, 8);
+    }
     pipe_barrier(PIPE_V);
 
     set_flag(PIPE_V, PIPE_MTE3, event_id);
@@ -1747,34 +1814,33 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
     IF_BF16, WORKSPACE_T>::form_diagmat(__ubuf__ float * diagmataddr, __ubuf__ float * vecaddr,
     __gm__ float * gm_addr, int step, int rowsPerDiag, int32_t vector_id, int32_t ping_pong_flag, int type) {
     event_t event_ids[] = {EVENT_ID1, EVENT_ID2, EVENT_ID3, EVENT_ID4, EVENT_ID5, EVENT_ID6};
-    int stepshift=rowsPerDiag*BASE_BLOCK_LENGTH*(step);         // 16*128 32*128
-
-    int init=step*rowsPerDiag+vector_id*BASE_BLOCK_LENGTH/2;    // 对角线上偏移
-
-    // rowmax
-    if (type==0) {
-        // rowmax diag
+    const bool rowmax = type == 0;
+    if (rowmax) {
         wait_flag(PIPE_MTE3, PIPE_S, event_ids[step]);
-        for (int line=0;line<rowsPerDiag;line++) {
-                int lineshift=init+(BASE_BLOCK_LENGTH)*line;
-                (diagmataddr+stepshift)[lineshift+line]=vecaddr[line];
-            }
     }
-    else {
-        // rowsum diag
-        for (int line=0;line<rowsPerDiag;line++) {
-                int lineshift=init+(BASE_BLOCK_LENGTH)*line;
-                (diagmataddr+stepshift)[lineshift+line]=vecaddr[line];
-            }
+
+    const int first_row = step * rowsPerDiag;
+    const int width = compact_diagonal_ ? DIAG_C0 : DIAG_TILE_ROWS;
+    const int stepshift = first_row * width;
+    if (compact_diagonal_) {
+        // AIVs write disjoint packed halves of the same existing workspace tile.
+        gm_addr += vector_id * (DIAG_HALF_PACKED_ELEMS - DIAG_TILE_ELEMS / 2);
+        for (int line = 0; line < rowsPerDiag; ++line) {
+            const int row = first_row + line;
+            const int diagonal = row % DIAG_C0;
+            diagmataddr[row / DIAG_C0 * DIAG_BLOCK_ELEMS + diagonal * (DIAG_C0 + 1)] = vecaddr[line];
+        }
+    } else {
+        const int first_column = first_row + vector_id * DIAG_TILE_ROWS / 2;
+        for (int line = 0; line < rowsPerDiag; ++line) {
+            diagmataddr[stepshift + first_column + line * (DIAG_TILE_ROWS + 1)] = vecaddr[line];
+        }
     }
 
     set_flag(PIPE_S, PIPE_MTE3, event_ids[step]);
     wait_flag(PIPE_S, PIPE_MTE3, event_ids[step]);
-
-    copy_ubuf_to_gm(gm_addr+stepshift, diagmataddr+stepshift,
-        0,
-        1,
-        BASE_BLOCK_LENGTH*rowsPerDiag*SIZE_FP32/32, 0, 0);
+    copy_ubuf_to_gm(gm_addr + stepshift, diagmataddr + stepshift,
+        0, 1, width * rowsPerDiag * SIZE_FP32 / 32, 0, 0);
     if (type==0) {
         set_flag(PIPE_MTE3, PIPE_S, event_ids[step + 1]);
     }
@@ -1837,7 +1903,9 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
 /**
 * 短序列一次拷贝
 */
-template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inline__ void VectorForward<INPUT_T,
+template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T>
+template <int32_t RowmaxStoreRows>
+__aicore__ __inline__ void VectorForward<INPUT_T,
     IF_BF16, WORKSPACE_T>::attention_score_short_double_line_one(int32_t sectionLoop, int32_t sectionNum,
     int32_t qk_triangle,       // 是否倒三角
     int32_t section_block_nums,
@@ -1879,7 +1947,7 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);   // 是不是应该放到lines循环上面？ -- 可以最后再看看
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
 //  Tag：这里都是同个section;
-    int rowsPerDiag=16;
+    constexpr int rowsPerDiag = RowmaxStoreRows;
     int rowmax_build_step=0; // 构造对角阵的迭代次数
     int rowsum_build_step=0; // 构造对角阵的迭代次数
     set_flag(PIPE_MTE3, PIPE_S, event_ids[rowmax_build_step]);
@@ -1901,12 +1969,23 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
     pipe_barrier(PIPE_V);
     vector_dup(ljVectorUbAddr, 0, 1, 1, 1, 8, 1);
     pipe_barrier(PIPE_V);
-    vector_dup(diagExpMaxJMatUbAddr, 0, BASE_BLOCK_SIDE_LEN/2*BASE_BLOCK_SIDE_LEN/64, 1, 1, 8, 1);
+    const int diag_clear_repeats = compact_diagonal_ ? DIAG_HALF_PACKED_ELEMS / 64 : DIAG_TILE_ELEMS / 2 / 64;
+    vector_dup(diagExpMaxJMatUbAddr, 0, diag_clear_repeats, 1, 1, 8, 1);
     pipe_barrier(PIPE_V);
 
+    // Dense sections use two disjoint row slices of the score workspace.
+    // A ping/pong bank is available after its previous MTE3 write completes.
+    const bool prefetch_score = compact_diagonal_ && !qk_triangle && !sparse_flag;
+    if (prefetch_score && each_vector_proc_line_num > 0) {
+        PrefetchScore(0, param_ping_pong[0], attn_score_gm, ub_attn.pp_buf_for_attn_score_fp16[0]);
+    }
     for (int32_t lines = 0; lines < each_vector_proc_line_num; lines+=rowPerTime)
     {
         auto event_id = (ping_pong_flag == 0 ? EVENT_ID0 : EVENT_ID1);
+        if (prefetch_score && lines + rowPerTime < each_vector_proc_line_num) {
+            const int32_t next = 1 - ping_pong_flag;
+            PrefetchScore(next, param_ping_pong[next], attn_score_gm, ub_attn.pp_buf_for_attn_score_fp16[next]);
+        }
         param_ping_pong[0].apply_tri_mask = TRI_MATRIX_NONE; // TRI_MATRIX_NONE = 0
         param_ping_pong[1].apply_tri_mask = TRI_MATRIX_NONE;
         if (qk_triangle) // 非三角阵不用
@@ -1921,7 +2000,9 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
         // step1: xzj ok
 
         int linesRound = lines / rowPerTime * 16;
-        wait_flag(PIPE_MTE3, PIPE_MTE2, event_id);
+        if (!prefetch_score) {
+            wait_flag(PIPE_MTE3, PIPE_MTE2, event_id);
+        }
         process_line_phase_one_for_short_seq_max(is_head_section, is_tail_section, qk_triangle,
                                                 param_ping_pong[ping_pong_flag],
                                                 ping_pong_flag,
@@ -1935,7 +2016,7 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
                                                 lastMaxJVectorUbAddr + linesRound,
                                                 subMaxValueResultVectorUbAddr + linesRound,
                                                 rowsPerDiag,
-                                                rowmax_build_step);
+                                                rowmax_build_step, prefetch_score);
 
         int32_t offset = lines * 128;
         // //Step3:算P值and Rowsum

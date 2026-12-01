@@ -10,6 +10,8 @@
  * See the Mulan PSL v2 for more details.
  */
 
+#include <vector>
+
 #include "register/op_def_registry.h"
 
 namespace {
@@ -78,7 +80,23 @@ public:
 
         this->AICore().AddConfig("ascend910");
         this->AICore().AddConfig("ascend910b");
-        this->AICore().AddConfig("ascend910_93");
+        // Keep the existing signatures and add mixed Q/K, V and output on A3.
+        const std::vector<ge::Format> nd = {ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND};
+        const std::vector<ge::DataType> qk = {ge::DT_FLOAT16, ge::DT_BF16, ge::DT_BF16};
+        const std::vector<ge::DataType> v = {ge::DT_FLOAT16, ge::DT_BF16, ge::DT_FLOAT16};
+        const std::vector<ge::DataType> out = {ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_BF16};
+        OpAICoreConfig a3;
+        a3.Input("query").ParamType(REQUIRED).DataType(qk).Format(nd);
+        a3.Input("key").ParamType(REQUIRED).DataType(qk).Format(nd);
+        a3.Input("value").ParamType(REQUIRED).DataType(v).Format(nd);
+        a3.Input("atten_mask").ParamType(OPTIONAL).DataType(qk).Format(nd);
+        a3.Input("alibi_mask").ParamType(OPTIONAL).DataType(qk).Format(nd);
+        a3.Input("drop_mask").ParamType(OPTIONAL).DataType(
+            {ge::DT_UINT8, ge::DT_UINT8, ge::DT_UINT8}).Format(nd);
+        a3.Output("softmax_log_max_sum").ParamType(REQUIRED).DataType(
+            {ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT}).Format(nd);
+        a3.Output("attention_out").ParamType(REQUIRED).DataType(out).Format(nd);
+        this->AICore().AddConfig("ascend910_93", a3);
         this->AICore().AddConfig("ascend950");
     }
 };
