@@ -44,7 +44,7 @@ class QkvgCv final {
     int32_t first_length;
     int32_t q_heads;
     int32_t kv_heads;
-    int32_t padded_columns;
+    int32_t projection_columns;
     int32_t k_shift = 0;
   };
   template <int32_t Core = g_coreType>
@@ -109,9 +109,9 @@ class QkvgCv final {
     const int32_t core = AscendC::GetBlockIdx();
     const int32_t core_count = AscendC::GetBlockNum();
     const int64_t row_tiles = p.rows / TileM + (p.rows % TileM != 0);
-    const int32_t column_tiles = (p.padded_columns + TileN - 1) / TileN;
+    const int32_t column_tiles = (p.projection_columns + TileN - 1) / TileN;
     const Catlass::layout::RowMajor layout_a(p.rows, 6144);
-    const Catlass::layout::ColumnMajor layout_b(6144, p.padded_columns);
+    const Catlass::layout::ColumnMajor layout_b(6144, p.projection_columns);
     const Catlass::layout::RowMajor layout_c(TileM, TileN);
     int32_t iteration = 0;
     for (int64_t task = core; task < row_tiles * column_tiles;
@@ -126,9 +126,9 @@ class QkvgCv final {
       // They rejoin the original 128-column head before its Vector RMS/RoPE.
       for (int32_t inner = 0; inner < TileN; inner += ComputeN) {
         const int32_t start_column = column + inner;
-        if (start_column >= p.padded_columns) break;
-        const int32_t valid_cols = (p.padded_columns - start_column < ComputeN
-                                        ? p.padded_columns - start_column
+        if (start_column >= p.projection_columns) break;
+        const int32_t valid_cols = (p.projection_columns - start_column < ComputeN
+                                        ? p.projection_columns - start_column
                                         : ComputeN);
         block(x[static_cast<int64_t>(row) * 6144],
               layout_a,
@@ -164,7 +164,10 @@ class QkvgCv final {
     const int32_t core = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
     const int32_t subcore = AscendC::GetSubBlockIdx();
     const int32_t core_count = AscendC::GetBlockNum();
-    const int32_t column_tiles = (p.padded_columns + TileN - 1) / TileN;
+    const int32_t column_tiles = (p.projection_columns + TileN - 1) / TileN;
+    const int32_t gate_start = (p.q_heads + 2 * p.kv_heads) * 128;
+    constexpr int32_t block_elements = 32 / sizeof(bfloat16_t);
+    const int32_t gate_stride = (p.q_heads + block_elements - 1) / block_elements * block_elements;
     const int64_t row_tiles = p.rows / TileM + (p.rows % TileM != 0);
     const int64_t tasks = row_tiles * column_tiles;
     AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(2);
@@ -175,6 +178,7 @@ class QkvgCv final {
                           subcore * half_rows;
       const int32_t column =
           static_cast<int32_t>((task % column_tiles) * TileN);
+      const bool is_gate = column >= gate_start;
       const int32_t valid_rows =
           (p.rows <= row
                ? 0
@@ -187,23 +191,34 @@ class QkvgCv final {
       if (valid_rows > 0) {
         const int64_t offset =
             (core * 2 + slot) * TileM * TileN + subcore * half_rows * TileN;
-        const int32_t gate_start = (p.q_heads + 2 * p.kv_heads) * 128;
-        const int32_t width =
-            column >= gate_start ? p.padded_columns - gate_start : TileN;
-        const AscendC::DataCopyParams copy{
-            static_cast<uint16_t>(valid_rows),
-            static_cast<uint16_t>(width * 2 / 32),
-            static_cast<uint16_t>((TileN - width) * 2 / 32),
-            0};
-        AscendC::DataCopy(tile, workspace[offset], copy);
+        const int32_t width = is_gate ? p.q_heads : TileN;
+        if (width % block_elements == 0) {
+          const AscendC::DataCopyParams copy{
+              static_cast<uint16_t>(valid_rows),
+              static_cast<uint16_t>(width / block_elements),
+              static_cast<uint16_t>((TileN - width) / block_elements),
+              0};
+          AscendC::DataCopy(tile, workspace[offset], copy);
+        } else {
+          // GM rows are TileN wide. In UB, each gate row occupies just
+          // its actual width rounded up to one 32-byte DMA alignment.
+          const AscendC::DataCopyExtParams copy{
+              static_cast<uint16_t>(valid_rows),
+              static_cast<uint32_t>(width * sizeof(bfloat16_t)),
+              static_cast<uint32_t>((TileN - width) * sizeof(bfloat16_t)),
+              0,
+              0};
+          const AscendC::DataCopyPadExtParams<bfloat16_t> pad{
+              true, 0, static_cast<uint8_t>(gate_stride - width), 0};
+          AscendC::DataCopyPad(tile, workspace[offset], copy, pad);
+        }
       }
       AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
       AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
       // Release only after both Vector subcores have copied their rows.
       AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(2 + slot);
       if (valid_rows > 0) {
-        const int32_t gate_start = (p.q_heads + 2 * p.kv_heads) * 128;
-        if (column < gate_start) {
+        if (!is_gate) {
           const int32_t kv_column = column / 128 - p.q_heads;
           if (column < p.q_heads * 128 || kv_column % 2 == 0) {
             prepare_head(p, tile, row, valid_rows, column);
@@ -213,8 +228,7 @@ class QkvgCv final {
             store_head(p, p.prepared_v, tile, row, valid_rows, kv_column / 2);
           }
         } else {
-          const int32_t width = p.padded_columns - gate_start;
-          const uint32_t count = valid_rows * width;
+          const uint32_t count = valid_rows * gate_stride;
           AscendC::Cast(value, tile, AscendC::RoundMode::CAST_NONE, count);
           AscendC::PipeBarrier<PIPE_V>();
           AscendC::Muls(value, value, -1.0f, count);
@@ -454,7 +468,7 @@ extern "C" __global__ __aicore__ void qkv_projection_rmsnorm_rope_gate(
     Kernel::Params params{
         x, weight, q, k, gate, AscendC::GetUserWorkspace(workspace),
         data.rows, qGamma, kGamma, rope, v, data.rows,
-        kQHeads, kKvHeads, kColumns, data.kShift,
+        data.qHeads, data.kvHeads, data.columns, data.kShift,
     };
     Kernel kernel;
     kernel(params);

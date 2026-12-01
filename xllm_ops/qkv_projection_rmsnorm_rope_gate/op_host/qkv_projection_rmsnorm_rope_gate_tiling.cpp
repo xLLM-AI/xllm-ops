@@ -16,9 +16,10 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     const auto* qGamma = context->GetInputShape(2);
     const auto* kGamma = context->GetInputShape(3);
     const auto* rope = context->GetInputShape(4);
+    HeadGeometry heads{};
     if (x == nullptr || weight == nullptr || qGamma == nullptr || kGamma == nullptr || rope == nullptr
         || !CheckShapes(x->GetStorageShape(), weight->GetStorageShape(), qGamma->GetStorageShape(),
-                        kGamma->GetStorageShape(), rope->GetStorageShape(), false)) {
+                        kGamma->GetStorageShape(), rope->GetStorageShape(), false, heads)) {
         return ge::GRAPH_FAILED;
     }
 
@@ -40,7 +41,11 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     }
     QkvProjectionRmsnormRopeGateTilingData data;
     data.set_rows(static_cast<int32_t>(x->GetStorageShape().GetDim(1)));
-    data.set_kShift(static_cast<int32_t>(kShift));
+    const auto columns = static_cast<int32_t>(weight->GetStorageShape().GetDim(0));
+    data.set_kShift(columns == kReferenceColumns ? static_cast<int32_t>(kShift) : 0);
+    data.set_qHeads(heads.qHeads);
+    data.set_kvHeads(heads.kvHeads);
+    data.set_columns(columns);
     if (data.GetDataSize() > raw->GetCapacity()) {
         return ge::GRAPH_FAILED;
     }

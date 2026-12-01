@@ -5,10 +5,9 @@
 
 namespace qkvrg {
 constexpr int32_t kHiddenSize = 6144;
-constexpr int32_t kQHeads = 48;
-constexpr int32_t kKvHeads = 16;
 constexpr int32_t kHeadDim = 128;
-constexpr int32_t kColumns = (kQHeads + 2 * kKvHeads) * kHeadDim + kQHeads;
+// The small-row K traversal was tuned with 48 Q and 16 KV heads.
+constexpr int32_t kReferenceColumns = (48 + 2 * 16) * kHeadDim + 48;
 constexpr int32_t kBlocks = 24;
 constexpr int32_t kTileM = 128;
 constexpr int32_t kTileN = 128;

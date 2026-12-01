@@ -13,8 +13,9 @@ ge::graphStatus InferShape(gert::InferShapeContext* context)
     const auto* qGamma = context->GetInputShape(2);
     const auto* kGamma = context->GetInputShape(3);
     const auto* rope = context->GetInputShape(4);
+    HeadGeometry heads{};
     if (x == nullptr || weight == nullptr || qGamma == nullptr || kGamma == nullptr || rope == nullptr
-        || !CheckShapes(*x, *weight, *qGamma, *kGamma, *rope, true)) {
+        || !CheckShapes(*x, *weight, *qGamma, *kGamma, *rope, true, heads)) {
         return ge::GRAPH_FAILED;
     }
 
@@ -26,10 +27,10 @@ ge::graphStatus InferShape(gert::InferShapeContext* context)
         return ge::GRAPH_FAILED;
     }
     const auto rows = x->GetDim(1);
-    *q = gert::Shape{rows, kQHeads, kHeadDim};
-    *k = gert::Shape{rows, kKvHeads, kHeadDim};
+    *q = gert::Shape{rows, heads.qHeads, kHeadDim};
+    *k = gert::Shape{rows, heads.kvHeads, kHeadDim};
     *v = *k;
-    *gate = gert::Shape{1, rows, kQHeads};
+    *gate = gert::Shape{1, rows, heads.qHeads};
     return ge::GRAPH_SUCCESS;
 }
 
