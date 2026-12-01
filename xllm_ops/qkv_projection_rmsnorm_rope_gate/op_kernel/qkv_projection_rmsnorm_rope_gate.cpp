@@ -15,10 +15,28 @@
 #include "catlass/layout/layout.hpp"
 
 namespace {
+struct QkvLaunchParams {
+  GM_ADDR x;
+  GM_ADDR weight;
+  GM_ADDR q;
+  GM_ADDR k;
+  GM_ADDR v;
+  GM_ADDR gate;
+  GM_ADDR workspace;
+  GM_ADDR qGamma;
+  GM_ADDR kGamma;
+  GM_ADDR rope;
+  int32_t rows;
+  int32_t qHeads;
+  int32_t kvHeads;
+  int32_t columns;
+  int32_t kShift;
+};
+
 // Each Cube owns two bounded tiles, shared with its two Vector subcores.
 // FIX rounds FP32 accumulators to BF16 before the Vector postprocessing.
 // This preserves the rounding boundary of the separate projection.
-template <int32_t TileM, int32_t TileN, int32_t TileK>
+template <int32_t TileM, int32_t TileN, int32_t TileK, bool ReferenceHeads>
 class QkvgCv final {
  public:
   using ArchTag = Catlass::Arch::AtlasA2;
@@ -48,7 +66,16 @@ class QkvgCv final {
     int32_t k_shift = 0;
   };
   template <int32_t Core = g_coreType>
-  CATLASS_DEVICE void operator()(const Params& p) {
+  CATLASS_DEVICE void operator()(const QkvLaunchParams& launch) {
+    using namespace qkvrg;
+    const Params p{
+        launch.x, launch.weight, launch.q, launch.k, launch.gate, launch.workspace,
+        launch.rows, launch.qGamma, launch.kGamma, launch.rope, launch.v, launch.rows,
+        ReferenceHeads ? kReferenceQHeads : launch.qHeads,
+        ReferenceHeads ? kReferenceKvHeads : launch.kvHeads,
+        ReferenceHeads ? kReferenceColumns : launch.columns,
+        launch.kShift,
+    };
     if constexpr (Core == AscendC::AIC) {
       cube(p);
     }
@@ -464,14 +491,20 @@ extern "C" __global__ __aicore__ void qkv_projection_rmsnorm_rope_gate(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     GET_TILING_DATA(data, tiling);
     using namespace qkvrg;
-    using Kernel = QkvgCv<kTileM, kTileN, kTileK>;
-    Kernel::Params params{
-        x, weight, q, k, gate, AscendC::GetUserWorkspace(workspace),
-        data.rows, qGamma, kGamma, rope, v, data.rows,
+    QkvLaunchParams params{
+        x, weight, q, k, v, gate, AscendC::GetUserWorkspace(workspace),
+        qGamma, kGamma, rope, data.rows,
         data.qHeads, data.kvHeads, data.columns, data.kShift,
     };
-    Kernel kernel;
-    kernel(params);
+    // Preserve fixed strides and the aligned gate transfer for the common
+    // 48Q/16KV shape, with a separate dynamic instantiation for other heads.
+    if (data.columns == kReferenceColumns) {
+        QkvgCv<kTileM, kTileN, kTileK, true> kernel;
+        kernel(params);
+    } else {
+        QkvgCv<kTileM, kTileN, kTileK, false> kernel;
+        kernel(params);
+    }
 }
 
 // The generated mixed-kernel wrapper calls matmul::clearWorkspace.
