@@ -288,8 +288,9 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
         const auto keepProb = context->GetAttrs()->GetAttrPointer<float>(3);
         constexpr int32_t rowAlignment = 256;
         constexpr int32_t maxMixedRows = 147456;
-        if (ascendcPlatform.GetSocVersion() != platform_ascendc::SocVersion::ASCEND910_93 ||
-            groupNum != 24 || key->GetDataType() != ge::DT_BF16 || layout == nullptr ||
+        // Only the ascend910_93 op configuration registers mixed inputs.
+        // ACLNN can report a compatibility enum for 910_9382 in CANN 9.1.
+        if (groupNum != 24 || key->GetDataType() != ge::DT_BF16 || layout == nullptr ||
             std::strcmp(layout, "BNSD") != 0 ||
             keepProb == nullptr || *keepProb != 1.0f ||
             context->GetOptionalInputShape(3) != nullptr ||
