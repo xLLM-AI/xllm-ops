@@ -459,3 +459,6 @@ extern "C" __global__ __aicore__ void qkv_projection_rmsnorm_rope_gate(
     Kernel kernel;
     kernel(params);
 }
+
+// The generated mixed-kernel wrapper calls matmul::clearWorkspace.
+#include "lib/matmul_intf.h"
