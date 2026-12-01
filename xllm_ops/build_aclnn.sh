@@ -268,6 +268,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "onerec_final_beam_select"
         "rec_constrained_top_k"
         "laser_attention"
+        "qkv_projection_rmsnorm_rope_gate"
         "layer_norm_fwd"
     )
     CANN_TOOLKIT_VERSION="$(get_cann_toolkit_version || true)"
