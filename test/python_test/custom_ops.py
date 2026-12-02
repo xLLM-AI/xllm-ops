@@ -413,7 +413,8 @@ def hc_pre_inv_rms_npu(x, epsilon=1e-6):
 
 
 # laser_attention: standard flash attention (BNSD layout), used by wan2.2.
-# query/key/value: [B, N, S, D] fp16/bf16. Returns (softmax_log_max_sum, attention_out) in fp32.
+# The softmax statistics are FP32. The attention output is BF16 for BF16 Q/K
+# with FP16 V on A3, and FP32 for the same-dtype FP16 and BF16 signatures.
 def laser_attention_npu(query, key, value, scale_value, head_num,
                         input_layout="BNSD", atten_mask=None, alibi_mask=None,
                         drop_mask=None, keep_prob=1.0, pre_tokens=2147483647,

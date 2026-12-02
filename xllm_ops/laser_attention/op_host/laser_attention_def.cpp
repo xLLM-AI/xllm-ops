@@ -97,7 +97,6 @@ public:
             {ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT}).Format(nd);
         a3.Output("attention_out").ParamType(REQUIRED).DataType(out).Format(nd);
         this->AICore().AddConfig("ascend910_93", a3);
-        this->AICore().AddConfig("ascend950");
     }
 };
 
