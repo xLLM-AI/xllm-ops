@@ -202,9 +202,14 @@ std::tuple<at::Tensor, at::Tensor> laser_attention_impl_npu(
   int64_t B = q_sizes[0];
   int64_t N = q_sizes[1];
   int64_t S = q_sizes[2];
-  auto float_opts = query.options().dtype(at::kFloat);
+  const auto float_opts = query.options().dtype(at::kFloat);
+  const bool mixed_inputs = query.scalar_type() == at::kBFloat16 &&
+                            key.scalar_type() == at::kBFloat16 &&
+                            value.scalar_type() == at::kHalf;
+  const auto attention_opts =
+      query.options().dtype(mixed_inputs ? at::kBFloat16 : at::kFloat);
   at::Tensor softmax_log_max_sum = at::zeros({B, N, S}, float_opts);
-  at::Tensor attention_out = at::zeros(q_sizes, float_opts);
+  at::Tensor attention_out = at::zeros(q_sizes, attention_opts);
   // aclnn expects inputLayout as char* (1 slot). Passing c10::string_view
   // (16 bytes = 2 slots) shifts all subsequent args and corrupts the output
   // tensor pointers -> SIGSEGV. Convert to char* like dequant_swiglu_quant.

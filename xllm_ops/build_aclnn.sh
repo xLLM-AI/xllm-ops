@@ -354,7 +354,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "onerec_final_beam_select"
         "rec_constrained_top_k"
          "multi_latent_attention"
-        "laser_attention"
         "mega_chunk_gdn"
         "mega_gdn_prefill_op"
         "layer_norm_fwd"

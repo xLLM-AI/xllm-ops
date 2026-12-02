@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 #include "matmul_const.h"
 #include "AddressMappingForwardOnline.h"
 #include "kernel_operator.h"
@@ -34,7 +35,7 @@ struct Addr_Matmul_Fp32 {
 };
 
 
-template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE>
+template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK = false>
 class CubeForward {
 public:
     __aicore__ inline CubeForward(){};
@@ -57,8 +58,14 @@ public:
                                 int32_t nG,
                                 int32_t qk_triangle,
                                 int32_t sparseMode,
-                                int32_t window_length);
+                                int32_t window_length,
+                                __gm__ uint8_t* final_out = nullptr);
     __aicore__ inline void Run();
+    __aicore__ inline void EnableCompactDiagonal()
+    {
+        compact_diagonal_ = true;
+        address.EnableDenseRoundMapping();
+    }
     __aicore__ inline void PresetFlag();
     __aicore__ inline void ClearFlag();
 
@@ -76,6 +83,7 @@ private:
         int32_t out_put_matrix_line_strid,
         bool upper_right_flag);
 
+    __aicore__ __inline__ void StageDiagOperands(Addr_Matmul_Fp32 addr, int32_t slot);
     __aicore__ __inline__ void matmul_fp32(Addr_Matmul_Fp32 addr, int32_t ping_flag, bool copy_out, int32_t ky_idx);
 
     __aicore__ __inline__ void diag_matmul(__gm__ float *gm_base, __gm__ float *gm_diag, int32_t ky, bool copy_out);
@@ -89,10 +97,12 @@ private:
 private:
     __gm__ TYPE *__restrict__  gm_Q; // gm_a_cube1;
     __gm__ TYPE *__restrict__  gm_K; // gm_b_cube1;
-    __gm__ TYPE *__restrict__  gm_V; // gm_b_cube2;
-    __gm__ TYPE* __restrict__ gm_P;
+    using ValueType = std::conditional_t<MIXED_QK, half, TYPE>;
+    __gm__ ValueType* __restrict__ gm_V;
+    __gm__ ValueType* __restrict__ gm_P;
     __gm__ WORKSPACE_TYPE* __restrict__ gm_S;  // gm_c_cube1;
     __gm__ float *__restrict__ gm_O;
+    __gm__ bfloat16_t *__restrict__ gm_final;
     __gm__ TYPE *__restrict__ gm_ones;
 
     __gm__ float *__restrict__ rowsum_gm;
@@ -172,6 +182,7 @@ private:
     int32_t column_per_core;
     int32_t column_remain;
 
+    bool compact_diagonal_ = false;
     bool isHighPrecision = true;
     bool is_syn = false;
     int32_t last_idx = 0;
@@ -181,9 +192,9 @@ private:
 };
 
 
-template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE>
+template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>
 template <typename T_LEFT, typename T_RIGHT, typename T_OUTPUT>
-__aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::cube2_matmul_op(
+__aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::cube2_matmul_op(
     const Address::PhyAddrForwardCube2Online<T_LEFT, T_RIGHT, T_OUTPUT> *src,
     int64_t src_len, int64_t vcore_num_per_head, int64_t roundId) {
     int64_t l1_m = CUBE2_LENGTH_M;               // 128
@@ -230,8 +241,8 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::cube2_ma
             int l0_c_init_flag =
                 (i == 0 && (IF_BF16 || src[idx].onStartSection)) ? 1 : 0;
             // pingpong设置
-            auto l1_a_buf = ping_pong_flag_l1_a_ ? l1_a_pong_ : l1_a_ping_;
-            auto l1_b_buf = ping_pong_flag_l1_b_ ? l1_b_pong_ : l1_b_ping_;
+            auto l1_a_buf = reinterpret_cast<__cbuf__ T_LEFT *>(ping_pong_flag_l1_a_ ? l1_a_pong_ : l1_a_ping_);
+            auto l1_b_buf = reinterpret_cast<__cbuf__ T_RIGHT *>(ping_pong_flag_l1_b_ ? l1_b_pong_ : l1_b_ping_);
 
             // 左矩阵按列的方向一次搬运
             wait_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_b_);
@@ -240,7 +251,7 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::cube2_ma
             if (!l1_skip_flag) {
               copy_gm_to_cbuf_multi_nd2nz_b16(
                   l1_a_buf,
-                  (__gm__ TYPE*)(left_start_addr +
+                  (left_start_addr +
                                  i * (IF_BF16 ? l1_k : l1_m * l1_k)),
                   0,                          // sid
                   vcore_num_per_head,         // ndNum
@@ -258,7 +269,7 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::cube2_ma
 
             copy_gm_to_cbuf_multi_nd2nz_b16(
                 l1_a_buf + SIZE_128 * SIZE_128,
-                (__gm__ TYPE*)(left_start_addr +
+                (left_start_addr +
                                i * (IF_BF16 ? l1_k : l1_k * l1_m) +
                                line_stride),
                 0,                          // sid
@@ -293,7 +304,7 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::cube2_ma
             wait_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_a_ + 2);
 
             for (int32_t n_offset = 0; n_offset < l1_n; n_offset += SIZE_128) {
-                auto l0_b_buf = ping_pong_flag_l0_b_ ? l0_b_pong_ : l0_b_ping_;
+                auto l0_b_buf = reinterpret_cast<__cb__ T_RIGHT *>(ping_pong_flag_l0_b_ ? l0_b_pong_ : l0_b_ping_);
                 // 右矩阵L0B常驻：
                 wait_flag(PIPE_M, PIPE_MTE1, ping_pong_flag_l0_b_ + 2);
                 for (int nn = 0; nn < k0_ / SIZE_16; nn++) {
@@ -316,7 +327,7 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::cube2_ma
                     bool l0_skip_flag = (l1_skip_flag && j == 0);
                     bool last_k = (i == Kx - 1 && j != 0) || (i == Kx - 1 && j == 0 && !upper_right) ||
                                   (upper_right && i == Kx - 2 && j == 0);  // 控制搬出的标志
-                    auto l0_a_buf = ping_pong_flag_l0_a_ ? l0_a_pong_ : l0_a_ping_;
+                    auto l0_a_buf = reinterpret_cast<__ca__ T_LEFT *>(ping_pong_flag_l0_a_ ? l0_a_pong_ : l0_a_ping_);
                     auto l0_c_buf = j == 0 ? l0_c_pong_ : l0_c_ping_; // ping_pong_flag_l0_c_
 
                     // 左矩阵pingpong
@@ -393,141 +404,117 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::cube2_ma
 }
 
 
-template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE>
-__aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::matmul_fp32(Addr_Matmul_Fp32 addr,
-    int32_t ping_flag, bool copy_out, int32_t ky_idx)
+template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>
+__aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::StageDiagOperands(
+    Addr_Matmul_Fp32 addr, int32_t slot)
 {
+    auto l1a_buf = slot ? l1_local_diag_ping_ : l1_local_diag_pong_;
+    auto l1b_buf = slot ? l1_local_attention_ping_ : l1_local_attention_pong_;
+    // An 8x8 FP32 ND block is already one small-C0 NZ block in GM.
+    constexpr uint16_t burst_blocks = DIAG_BLOCK_ELEMS * sizeof(float) / 32;
+    constexpr uint16_t dst_gap = DIAG_TILE_ROWS * DIAG_C0 * sizeof(float) / 32;
+    AscendC::GlobalTensor<float> packed;
+    packed.SetGlobalBuffer(addr.left, DIAG_TILE_ROWS * DIAG_C0);
+    AscendC::LocalTensor<float> diagonal(AscendC::TPosition::A1,
+        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(l1a_buf)), DIAG_TILE_ELEMS);
+    AscendC::DataCopy(diagonal, packed,
+        AscendC::DataCopyParams{DIAG_TILE_ROWS / DIAG_C0, burst_blocks, 0, dst_gap});
+    constexpr int R0 = 16;
+    copy_gm_to_cbuf_multi_nd2nz_b32s(l1b_buf, addr.right, 0, 128 / 16, R0, 128, R0 * 128, 128, R0, 1, R0 * 128);
+    set_flag(PIPE_MTE2, PIPE_MTE1, slot ? EVENT_ID4 : EVENT_ID5);
+}
+
+template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>
+__aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::matmul_fp32(
+    Addr_Matmul_Fp32 addr, int32_t ping_flag, bool copy_out, int32_t ky_idx) {
     auto l0_c_buf = ky_idx == 0 ? l0_c_pong_ : l0_c_ping_;
     __cbuf__ float *l1a_buf = ping_flag ? l1_local_diag_ping_ : l1_local_diag_pong_;
     __cbuf__ float *l1b_buf = ping_flag ? l1_local_attention_ping_ : l1_local_attention_pong_;
 
-    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-
-    copy_gm_to_cbuf_multi_nd2nz_b32s(
-        l1a_buf,
-        addr.left,
-        0,
-        1,
-        128,
-        128,
-        0,
-        128,
-        128,
-        1,
-        0
-    );
-    constexpr int R0 = 16;
-    copy_gm_to_cbuf_multi_nd2nz_b32s(
-        l1b_buf,
-        addr.right,
-        0,
-        128 / 16,
-        R0,
-        128,
-        R0 * 128,
-        128,
-        R0,
-        1,
-        R0 * 128
-    );
-
+    if (compact_diagonal_) {
+        wait_flag(PIPE_MTE2, PIPE_MTE1, ping_flag ? EVENT_ID4 : EVENT_ID5);
+    } else {
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        copy_gm_to_cbuf_multi_nd2nz_b32s(l1a_buf, addr.left, 0, 1, 128, 128, 0, 128, 128, 1, 0);
+        constexpr int R0 = 16;
+        copy_gm_to_cbuf_multi_nd2nz_b32s(l1b_buf, addr.right, 0, 128 / 16, R0, 128, R0 * 128, 128, R0, 1, R0 * 128);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
+    }
 
     int32_t ca_loops = 128 / 16;
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
-    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
 
     for (int32_t row = 0; row < ca_loops; row++) {
-        load_cbuf_to_ca(
-            l0a_diag + row * 16 * 16 * 8,
-            l1a_buf + row * 16 * 8,
-            0,
-            16,
-            8,
-            0,
-            0,
-            false,
-            inc
-        );
+        load_cbuf_to_ca(l0a_diag + row * 16 * 16 * 8, l1a_buf + row * 16 * 8, 0, 16, 8, 0, 0, false, inc);
     }
 
     for (int32_t row = 0; row < 8; row++) {
-        load_cbuf_to_cb_transpose(
-            l0b_out + row * 16 * 16 * 8,  // dst,
+        load_cbuf_to_cb_transpose(l0b_out + row * 16 * 16 * 8, // dst,
             l1b_buf + row * 16 * 16 * 8, // src,
-            0,                             // indexID,
-            8,                             // repeat,
-            1,                             // srcStride,
-            0,                             // dstStride,
-            inc,                           // addrmode,
-            7                              // dstFracStride
+            0, // indexID,
+            8, // repeat,
+            1, // srcStride,
+            0, // dstStride,
+            inc, // addrmode,
+            7 // dstFracStride
         );
     }
     set_flag(PIPE_MTE1, PIPE_M, EVENT_ID7);
     wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID7);
 
-    mad(
-        l0_c_buf,
-        l0a_diag,
-        l0b_out,
-        128,
-        128,
-        128,
-        copy_out ? 0b11 : 0b10,
-        0,
-        0,
+    mad(l0_c_buf, l0a_diag, l0b_out, 128, 128, 128, copy_out ? 0b11 : 0b10, 0, 0,
         true // y == 0 ? true : false
     );
 
     if (copy_out) {
-        copy_matrix_cc_to_gm(
-            addr.out,
-            l0_c_buf,
-            0,
-            128,
-            128,
-            128,
-            128,
-            0b11,
-            NoQuant,
-            0,
-            false,
-            true
-        );
+        if constexpr (MIXED_QK) {
+            copy_matrix_cc_to_gm(
+                gm_final + (addr.out - gm_O), l0_c_buf, 0, 128, 128, 128, 128, 0b11, F322BF16, 0, false, true);
+        } else {
+            copy_matrix_cc_to_gm(addr.out, l0_c_buf, 0, 128, 128, 128, 128, 0b11, NoQuant, 0, false, true);
+        }
     }
 
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
 }
 
+template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>
+__aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::diag_matmul(
+    __gm__ float *gm_base, __gm__ float *gm_diag, int32_t ky, bool copy_out) {
+    int32_t ping_flag = 1;
+    set_flag(PIPE_M, PIPE_MTE2, EVENT_ID7);
+    wait_flag(PIPE_M, PIPE_MTE2, EVENT_ID7);
 
-template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE>
-__aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::diag_matmul(__gm__ float *gm_base,
-   __gm__ float *gm_diag, int32_t ky, bool copy_out) {
-        int32_t ping_flag = 1;
-        set_flag(PIPE_M, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_M, PIPE_MTE2, EVENT_ID7);
+    set_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
+    wait_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
 
-        set_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
-
-        for (int32_t y = 0; y < 2; y++) {
-            Addr_Matmul_Fp32 addr;
-            int32_t offset = y * BASE_BLOCK_SIZE;
-            addr.left = gm_diag + offset;
-            addr.right = gm_base + offset;
-            addr.out = gm_base + offset;
-            matmul_fp32(addr, ping_flag, copy_out, y);
-            ping_flag = 1 - ping_flag;
-        }
+    if (compact_diagonal_) {
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        // Each operand pair has its own L1 bank. MTE2 can load the second
+        // pair while MTE1/Cube consumes the first.
+        StageDiagOperands({gm_diag, gm_base, gm_base}, 1);
+        StageDiagOperands({gm_diag + BASE_BLOCK_SIZE, gm_base + BASE_BLOCK_SIZE,
+            gm_base + BASE_BLOCK_SIZE}, 0);
+    }
+    for (int32_t y = 0; y < 2; y++) {
+        Addr_Matmul_Fp32 addr;
+        int32_t offset = y * BASE_BLOCK_SIZE;
+        addr.left = gm_diag + offset;
+        addr.right = gm_base + offset;
+        addr.out = gm_base + offset;
+        matmul_fp32(addr, ping_flag, copy_out, y);
+        ping_flag = 1 - ping_flag;
+    }
 }
 
-
-template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE>
+template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>
 template <typename T_LEFT, typename T_RIGHT, typename T_OUTPUT>
-__aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::cube1_matmul_op(
+__aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::cube1_matmul_op(
     const Address::PhyAddrForwardCube1Online<T_LEFT, T_RIGHT, T_OUTPUT> *src, int64_t src_len)
 {
     for (int32_t idx = 0; idx < src_len; ++idx) {
@@ -604,8 +591,8 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::cube1_mat
     }
 }
 
-template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE>
-__aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::cube1_base_matmul(
+template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>
+__aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::cube1_base_matmul(
     __cbuf__ TYPE *l1_a, __cbuf__ TYPE *l1_b,
     __gm__ WORKSPACE_TYPE *gm_out, int32_t ky, int32_t out_put_matrix_line_strid, bool upper_right_flag)
 {
@@ -690,7 +677,6 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::cube1_bas
             set_flag(PIPE_M, PIPE_MTE1, ping_pong_flag_l0_a_);
 
             auto out_offset = (m_offset / 128) * out_put_matrix_line_strid + n_offset;
-            auto trans_dtype = IF_BF16 ? F322BF16 : F322F16;
             if (!l0_skip_flag) {
                 copy_matrix_cc_to_gm(gm_out + out_offset,  // m_offset * n_ + n_offset
                     l0_c,
@@ -715,8 +701,8 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::cube1_bas
     }
 }
 
-template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE>
-__aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::Run() {
+template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>
+__aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run() {
     set_padding(0);
     uint64_t config = 0x1;
     set_nd_para(config);
@@ -725,6 +711,13 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::Run() {
     uint64_t sync_config;
     is_syn = true;
     auto Z = address.get_total_rounds();
+    if (compact_diagonal_) {
+        // These two L1 slots are exclusive to diagonal operands. Off-diagonal blocks
+        // remain zero across all KV sections and both kinds of rescale.
+        constexpr uint32_t start = 256 * 1024;
+        AscendC::LocalTensor<float> slots(AscendC::TPosition::A1, start, 2 * DIAG_TILE_ELEMS);
+        AscendC::InitConstValue<float>(slots, {2, DIAG_TILE_ELEMS * sizeof(float) / 32, 0, 0.0f});
+    }
     PresetFlag();
 
     if (Z == 1) {
@@ -744,7 +737,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::Run() {
             }
 
             if (address.is_running(roundId)) {
-              Address::PhyAddrForwardCube2Online<TYPE, TYPE, float> src[16];
+              Address::PhyAddrForwardCube2Online<ValueType, ValueType, float> src[16];
               int64_t src_len = 0;
               address.addrMapping_cube2(
                   gm_P, gm_V, gm_O, src, src_len, roundId);
@@ -792,7 +785,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::Run() {
               }
             }
             if (address.is_running(roundId - 2)) {
-              Address::PhyAddrForwardCube2Online<TYPE, TYPE, float> src[16];
+              Address::PhyAddrForwardCube2Online<ValueType, ValueType, float> src[16];
               int64_t src_len = 0;
               address.addrMapping_cube2(
                   gm_P, gm_V, gm_O, src, src_len, roundId - 2);
@@ -828,7 +821,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::Run() {
               }
             }
             if (address.is_running(roundId + Z - 2)) {
-              Address::PhyAddrForwardCube2Online<TYPE, TYPE, float> src[16];
+              Address::PhyAddrForwardCube2Online<ValueType, ValueType, float> src[16];
               int64_t src_len = 0;
               address.addrMapping_cube2(
                   gm_P, gm_V, gm_O, src, src_len, roundId + Z - 2);
@@ -850,22 +843,23 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::Run() {
     ClearFlag();
 }
 
-template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE>
-__aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::Init(__gm__ uint8_t *__restrict__ gm_Q,
+template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>
+__aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Init(__gm__ uint8_t *__restrict__ gm_Q,
         __gm__ uint8_t *__restrict__ gm_K,
         __gm__ uint8_t *__restrict__ gm_V, __gm__ uint8_t *__restrict__ gm_S,
         __gm__ uint8_t *__restrict__ gm_P, __gm__ float *__restrict__ gm_O,
         __gm__ float *__restrict__ gm_rowsum_diag, __gm__ float *__restrict__ gm_rowmax_diag,
         __gm__ float *__restrict__ gm_rowsum, int32_t Y, int32_t F, int32_t B,
         int32_t N, int32_t S1, int32_t S2, int32_t D, int32_t nG, int32_t qk_triangle, int32_t sparseMode,
-        int32_t window_length)
+        int32_t window_length, __gm__ uint8_t *final_out)
 {
     this->gm_Q = (__gm__ TYPE *__restrict__)gm_Q;
     this->gm_K = (__gm__ TYPE *__restrict__)gm_K;
-    this->gm_V = (__gm__ TYPE *__restrict__)gm_V;
+    this->gm_V = reinterpret_cast<__gm__ ValueType*>(gm_V);
     this->gm_S = (__gm__ WORKSPACE_TYPE *__restrict__)gm_S;
-    this->gm_P = (__gm__ TYPE *__restrict__)gm_P;
+    this->gm_P = reinterpret_cast<__gm__ ValueType*>(gm_P);
     this->gm_O = gm_O;
+    this->gm_final = reinterpret_cast<__gm__ bfloat16_t *>(final_out);
 
     this->Y = Y;
     if (this->Y == 0) {
@@ -935,8 +929,8 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::Init(__gm__ u
     address.set_tiling(this->Y * this->F, cur_core_index, IF_BF16 ? 8 : 64, 2);      // A3
 }
 
-template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE>
-__aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::PresetFlag()
+template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>
+__aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::PresetFlag()
 {
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
@@ -949,8 +943,8 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::PresetFlag()
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);
 }
 
-template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE>
-__aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE>::ClearFlag()
+template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>
+__aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::ClearFlag()
 {
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);

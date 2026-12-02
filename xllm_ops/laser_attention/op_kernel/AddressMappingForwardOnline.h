@@ -21,6 +21,9 @@
 namespace Address {
     template<typename TYPE>
     class AddressMappingForwardOnline {
+        uint32_t dense_tiles_ = 0;
+        uint32_t dense_core_limit_ = 0;
+
     public:
         // B N S D的格式
         int64_t batchSize_;                        // 批次
@@ -67,6 +70,14 @@ namespace Address {
         __aicore__ __inline__ void
         forward_addrMapping_pre(ForWardAddrOnline *addr, int64_t &addr_len, int64_t round_id)
         {
+            if (dense_tiles_ == 976) {
+                MapDenseRound<976>(addr, addr_len, round_id, localCoreIndex_);
+                return;
+            }
+            if (dense_tiles_ == 980) {
+                MapDenseRound<980>(addr, addr_len, round_id, localCoreIndex_);
+                return;
+            }
             if (this->coreNum_ == 0) {
                 return;
             }
@@ -665,6 +676,9 @@ namespace Address {
          */
         __aicore__ __inline__ bool is_running(int64_t round_id)
         {
+            if (dense_tiles_) {
+                return static_cast<uint32_t>(round_id) * 32 < dense_core_limit_;
+            }
             if (this->blockNumPerRow_ == 0) {
                 return false;
             }
@@ -724,6 +738,17 @@ namespace Address {
                                                 segment_line_per_round; // 处理完所有行数所需要的次数
             int64_t total_block_num = totalRounds_segment_line * this->ky_ * this->blockNumPerRow_; // 总共的基本块
             this->totalRounds_ = (total_block_num + this->blockNumPerCore_ - 1) / this->blockNumPerCore_;
+        }
+
+        __aicore__ __inline__ void EnableDenseRoundMapping()
+        {
+            if (!isTriangle_ && !sparseMode_ && coreNum_ == 24 && batchSize_ == 1 &&
+                headNum_ == 3 && blockNumPerCore_ == 64 && ky_ == 2 && blockNumPerRow_ == blockNumPerColumn_ &&
+                (blockNumPerRow_ == 976 || blockNumPerRow_ == 980)) {
+                dense_tiles_ = blockNumPerRow_;
+                const uint32_t pairs = (dense_tiles_ * 3) / 2;
+                dense_core_limit_ = (pairs / 24 + (localCoreIndex_ < pairs % 24)) * dense_tiles_;
+            }
         }
 
         /**

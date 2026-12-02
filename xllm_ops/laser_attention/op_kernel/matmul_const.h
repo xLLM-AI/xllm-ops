@@ -39,6 +39,11 @@ constexpr int32_t MAX_SWITCH_TIME = 8; // 一个core最多处理16个基本块�
 constexpr int32_t BASE_BLOCK_LENGTH = 128;
 // 基本块是方阵，长和宽
 constexpr int BASE_BLOCK_SIZE_DOUBLE = BASE_BLOCK_SIDE_LEN * 2;
+constexpr int32_t DIAG_C0 = 8; // FP32 small-C0 on A3
+constexpr int32_t DIAG_BLOCK_ELEMS = DIAG_C0 * DIAG_C0;
+constexpr int32_t DIAG_TILE_ROWS = 128;
+constexpr int32_t DIAG_TILE_ELEMS = DIAG_TILE_ROWS * DIAG_TILE_ROWS;
+constexpr int32_t DIAG_HALF_PACKED_ELEMS = DIAG_TILE_ROWS / 2 * DIAG_C0;
 constexpr int HEAD_DIM = 128;                                                       // head的维度
 constexpr int BASE_BLOCK_DATA_NUM = BASE_BLOCK_SIDE_LEN * BASE_BLOCK_SIDE_LEN;              // 基本块含有数据量
 constexpr int MAX_LENG_PER_UB_PROC = 16384;                                          // UB一次处理的最大长度 (单个ping)
