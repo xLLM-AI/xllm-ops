@@ -15,7 +15,7 @@
 """QuantLightningIndexerV2MetadataVa unit test.
 
 The va metadata producer is an AICPU-only op that builds the 1024 x int32
-per-core tiling metadata consumed by the fused QLI v3 candidate kernel.
+per-core tiling metadata consumed by the fused QLI V2 kernel.
 
 Layout (matching op_kernel/quant_lightning_indexer_v2_metadata_va.h):
   - QLI section (AIC): meta[core * 8 + field] for core in [0, 36), fields
@@ -128,12 +128,10 @@ def _check_structural_invariants(meta: torch.Tensor) -> None:
             )
     assert enabled_qli > 0, "no QLI core enabled"
 
-    enabled_qld = 0
     for core in range(AIV_CORE_MAX_NUM):
         enable = int(qld[core, QLD_ENABLE])
         assert enable in (0, 1), f"QLD core {core} enable={enable} not in {{0,1}}"
         if enable:
-            enabled_qld += 1
             ws_num = int(qld[core, QLD_WS_NUM])
             m_num = int(qld[core, QLD_M_NUM])
             m_start = int(qld[core, QLD_M_START])
@@ -144,9 +142,6 @@ def _check_structural_invariants(meta: torch.Tensor) -> None:
             assert 0 <= int(qld[core, QLD_WS_IDX]) < AIV_CORE_MAX_NUM, (
                 f"QLD core {core} workspace_idx out of AIV range"
             )
-    # FD (QLD/AIV) reduction is A5-only (supportFd_ requires Ascend950,
-    # aicpu.cpp:330-338); on A3 the whole QLD section is legitimately disabled,
-    # so no enabled_qld > 0 assertion here.
 
 
 def test_metadata_shape_and_structure() -> None:
@@ -165,3 +160,25 @@ def test_metadata_replay_deterministic() -> None:
 def test_metadata_larger_batch_structure() -> None:
     meta = _call_metadata(batch=8, seq_q=1024, seq_k=2048)
     _check_structural_invariants(meta)
+
+
+@pytest.mark.parametrize("query_len", [1, 4])
+@pytest.mark.parametrize("kv_len, split", [(8192, False), (10240, False), (10241, True), (32768, True)])
+def test_dense_metadata_splits_long_kv_rows(query_len: int, kv_len: int, split: bool) -> None:
+    meta = _call_metadata(batch=1, seq_q=query_len, seq_k=kv_len).cpu()
+    qld_start = AIC_CORE_MAX_NUM * QLI_META_SIZE
+    qli = meta[:qld_start].view(-1, QLI_META_SIZE)
+    qld = meta[qld_start : qld_start + AIV_CORE_MAX_NUM * QLD_META_SIZE].view(-1, QLD_META_SIZE)
+    tiles = qli[qli[:, QLI_ENABLE] == 1]
+    merges = qld[qld[:, QLD_ENABLE] == 1]
+    if split:
+        # One query tile. Each core continues where its predecessor finished.
+        assert len(tiles) > 1
+        assert torch.all(tiles[1:, QLI_S2_START] > 0)
+        assert torch.equal(tiles[1:, QLI_S2_START], tiles[:-1, QLI_S2_END])
+        assert len(merges) > 0
+        assert torch.all(merges[:, QLD_WS_NUM] == len(tiles))
+        assert merges[:, QLD_M_NUM].sum().item() == query_len
+    else:
+        assert len(tiles) == 1
+        assert len(merges) == 0

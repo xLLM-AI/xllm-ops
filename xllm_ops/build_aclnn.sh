@@ -208,6 +208,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "quant_lightning_indexer_metadata"
         "quant_lightning_indexer_v2_va"
         "quant_lightning_indexer_v2_metadata_va"
+        "quant_sparse_lightning_indexer_metadata_va"
         "sparse_attn_sharedkv"
         "sparse_attn_sharedkv_metadata"
         "smla_va"
