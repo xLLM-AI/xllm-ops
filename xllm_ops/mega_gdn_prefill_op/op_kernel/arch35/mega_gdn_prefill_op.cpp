@@ -332,21 +332,55 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
     // is still live can deadlock at 16 chunks. A5 uses the existing full
     // stage rendezvous instead of the pipelined slot protocol.
 #endif
-    qwen35_e2e_pto::mega_kernel_impl<true, true, true, true, true, true>(
-        q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
-        mask_full_ptr, minus_identity_compute_ptr, cu_seqlens_ptr,
-        norm_output_ptr, g_sum_ptr,
-        g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
-        u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
-        1, kkt_workspace_ptr,
-        wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_workspace_ptr,
-        o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
-        static_cast<int32_t>(heads), num_key_heads, batch_size, total_tokens,
-        total_tokens, static_cast<uint32_t>(matrices), tiling_data.ffts_addr,
-        z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
-        ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
-        ssm_state_read_indices_ptr,
-        static_cast<int64_t>(tiling_data.ssm_state_slots));
+    if (TILING_KEY_IS(101)) {
+        qwen35_e2e_pto::mega_kernel_impl<true, true, true, true, true, true, half>(
+            q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
+            mask_full_ptr, minus_identity_compute_ptr, cu_seqlens_ptr,
+            norm_output_ptr, g_sum_ptr,
+            g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
+            u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
+            1, kkt_workspace_ptr,
+            wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_workspace_ptr,
+            o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
+            static_cast<int32_t>(heads), num_key_heads, batch_size, total_tokens,
+            total_tokens, static_cast<uint32_t>(matrices), tiling_data.ffts_addr,
+            z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
+            ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
+            ssm_state_read_indices_ptr,
+            static_cast<int64_t>(tiling_data.ssm_state_slots));
+    } else if (TILING_KEY_IS(102)) {
+        qwen35_e2e_pto::mega_kernel_impl<true, true, true, true, true, true, bfloat16_t>(
+            q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
+            mask_full_ptr, minus_identity_compute_ptr, cu_seqlens_ptr,
+            norm_output_ptr, g_sum_ptr,
+            g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
+            u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
+            1, kkt_workspace_ptr,
+            wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_workspace_ptr,
+            o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
+            static_cast<int32_t>(heads), num_key_heads, batch_size, total_tokens,
+            total_tokens, static_cast<uint32_t>(matrices), tiling_data.ffts_addr,
+            z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
+            ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
+            ssm_state_read_indices_ptr,
+            static_cast<int64_t>(tiling_data.ssm_state_slots));
+    } else if (TILING_KEY_IS(100)) {
+        qwen35_e2e_pto::mega_kernel_impl<true, true, true, true, true, true, float>(
+            q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
+            mask_full_ptr, minus_identity_compute_ptr, cu_seqlens_ptr,
+            norm_output_ptr, g_sum_ptr,
+            g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
+            u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
+            1, kkt_workspace_ptr,
+            wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_workspace_ptr,
+            o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
+            static_cast<int32_t>(heads), num_key_heads, batch_size, total_tokens,
+            total_tokens, static_cast<uint32_t>(matrices), tiling_data.ffts_addr,
+            z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
+            ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
+            ssm_state_read_indices_ptr,
+            static_cast<int64_t>(tiling_data.ssm_state_slots));
+    }
 #if defined(GDN_PREFILL_ARCH_A2A3) && defined(__DAV_C220_VEC__)
     // A PIPE_ALL barrier orders issued work but does not acknowledge the final
     // GM stores. Drain MTE3 once before kernel completion so output and state

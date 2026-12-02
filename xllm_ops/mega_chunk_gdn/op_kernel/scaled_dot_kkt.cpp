@@ -638,7 +638,12 @@ AICORE PTO_INLINE void kkt_kernel(
           TASSIGN(output_tile, GroupKkOutUbAddr);
           TSTORE(output_global, output_tile);
         }
+#if defined(PTO_NPU_ARCH_A5)
         pipe_barrier(PIPE_ALL);
+#else
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+#endif
 
       }
       if (enable_solve_pipeline != 0) {

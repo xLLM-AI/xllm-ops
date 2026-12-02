@@ -2416,8 +2416,12 @@ mega_gdn_decode(
     const at::Tensor& write_state_indices,
     const at::Tensor& norm_weight,
     bool fla_ssm_state_layout) {
-  at::Tensor conv_out = at::empty_like(qkv);
-  at::Tensor out = at::empty_like(z);
+  TORCH_CHECK(conv_state.is_contiguous(),
+              "mega_gdn_decode: conv_state must be contiguous");
+  TORCH_CHECK(ssm_state.is_contiguous(),
+              "mega_gdn_decode: ssm_state must be contiguous");
+  at::Tensor conv_out = at::empty(qkv.sizes(), qkv.options());
+  at::Tensor out = at::empty(z.sizes(), z.options());
   EXEC_NPU_CMD(aclnnMegaGdnDecode,
                qkv,
                z,
@@ -2456,8 +2460,12 @@ mega_gdn_mtp_decode(
     const at::Tensor& num_accepted_tokens,
     const at::Tensor& norm_weight,
     bool fla_ssm_state_layout) {
-  at::Tensor conv_out = at::empty_like(qkv);
-  at::Tensor out = at::empty_like(z);
+  TORCH_CHECK(conv_state.is_contiguous(),
+              "mega_gdn_mtp_decode: conv_state must be contiguous");
+  TORCH_CHECK(ssm_state.is_contiguous(),
+              "mega_gdn_mtp_decode: ssm_state must be contiguous");
+  at::Tensor conv_out = at::empty(qkv.sizes(), qkv.options());
+  at::Tensor out = at::empty(z.sizes(), z.options());
   EXEC_NPU_CMD(aclnnMegaGdnMtpDecode,
                qkv,
                z,
@@ -2501,6 +2509,10 @@ at::Tensor mega_gdn_prefill_op(
     const at::Tensor& cu_seqlens,
     const at::Tensor& norm_weight,
     int64_t num_matrices) {
+  TORCH_CHECK(conv_state.is_contiguous(),
+              "mega_gdn_prefill_op: conv_state must be contiguous");
+  TORCH_CHECK(ssm_cache.is_contiguous(),
+              "mega_gdn_prefill_op: ssm_cache must be contiguous");
   uint64_t ffts_addr = 0;
   const char* soc_name = aclrtGetSocName();
   const bool is_ascend950 =
@@ -2529,7 +2541,7 @@ at::Tensor mega_gdn_prefill_op(
   TORCH_CHECK(num_matrices > 0, "num_matrices must be positive");
   int64_t ffts_addr_arg = static_cast<int64_t>(ffts_addr);
 
-  at::Tensor out = at::empty_like(z);
+  at::Tensor out = at::empty(z.sizes(), z.options());
   EXEC_NPU_CMD(aclnnMegaGdnPrefillOp,
                mixed_qkv,
                b,

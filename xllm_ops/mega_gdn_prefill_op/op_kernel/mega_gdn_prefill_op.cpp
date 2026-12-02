@@ -233,6 +233,7 @@ constexpr uint64_t kDtypeBytes = 2;
 constexpr uint64_t kFloatBytes = 4;
 constexpr uint64_t kHeadDim = 128;
 constexpr uint64_t kChunkSize = 128;
+constexpr uint64_t kA2A3StreamWindowTokens = 8192;
 
 AICORE inline uint64_t AlignWorkspace(uint64_t bytes)
 {
@@ -270,97 +271,107 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
     const uint64_t heads = num_heads;
     const uint64_t key_heads = num_key_heads;
     const uint64_t matrices = tiling_data.num_matrices;
+    const bool use_stream_windows =
+#if defined(GDN_PREFILL_ARCH_A5)
+        false;
+#else
+        (batch_size == 1 && tokens > kA2A3StreamWindowTokens);
+#endif
+    const uint64_t eff_tokens =
+        use_stream_windows ? kA2A3StreamWindowTokens : tokens;
+    const uint64_t eff_matrices =
+        use_stream_windows ? ((kA2A3StreamWindowTokens / kChunkSize) * heads)
+                           : matrices;
     uint64_t offset = 0;
 
-    GM_ADDR compact_conv_state_snapshot_ptr = user_workspace + offset;
-    offset += AlignWorkspace(
-        static_cast<uint64_t>(batch_size) * tiling_data.conv_state_len *
-        tiling_data.conv_dim * kDtypeBytes);
     GM_ADDR packed_qkv_compute_ptr = user_workspace + offset;
     offset += AlignWorkspace(
-        tokens * tiling_data.conv_dim * kDtypeBytes);
+        eff_tokens * tiling_data.conv_dim * kDtypeBytes);
     GM_ADDR g_ptr = user_workspace + offset;
-    offset += AlignWorkspace(tokens * heads * kFloatBytes);
-    GM_ADDR beta_ptr = user_workspace + offset;
-    offset += AlignWorkspace(tokens * heads * kDtypeBytes);
+    offset += AlignWorkspace(eff_tokens * heads * kFloatBytes);
     GM_ADDR beta_compute_ptr = user_workspace + offset;
-    offset += AlignWorkspace(tokens * heads * kDtypeBytes);
+    offset += AlignWorkspace(eff_tokens * heads * kDtypeBytes);
     GM_ADDR minus_identity_compute_ptr = user_workspace + offset;
     offset += AlignWorkspace(3 * kChunkSize * kChunkSize * kDtypeBytes);
     GM_ADDR g_sum_ptr = user_workspace + offset;
-    offset += AlignWorkspace(tokens * heads * kFloatBytes);
-    GM_ADDR g_t_ptr = user_workspace + offset;
-    offset += AlignWorkspace(tokens * heads * kFloatBytes);
+    offset += AlignWorkspace(eff_tokens * heads * kFloatBytes);
+    GM_ADDR g_t_ptr = g_ptr;
     GM_ADDR beta_t_ptr = user_workspace + offset;
-    offset += AlignWorkspace(tokens * heads * kDtypeBytes);
-    GM_ADDR a_matrix_ptr = user_workspace + offset;
-    offset += AlignWorkspace(tokens * heads * kChunkSize * kDtypeBytes);
-    GM_ADDR a_inv_ptr = user_workspace + offset;
-    offset += AlignWorkspace(tokens * heads * kChunkSize * kDtypeBytes);
-    GM_ADDR w_ptr = user_workspace + offset;
-    offset += AlignWorkspace(tokens * heads * kHeadDim * kDtypeBytes);
+    offset += AlignWorkspace(eff_tokens * heads * kDtypeBytes);
+
+    const uint64_t conv_snap_bytes =
+        static_cast<uint64_t>(batch_size) * tiling_data.conv_state_len *
+        tiling_data.conv_dim * kDtypeBytes;
+    const uint64_t token_mat_bytes = eff_tokens * heads * kChunkSize * kDtypeBytes;
+    const uint64_t s_mat_bytes = eff_matrices * kHeadDim * kHeadDim * kDtypeBytes;
+    GM_ADDR slot_a_matrix_ptr = user_workspace + offset;
+    offset += AlignWorkspace(
+        conv_snap_bytes > token_mat_bytes ? conv_snap_bytes : token_mat_bytes);
+    GM_ADDR compact_conv_state_snapshot_ptr = slot_a_matrix_ptr;
+    GM_ADDR a_matrix_ptr = slot_a_matrix_ptr;
+    GM_ADDR w_ptr = slot_a_matrix_ptr;
+
+    GM_ADDR slot_a_inv_ptr = user_workspace + offset;
+    offset += AlignWorkspace(
+        token_mat_bytes > s_mat_bytes ? token_mat_bytes : s_mat_bytes);
+    GM_ADDR a_inv_ptr = slot_a_inv_ptr;
+    GM_ADDR s_ptr = slot_a_inv_ptr;
+
     GM_ADDR u_ptr = user_workspace + offset;
-    offset += AlignWorkspace(tokens * heads * kHeadDim * kDtypeBytes);
-    GM_ADDR s_ptr = user_workspace + offset;
-    offset += AlignWorkspace(matrices * kHeadDim * kHeadDim * kDtypeBytes);
-    GM_ADDR v_new_ptr = user_workspace + offset;
-    offset += AlignWorkspace(tokens * heads * kHeadDim * kDtypeBytes);
+    offset += AlignWorkspace(eff_tokens * heads * kHeadDim * kDtypeBytes);
 
     const uint64_t tile_bytes = kChunkSize * kChunkSize * kDtypeBytes;
     GM_ADDR kkt_workspace_ptr = user_workspace + offset;
-    offset += static_cast<uint64_t>(block_dim) * 2 * tile_bytes;
-    GM_ADDR wy_workspace_a1_ptr = user_workspace + offset;
-    offset += static_cast<uint64_t>(block_dim) * tile_bytes;
-    GM_ADDR wy_workspace_a2_ptr = user_workspace + offset;
-    offset += static_cast<uint64_t>(block_dim) * tile_bytes;
-    GM_ADDR h_workspace_unaligned = user_workspace + offset;
-    const uint64_t h_workspace_address =
-        (reinterpret_cast<uint64_t>(h_workspace_unaligned) +
-         GDN_H_WORKSPACE_ALIGNMENT_BYTES - 1) &
-        ~(static_cast<uint64_t>(GDN_H_WORKSPACE_ALIGNMENT_BYTES) - 1);
-    const uint64_t h_workspace_phased_address =
-        h_workspace_address + GDN_H_WORKSPACE_PHASE_BYTES;
-    GM_ADDR h_workspace_ptr =
-        reinterpret_cast<GM_ADDR>(h_workspace_phased_address);
-    GM_ADDR o_workspace_qk_ptr =
-        h_workspace_ptr + static_cast<uint64_t>(block_dim) *
-                              8 * (tile_bytes +
-                                   GDN_H_WORKSPACE_PAD_BYTES);
+    GM_ADDR wy_workspace_a1_ptr =
+        kkt_workspace_ptr + static_cast<uint64_t>(block_dim) * 2 * tile_bytes;
+    GM_ADDR wy_workspace_a2_ptr =
+        wy_workspace_a1_ptr + static_cast<uint64_t>(block_dim) * tile_bytes;
+    offset += AlignWorkspace(static_cast<uint64_t>(block_dim) * 4 * tile_bytes);
+
+    GM_ADDR h_workspace_ptr = user_workspace + offset;
+    GM_ADDR o_workspace_qk_ptr = h_workspace_ptr;
     GM_ADDR o_workspace_qs_ptr =
         o_workspace_qk_ptr + static_cast<uint64_t>(block_dim) * tile_bytes;
     GM_ADDR o_workspace_gated_ptr =
         o_workspace_qs_ptr + static_cast<uint64_t>(block_dim) * tile_bytes;
+    offset += AlignWorkspace(
+        static_cast<uint64_t>(block_dim) * 4 * (tile_bytes + 512));
 
-    GdnPrefillFrontendTilingData frontend_tiling{};
-    frontend_tiling.num_heads = num_heads;
-    frontend_tiling.num_key_heads = num_key_heads;
-    frontend_tiling.token_block_size = tiling_data.token_block_size;
-    frontend_tiling.token_block_count = tiling_data.token_block_count;
-    frontend_tiling.base_dim = tiling_data.base_dim;
-    frontend_tiling.base_dim_count = tiling_data.base_dim_count;
-    frontend_tiling.conv_dim = tiling_data.conv_dim;
-    frontend_tiling.conv_state_slots = tiling_data.conv_state_slots;
-    frontend_tiling.total_tokens = total_tokens;
+    GM_ADDR win_ssm_fp32_ptr = nullptr;
+    GM_ADDR win_cu_seqlens_ptr = nullptr;
+    if (use_stream_windows) {
+        win_ssm_fp32_ptr = user_workspace + offset;
+        offset += AlignWorkspace(heads * kHeadDim * kHeadDim * kFloatBytes);
+        win_cu_seqlens_ptr = user_workspace + offset;
+    }
 
-    gdn_prefill_frontend::RunConv(
-        mixed_qkv_ptr, conv_weight_ptr, conv_state_ptr, conv_state_out_ptr,
-        conv_state_read_indices_ptr, conv_state_write_indices_ptr,
-        cu_seqlens_ptr, packed_qkv_compute_ptr,
-        compact_conv_state_snapshot_ptr, frontend_tiling,
-        batch_size, tiling_data.conv_state_len);
+    qwen35_e2e_pto::mega_prepare_solve_constants<
+        bfloat16_t, GDN_PREFILL_COMPUTE_DTYPE>(
+        reinterpret_cast<__gm__ bfloat16_t *>(minus_identity_ptr),
+        reinterpret_cast<__gm__ GDN_PREFILL_COMPUTE_DTYPE *>(
+            minus_identity_compute_ptr),
+        static_cast<int64_t>(kChunkSize * kChunkSize));
 
-#if defined(GDN_PREFILL_ARCH_A5)
-    // RunConv owns a temporary TPipe and publishes both packed QKV and the
-    // final convolution state through MTE3.  Drain those stores before the
-    // same AIV initializes the gate stage and reuses pipe/event resources.
-    // PR #41's intra-block flags order peer consumers, but they do not by
-    // themselves protect this local TPipe lifetime boundary.
-    pipe_barrier(PIPE_ALL);
-#endif
-
-#ifdef E2E_STOP_AFTER_CONV
-    pipe_barrier(PIPE_ALL);
-    return;
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+    if (use_stream_windows && get_block_idx() == 0 && get_subblockid() == 0) {
+        const uint64_t rem_tokens = tokens % kA2A3StreamWindowTokens;
+        const int32_t last_win_tokens = static_cast<int32_t>(
+            rem_tokens == 0 ? kA2A3StreamWindowTokens : rem_tokens);
+        AscendC::GlobalTensor<int32_t> cu_gm;
+        cu_gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(win_cu_seqlens_ptr));
+        cu_gm.SetValue(0, 0);
+        cu_gm.SetValue(1, static_cast<int32_t>(kA2A3StreamWindowTokens));
+        cu_gm.SetValue(16, 0);
+        cu_gm.SetValue(17, last_win_tokens);
+        __asm__ __volatile__("");
+        AscendC::DataCacheCleanAndInvalid<
+            int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+            AscendC::DcciDst::CACHELINE_ALL>(cu_gm[0]);
+        AscendC::DataCacheCleanAndInvalid<
+            int32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+            AscendC::DcciDst::CACHELINE_ALL>(cu_gm[16]);
+        __asm__ __volatile__("");
+    }
 #endif
 
     const bool round_g_to_bf16 =
@@ -369,54 +380,166 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
 #else
         tiling_data.checkpoint_stride > 1;
 #endif
-    gdn_prefill_frontend::PrepareGate<GDN_PREFILL_COMPUTE_DTYPE>(
-        a_ptr, b_ptr, a_log_ptr, dt_bias_ptr, g_ptr, beta_compute_ptr,
-        total_tokens, static_cast<int32_t>(num_heads),
-        static_cast<int32_t>(tiling_data.vector_task_count),
-        round_g_to_bf16);
-    qwen35_e2e_pto::mega_prepare_solve_constants<
-        bfloat16_t, GDN_PREFILL_COMPUTE_DTYPE>(
-        reinterpret_cast<__gm__ bfloat16_t *>(minus_identity_ptr),
-        reinterpret_cast<__gm__ GDN_PREFILL_COMPUTE_DTYPE *>(
-            minus_identity_compute_ptr),
-        static_cast<int64_t>(kChunkSize * kChunkSize));
+    const uint32_t token_core_budget =
+        tiling_data.base_dim_count > 0 &&
+                tiling_data.vector_task_count >= tiling_data.base_dim_count
+            ? (tiling_data.vector_task_count / tiling_data.base_dim_count)
+            : 1u;
 
-    qwen35_e2e_pto::SyncAllImpl<false>();
+    for (uint64_t tok_start = 0; tok_start < tokens; tok_start += eff_tokens) {
+        const uint64_t win_tokens =
+            (tokens - tok_start < eff_tokens) ? (tokens - tok_start) : eff_tokens;
+        const bool is_first_win = (tok_start == 0);
+        const bool is_last_win = (tok_start + win_tokens >= tokens);
+        const uint64_t win_chunks = (win_tokens + kChunkSize - 1) / kChunkSize;
+        const uint64_t win_matrices =
+            use_stream_windows ? (win_chunks * heads) : matrices;
+
+        GM_ADDR win_mixed_qkv_ptr =
+            mixed_qkv_ptr + tok_start * tiling_data.conv_dim * kDtypeBytes;
+        GM_ADDR win_b_ptr = b_ptr + tok_start * heads * kDtypeBytes;
+        GM_ADDR win_a_ptr = a_ptr + tok_start * heads * kDtypeBytes;
+        GM_ADDR win_z_ptr = z_ptr + tok_start * heads * kHeadDim * kDtypeBytes;
+        GM_ADDR win_norm_output_ptr =
+            norm_output_ptr + tok_start * heads * kHeadDim * kDtypeBytes;
+        GM_ADDR win_cu_ptr =
+            !use_stream_windows
+                ? cu_seqlens_ptr
+                : (is_last_win ? (win_cu_seqlens_ptr + 64) : win_cu_seqlens_ptr);
+
+        GdnPrefillFrontendTilingData frontend_tiling{};
+        frontend_tiling.num_heads = num_heads;
+        frontend_tiling.num_key_heads = num_key_heads;
+        if (use_stream_windows) {
+            const uint32_t wt = static_cast<uint32_t>(win_tokens);
+            const uint32_t tbs = (wt + token_core_budget - 1) / token_core_budget;
+            frontend_tiling.token_block_size = tbs;
+            frontend_tiling.token_block_count = (wt + tbs - 1) / tbs;
+        } else {
+            frontend_tiling.token_block_size = tiling_data.token_block_size;
+            frontend_tiling.token_block_count = tiling_data.token_block_count;
+        }
+        frontend_tiling.base_dim = tiling_data.base_dim;
+        frontend_tiling.base_dim_count = tiling_data.base_dim_count;
+        frontend_tiling.conv_dim = tiling_data.conv_dim;
+        frontend_tiling.conv_state_slots = tiling_data.conv_state_slots;
+        frontend_tiling.total_tokens = static_cast<int64_t>(win_tokens);
+
+        GM_ADDR win_conv_in_ptr = is_first_win ? conv_state_ptr : conv_state_out_ptr;
+        GM_ADDR win_conv_ri_ptr =
+            is_first_win ? conv_state_read_indices_ptr : conv_state_write_indices_ptr;
+
+        gdn_prefill_frontend::RunConv(
+            win_mixed_qkv_ptr, conv_weight_ptr, win_conv_in_ptr, conv_state_out_ptr,
+            win_conv_ri_ptr, conv_state_write_indices_ptr,
+            win_cu_ptr, packed_qkv_compute_ptr,
+            compact_conv_state_snapshot_ptr, frontend_tiling,
+            batch_size, tiling_data.conv_state_len);
+
+#if defined(GDN_PREFILL_ARCH_A5)
+        pipe_barrier(PIPE_ALL);
+#endif
+
+#ifdef E2E_STOP_AFTER_CONV
+        pipe_barrier(PIPE_ALL);
+        return;
+#endif
+
+        gdn_prefill_frontend::PrepareGate<GDN_PREFILL_COMPUTE_DTYPE>(
+            win_a_ptr, win_b_ptr, a_log_ptr, dt_bias_ptr, g_ptr, beta_compute_ptr,
+            static_cast<int64_t>(win_tokens), static_cast<int32_t>(num_heads),
+            static_cast<int32_t>(tiling_data.vector_task_count),
+            round_g_to_bf16);
+
+        qwen35_e2e_pto::SyncAllImpl<false>();
 
 #ifdef E2E_STOP_AFTER_FRONTEND
-    return;
+        return;
 #endif
 
 #ifdef E2E_STOP_AFTER_CAST
-    return;
+        return;
 #endif
 
-    const uint64_t q_bytes = tokens * key_heads * kHeadDim * kDtypeBytes;
-    GM_ADDR q_ptr = packed_qkv_compute_ptr;
-    GM_ADDR k_ptr = q_ptr + q_bytes;
-    GM_ADDR v_ptr = k_ptr + q_bytes;
-#if defined(GDN_PREFILL_ARCH_A5)
-    // Recycling one of four KKT-to-Solve slots while the fifth producer wave
-    // is still live can deadlock at 16 chunks. A5 uses the existing full
-    // stage rendezvous instead of the pipelined slot protocol.
+        const uint64_t q_bytes = win_tokens * key_heads * kHeadDim * kDtypeBytes;
+        GM_ADDR q_ptr = packed_qkv_compute_ptr;
+        GM_ADDR k_ptr = q_ptr + q_bytes;
+        GM_ADDR v_ptr = k_ptr + q_bytes;
+        GM_ADDR v_new_ptr = v_ptr;
+
+        __gm__ float *carry_in_fp32 =
+            (use_stream_windows && !is_first_win)
+                ? reinterpret_cast<__gm__ float *>(win_ssm_fp32_ptr)
+                : nullptr;
+        __gm__ float *carry_out_fp32 =
+            (use_stream_windows && !is_last_win)
+                ? reinterpret_cast<__gm__ float *>(win_ssm_fp32_ptr)
+                : nullptr;
+
+        if (TILING_KEY_IS(101)) {
+            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, false, half>(
+                q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
+                mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
+                win_norm_output_ptr, g_sum_ptr,
+                g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
+                u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
+                1, kkt_workspace_ptr,
+                wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_workspace_ptr,
+                o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
+                static_cast<int32_t>(heads), num_key_heads, batch_size,
+                static_cast<int64_t>(win_tokens), static_cast<int64_t>(win_tokens),
+                static_cast<uint32_t>(win_matrices), tiling_data.ffts_addr,
+                win_z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
+                ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
+                ssm_state_read_indices_ptr,
+                static_cast<int64_t>(tiling_data.ssm_state_slots),
+                carry_in_fp32, carry_out_fp32);
+        } else if (TILING_KEY_IS(102)) {
+            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, false, bfloat16_t>(
+                q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
+                mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
+                win_norm_output_ptr, g_sum_ptr,
+                g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
+                u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
+                1, kkt_workspace_ptr,
+                wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_workspace_ptr,
+                o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
+                static_cast<int32_t>(heads), num_key_heads, batch_size,
+                static_cast<int64_t>(win_tokens), static_cast<int64_t>(win_tokens),
+                static_cast<uint32_t>(win_matrices), tiling_data.ffts_addr,
+                win_z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
+                ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
+                ssm_state_read_indices_ptr,
+                static_cast<int64_t>(tiling_data.ssm_state_slots),
+                carry_in_fp32, carry_out_fp32);
+        } else if (TILING_KEY_IS(100)) {
+            qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, false, float>(
+                q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
+                mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
+                win_norm_output_ptr, g_sum_ptr,
+                g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
+                u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
+                1, kkt_workspace_ptr,
+                wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_workspace_ptr,
+                o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
+                static_cast<int32_t>(heads), num_key_heads, batch_size,
+                static_cast<int64_t>(win_tokens), static_cast<int64_t>(win_tokens),
+                static_cast<uint32_t>(win_matrices), tiling_data.ffts_addr,
+                win_z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
+                ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
+                ssm_state_read_indices_ptr,
+                static_cast<int64_t>(tiling_data.ssm_state_slots),
+                carry_in_fp32, carry_out_fp32);
+        }
+
+        if (!is_last_win) {
+#if defined(GDN_PREFILL_ARCH_A2A3) && defined(__DAV_C220_VEC__)
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
 #endif
-    // The A2/A3 H/O pipeline can publish a chunk before all of its payload
-    // stores are visible to the O consumer. Use the stage-synchronized path.
-    qwen35_e2e_pto::mega_kernel_impl<true, true, false, true, true, true>(
-        q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
-        mask_full_ptr, minus_identity_compute_ptr, cu_seqlens_ptr,
-        norm_output_ptr, g_sum_ptr,
-        g_t_ptr, beta_t_ptr, a_matrix_ptr, a_matrix_ptr, a_inv_ptr, w_ptr,
-        u_ptr, s_ptr, v_new_ptr, s_ptr, s_ptr,
-        1, kkt_workspace_ptr,
-        wy_workspace_a1_ptr, wy_workspace_a2_ptr, h_workspace_ptr,
-        o_workspace_qk_ptr, o_workspace_qs_ptr, o_workspace_gated_ptr,
-        static_cast<int32_t>(heads), num_key_heads, batch_size, total_tokens,
-        total_tokens, static_cast<uint32_t>(matrices), tiling_data.ffts_addr,
-        z_ptr, norm_weight_ptr, ssm_cache_out_ptr,
-        ssm_state_write_indices_ptr, 1, ssm_cache_ptr,
-        ssm_state_read_indices_ptr,
-        static_cast<int64_t>(tiling_data.ssm_state_slots));
+            qwen35_e2e_pto::SyncAllImpl<false>();
+        }
+    }
 #if defined(GDN_PREFILL_ARCH_A2A3) && defined(__DAV_C220_VEC__)
     // A PIPE_ALL barrier orders issued work but does not acknowledge the final
     // GM stores. Drain MTE3 once before kernel completion so output and state
