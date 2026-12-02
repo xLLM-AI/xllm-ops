@@ -28,11 +28,9 @@
 #include "kernel_operator.h"
 #include "cross_attention_common.h"
 
-namespace ca {
+namespace Xllm {
 
-// The arch35 tiling struct lives in namespace Xllm (op_kernel/arch35/cross_attention_tiling.h);
-// host serialization and kernel reads share the same 128B POD layout
-using Xllm::CrossAttentionTilingData;
+// Host serialization and kernel reads share the same 128B POD layout (op_kernel/arch35/cross_attention_tiling.h)
 
 using AscendC::Add;
 using AscendC::Cast;
@@ -509,22 +507,33 @@ private:
             DataCopy(a1, qGm_[d.qHeadBase], nd);
             return;
         }
-        const uint32_t perBlock = (g <= CA_BLOCK_CUBE) ? (CA_BLOCK_CUBE / g) : 1u;
+        // Rows must be packed contiguously (row = p * g + h) to match OutputElem; a group may
+        // straddle a 16-row block, hence the split copies below.
         for (uint32_t p = 0; p < d.nQ; ++p) {
-            Nd2NzParams nd;
-            nd.ndNum = 1;
-            nd.nValue = static_cast<uint16_t>(g);
-            nd.dValue = CA_HEAD_DIM;
-            nd.srcNdMatrixStride = 0;
-            nd.srcDValue = CA_HEAD_DIM;
-            nd.dstNzC0Stride = CA_BLOCK_CUBE;
-            nd.dstNzNStride = 1;
-            nd.dstNzMatrixStride = 0;
-            const uint32_t blk = p / perBlock;
-            const uint32_t pos = p % perBlock;
-            const uint32_t dst = blk * CA_BLOCK_CUBE * CA_HEAD_DIM + pos * g * CA_C0;
-            const uint64_t off = d.qHeadBase + static_cast<uint64_t>(p) * tiling_->qHeads * tiling_->headDim;
-            DataCopy(a1[dst], qGm_[off], nd);
+            uint32_t row = p * g;
+            uint32_t hDone = 0u;
+            while (hDone < g) {
+                const uint32_t blk = row / CA_BLOCK_CUBE;
+                const uint32_t pos = row % CA_BLOCK_CUBE;
+                const uint32_t left = g - hDone;
+                const uint32_t fit = CA_BLOCK_CUBE - pos;
+                const uint32_t cnt = (left < fit) ? left : fit;
+                Nd2NzParams nd;
+                nd.ndNum = 1;
+                nd.nValue = static_cast<uint16_t>(cnt);
+                nd.dValue = CA_HEAD_DIM;
+                nd.srcNdMatrixStride = 0;
+                nd.srcDValue = CA_HEAD_DIM;
+                nd.dstNzC0Stride = CA_BLOCK_CUBE;
+                nd.dstNzNStride = 1;
+                nd.dstNzMatrixStride = 0;
+                const uint32_t dst = blk * CA_BLOCK_CUBE * CA_HEAD_DIM + pos * CA_C0;
+                const uint64_t off = d.qHeadBase +
+                    (static_cast<uint64_t>(p) * tiling_->qHeads + hDone) * tiling_->headDim;
+                DataCopy(a1[dst], qGm_[off], nd);
+                row += cnt;
+                hDone += cnt;
+            }
         }
     }
 
@@ -1784,6 +1793,6 @@ private:
     uint32_t pUbSeq_ = 0u;  // cross-task-continuous P beat counter
 };
 
-} // namespace ca
+} // namespace Xllm
 
 #endif // CROSS_ATTN_ARCH35_FUSION_KERNEL_H

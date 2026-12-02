@@ -3,7 +3,7 @@
  * register-cached tiling constants; F3 lives in cross_attention_fusion_kernel.h
  * as a pure BuildKV tail-beat trim).
  *
- * Header-only; included by cross_attention_fusion_kernel.h inside namespace ca.
+ * Header-only; included by cross_attention_fusion_kernel.h inside namespace Xllm.
  * No CMake change (not a separate translation unit).
  *
  * History: F3 originally paired the trim with an explicit AIV UB->L1 (MTE3)
