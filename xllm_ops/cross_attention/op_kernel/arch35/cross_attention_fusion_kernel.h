@@ -1447,6 +1447,7 @@ private:
         // apart from the OUTPUT buffer's MTE3_V(EVENT_ID0), otherwise two Sets against
         // one Wait would merge.
         SetFlag<HardEvent::MTE3_V>((pseq % CA_P_UB_SLOTS) == 0u ? CA_PUB_S0 : CA_PUB_S1);
+        pSlotSet_[pseq % CA_P_UB_SLOTS] = pseq;
     }
 
     __aicore__ inline void SoftmaxBeat(const CaTaskDesc& d, uint32_t beat)
@@ -1476,9 +1477,14 @@ private:
             BuildMaskRow(CA_UB_MASKB, nReal, CA_BIGV);
             BuildMaskRow(CA_UB_MASK, nReal, SoftClampV());
             // The previous round's MTE3 of the P slot being written this beat must have
-            // finished reading (credit set CA_P_UB_SLOTS beats earlier)
-            if (pseq >= CA_P_UB_SLOTS) {
-                WaitFlag<HardEvent::MTE3_V>((pseq % CA_P_UB_SLOTS) == 0u ? CA_PUB_S0 : CA_PUB_S1);
+            // finished reading (credit set CA_P_UB_SLOTS beats earlier). One Set and one
+            // Wait per id must strictly alternate, so the wait fires only while a credit
+            // is actually pending: a run of empty subs leaves no credit and must not wait
+            // on a never-set flag (that was the original deadlock).
+            const uint32_t slot = pseq % CA_P_UB_SLOTS;
+            if (pSlotSet_[slot] != CA_PUB_NEVER) {
+                pSlotSet_[slot] = CA_PUB_NEVER;
+                WaitFlag<HardEvent::MTE3_V>(slot == 0u ? CA_PUB_S0 : CA_PUB_S1);
             }
             SoftmaxRows(sPtr, pseq);
         }
@@ -1694,6 +1700,11 @@ private:
     {
         const uint32_t begin = CaSubBegin(d.rows, subIdx_);
         const uint32_t nRows = CaSubRows(d.rows, subIdx_);
+        // No rows in this sub: every copy below would issue a zero-length DMA descriptor
+        // (blockCount 0 is invalid) and the merged output would write nothing anyway.
+        if (nRows == 0u) {
+            return;
+        }
         LocalTensor<float> mL = UbF32Tensor(CA_UB_ML, 2 * CA_MAX_R);
         // The merge accumulator is sized to this sub's nRows; row indices are sub-local
         LocalTensor<float> totO = UbF32Tensor(CA_UB_MRG, CA_UB_ROWS * CA_HEAD_DIM);
@@ -1790,7 +1801,11 @@ private:
     // uses the cross-task-continuous pUbSeq_ instead of beat.
     static constexpr int32_t CA_PUB_S0 = 2;
     static constexpr int32_t CA_PUB_S1 = 3;
+    static constexpr uint32_t CA_PUB_NEVER = 0xFFFFFFFFu;
     uint32_t pUbSeq_ = 0u;  // cross-task-continuous P beat counter
+    // Per-slot pending-credit marker: pseq of the last CopyPToL1 SetFlag on that slot,
+    // CA_PUB_NEVER once consumed by the matching WaitFlag (or never set).
+    uint32_t pSlotSet_[CA_P_UB_SLOTS] = {CA_PUB_NEVER, CA_PUB_NEVER};
 };
 
 } // namespace Xllm
