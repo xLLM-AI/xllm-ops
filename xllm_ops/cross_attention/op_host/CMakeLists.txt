@@ -24,6 +24,17 @@ endif()
 # option under the gen_options (V2) mechanism, and add_ops_tiling_keys otherwise,
 # where the key must land in the tiling-keys ini for ascendc_bin_param_build.
 foreach(_CA_UNIT IN LISTS ASCEND_COMPUTE_UNIT)
+    # The COMPUTE_UNIT field is resolved downstream through the concrete-product
+    # map in cmake/scripts/util/opdesc_parser.py, which has no family short names,
+    # so expand the series names before registering (the repo convention, cf.
+    # mega_gdn_prefill_op listing explicit products).
+    if(_CA_UNIT STREQUAL "ascend910_93")
+        set(_CA_REG_UNITS "ascend910_9391;ascend910_9381;ascend910_9372;ascend910_9392;ascend910_9382;ascend910_9362")
+    elseif(_CA_UNIT STREQUAL "ascend310p")
+        set(_CA_REG_UNITS "ascend310p1;ascend310p3;ascend310p5;ascend310p7")
+    else()
+        set(_CA_REG_UNITS "${_CA_UNIT}")
+    endif()
     if(_CA_UNIT STREQUAL "ascend950")
         set(CA_ARCH_OPTS
             -DCATLASS_ARCH=3510
@@ -35,7 +46,7 @@ foreach(_CA_UNIT IN LISTS ASCEND_COMPUTE_UNIT)
 
     add_ops_compile_options(
         OP_NAME CrossAttention
-        COMPUTE_UNIT ${_CA_UNIT}
+        COMPUTE_UNIT ${_CA_REG_UNITS}
         OPTIONS --cce-auto-sync=on
                 -Wno-deprecated-declarations
                 -Werror
@@ -51,13 +62,13 @@ foreach(_CA_UNIT IN LISTS ASCEND_COMPUTE_UNIT)
         if(ADD_OPS_COMPILE_OPTION_V2)
             add_ops_compile_options(
                 OP_NAME CrossAttention
-                COMPUTE_UNIT ${_CA_UNIT}
+                COMPUTE_UNIT ${_CA_REG_UNITS}
                 OPTIONS --tiling_key=3510
             )
         else()
             add_ops_tiling_keys(
                 OP_NAME CrossAttention
-                COMPUTE_UNIT ${_CA_UNIT}
+                COMPUTE_UNIT ${_CA_REG_UNITS}
                 TILING_KEYS 3510
             )
         endif()
