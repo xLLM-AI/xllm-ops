@@ -468,15 +468,17 @@ private:
         DataCopy(b1, src[off], nd);
         if (tail && vPanel) {
             // One descriptor fills rows [nValue, 128): q = min(nValue, 16) rows are
-            // re-read per matrix (srcNdMatrixStride = 0) and laid down contiguously
-            // (dstNzMatrixStride = q in C0 units, the unit SplitBForPv and the
-            // Nd2Nz strides use); a second descriptor covers the < q remainder.
-            // The duplicates all come from valid rows, so no GM read crosses
-            // segValid and no PV lane can ever see a stale L1 row.
+            // re-read per matrix (srcNdMatrixStride = 0) and laid down contiguously; a
+            // second descriptor covers the < q remainder. dstNzMatrixStride is counted
+            // in elements (the hardware does matrixStride * sizeof(T) / 32, unlike the
+            // C0/N strides which are passed through as C0 blocks -- same split BuildQ
+            // uses with dstNzMatrixStride = g * CA_C0), so advancing a matrix by q rows
+            // needs q * CA_C0 here. The duplicates all come from valid rows, so no GM
+            // read crosses segValid and no PV lane can ever see a stale L1 row.
             const uint32_t fill = CA_KV_TILE - nValue;
             const uint32_t q = (nValue < CA_BLOCK_CUBE) ? nValue : CA_BLOCK_CUBE;
             Nd2NzParams nf = nd;
-            nf.dstNzMatrixStride = q;
+            nf.dstNzMatrixStride = static_cast<uint32_t>(q) * CA_C0;
             nf.nValue = static_cast<uint16_t>(q);
             uint32_t dst = nValue * CA_C0;
             if (fill >= q) {
