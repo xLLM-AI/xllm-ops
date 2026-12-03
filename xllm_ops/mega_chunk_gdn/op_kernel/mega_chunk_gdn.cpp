@@ -743,7 +743,8 @@ template <bool FuseGatedRmsNorm = false,
           bool EnableHoPipeline = false,
           bool EnableHoOverlap = true,
           bool LoadInitialStateCache = false,
-          bool EnableKktSolvePipeline = false>
+          bool EnableKktSolvePipeline = false,
+          typename StateCacheT = float>
 AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr, GM_ADDR g_in_ptr, GM_ADDR beta_ptr,
                                     GM_ADDR msk_lower_ptr, GM_ADDR msk_full_ptr, GM_ADDR minus_id_ptr,
                                     GM_ADDR cu_seqlens_ptr, GM_ADDR o_ptr, GM_ADDR g_sum_ptr, GM_ADDR g_t_ptr,
@@ -760,7 +761,9 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
                                     int32_t state_index_stride,
                                     GM_ADDR initial_state_cache_ptr,
                                     GM_ADDR initial_state_indices_ptr,
-                                    int64_t state_cache_slots)
+                                    int64_t state_cache_slots,
+                                    __gm__ float *carry_in_fp32 = nullptr,
+                                    __gm__ float *carry_out_fp32 = nullptr)
 {
     constexpr int32_t D = GDN_D;
     constexpr int32_t C = GDN_C;
@@ -970,9 +973,7 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
     return;
 #endif
 
-#ifndef MEGA_CHUNK_GDN_A5_SINGLE_POST_SOLVE_SYNC
-    GDN_STAGE_SYNC();
-#endif
+// Single GDN_STAGE_SYNC above already drains Solve before WY.
 #ifdef MEGA_STOP_AFTER_SYNC_BEFORE_WY
     return;
 #endif
@@ -1056,8 +1057,9 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
 #else
     const bool use_h_o_pipeline =
         EnableHoPipeline && H >= 8 && D == C && batch_size >= 1 &&
-        cu_seqlens_ptr != nullptr && h_o_chunk_count >= 4 &&
-        h_o_chunk_count <= 64 &&
+        cu_seqlens_ptr != nullptr &&
+        (EnableHoOverlap ? (h_o_chunk_count >= 4 && h_o_chunk_count <= 64)
+                         : (h_o_chunk_count >= 1)) &&
         num_matrices == expected_h_o_matrices;
 #endif
 #if defined(GDN_A5_KERNEL) && \
@@ -1065,7 +1067,7 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
     const bool precompute_qs = use_h_o_pipeline || reuse_group_qk;
 #endif
 #if defined(__DAV_C220_VEC__)
-    if (use_h_o_pipeline && get_subblockid() == 0) {
+    if (use_h_o_pipeline && EnableHoOverlap && get_subblockid() == 0) {
         constexpr int64_t H_O_READY_STRIDE = 16;
         AscendC::GlobalTensor<int32_t> h_o_ready_gm;
         h_o_ready_gm.SetGlobalBuffer(
@@ -1095,7 +1097,7 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
     GDN_STAGE_SYNC();
 
     mk_h::chunk_h_kernel<D, C, StoreFinalStateCache,
-                         LoadInitialStateCache>(
+                         LoadInitialStateCache, StateCacheT>(
         reinterpret_cast<__gm__ ComputeT *>(q_ptr),
         reinterpret_cast<__gm__ ComputeT *>(k_ptr),
         reinterpret_cast<__gm__ ComputeT *>(w_ptr),
@@ -1114,12 +1116,13 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
 #else
         use_h_o_pipeline ? 1u : 0u,
 #endif
-        reinterpret_cast<__gm__ int32_t *>(kkt_ws_ptr), ffts_addr,
-        reinterpret_cast<__gm__ float *>(initial_state_cache_ptr),
+        (use_h_o_pipeline && EnableHoOverlap) ? reinterpret_cast<__gm__ int32_t *>(kkt_ws_ptr) : nullptr, ffts_addr,
+        reinterpret_cast<__gm__ StateCacheT *>(initial_state_cache_ptr),
         reinterpret_cast<__gm__ int32_t *>(initial_state_indices_ptr),
-        reinterpret_cast<__gm__ float *>(final_state_cache_ptr),
+        reinterpret_cast<__gm__ StateCacheT *>(final_state_cache_ptr),
         reinterpret_cast<__gm__ int32_t *>(state_indices_ptr),
-        state_index_stride, state_cache_slots);
+        state_index_stride, state_cache_slots,
+        carry_in_fp32, carry_out_fp32);
 
     if (use_h_o_pipeline && EnableHoOverlap) {
 #if defined(GDN_A5_KERNEL) && \
@@ -1175,7 +1178,7 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
 #else
         use_h_o_pipeline ? 1u : 0u,
 #endif
-        reinterpret_cast<__gm__ int32_t *>(kkt_ws_ptr), ffts_addr,
+        (use_h_o_pipeline && EnableHoOverlap) ? reinterpret_cast<__gm__ int32_t *>(kkt_ws_ptr) : nullptr, ffts_addr,
         reinterpret_cast<__gm__ GDN_PUBLIC_DTYPE *>(z_ptr),
         reinterpret_cast<__gm__ GDN_PUBLIC_DTYPE *>(norm_weight_ptr));
 

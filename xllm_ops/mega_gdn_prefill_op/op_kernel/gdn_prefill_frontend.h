@@ -175,19 +175,12 @@ public:
         }
     }
 
-#if defined(GDN_PREFILL_ARCH_A5)
     __aicore__ inline void ProcessSingle(int32_t readCacheIndex,
                                          int32_t writeCacheIndex,
                                          bool separateSource = false)
-#else
-    __aicore__ inline void ProcessSingle(int32_t readCacheIndex,
-                                         int32_t writeCacheIndex)
-#endif
     {
-#if defined(GDN_PREFILL_ARCH_A5)
         const int32_t processReadCacheIndex =
             separateSource && readCacheIndex >= 0 ? 0 : readCacheIndex;
-#endif
         const int32_t blockIdx = static_cast<int32_t>(AscendC::GetBlockIdx());
         const int32_t tokenCount = static_cast<int32_t>(this->tilingData_->cuSeqlen);
         const auto task = NsCausalConv1d::ResolveFnPackedQkvBlockTask(
@@ -201,11 +194,7 @@ public:
             static_cast<int32_t>(this->tilingData_->packedVDim));
         if (task.valid) {
             this->ProcessFnChunk(
-#if defined(GDN_PREFILL_ARCH_A5)
                 processReadCacheIndex, writeCacheIndex, readCacheIndex >= 0, 0,
-#else
-                readCacheIndex, writeCacheIndex, readCacheIndex >= 0, 0,
-#endif
                 tokenCount, task.tokenStart, task.tokenEnd - task.tokenStart,
                 task.channelStart, task.baseDimSize,
                 static_cast<int32_t>(this->tilingData_->dim));
@@ -216,19 +205,12 @@ public:
                     task.channelStart, task.baseDimSize);
             }
             if (task.tokenTileId == 0) {
-#if defined(GDN_PREFILL_ARCH_A5)
                 CopyCheckpointTail(processReadCacheIndex, writeCacheIndex,
                                    task.channelStart, task.baseDimSize,
                                    separateSource);
                 if (readCacheIndex >= 0 &&
                     (separateSource ||
                      readCacheIndex != writeCacheIndex)) {
-#else
-                CopyCheckpointTail(readCacheIndex, writeCacheIndex,
-                                   task.channelStart, task.baseDimSize, false);
-                if (readCacheIndex >= 0 &&
-                    readCacheIndex != writeCacheIndex) {
-#endif
                     CleanConvStateRows(
                         writeCacheIndex,
                         static_cast<int32_t>(this->tilingData_->width) - 1,
@@ -463,7 +445,6 @@ __aicore__ inline void RunConv(GM_ADDR mixedQkv, GM_ADDR convWeight,
     auto readIndices = reinterpret_cast<__gm__ int32_t *>(readStateIndices);
     auto writeIndices = reinterpret_cast<__gm__ int32_t *>(writeStateIndices);
     if (batchSize == 1) {
-#if defined(GDN_PREFILL_ARCH_A5)
         const int32_t readCacheIndex = readIndices[0];
         const int32_t writeCacheIndex = writeIndices[0];
         const bool useCompactSnapshot =
@@ -475,14 +456,19 @@ __aicore__ inline void RunConv(GM_ADDR mixedQkv, GM_ADDR convWeight,
             op.SnapshotInitialStates(compactConvStateSnapshot, readIndices, 1);
             // No token tile may read or overwrite the aliased cache slot until
             // every channel slice of sequence 0 has reached the snapshot.
+#if defined(GDN_PREFILL_ARCH_A5)
             pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
+#else
+#if defined(__DAV_C220_VEC__)
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+#endif
+            AscendC::SyncAll();
+#endif
             op.UseCompactSnapshot(compactConvStateSnapshot);
         }
         op.ProcessSingle(readCacheIndex, writeCacheIndex,
                          useCompactSnapshot);
-#else
-        op.ProcessSingle(readIndices[0], writeIndices[0]);
-#endif
     } else {
         const bool useCompactSnapshot =
             compactConvStateSnapshot != nullptr &&
@@ -494,6 +480,10 @@ __aicore__ inline void RunConv(GM_ADDR mixedQkv, GM_ADDR convWeight,
 #if defined(GDN_PREFILL_ARCH_A5)
             pto::SYNCALL<pto::SyncCoreType::AIVOnly>();
 #else
+#if defined(__DAV_C220_VEC__)
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+#endif
             AscendC::SyncAll();
 #endif
             op.UseCompactSnapshot(compactConvStateSnapshot);

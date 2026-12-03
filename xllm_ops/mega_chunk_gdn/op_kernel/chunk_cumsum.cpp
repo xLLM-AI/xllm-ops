@@ -126,7 +126,7 @@ template <typename T, int R, int C, int RV = R, int CV = C,
 using UbND = pto::Tile<pto::TileType::Vec, T, R, C, pto::BLayout::RowMajor,
                        RV, CV, pto::SLayout::NoneBox, 512, P>;
 
-#if defined(GDN_A5_KERNEL)
+#if defined(__DAV_C220_VEC__) || defined(GDN_A5_KERNEL)
 template <int32_t Rows, int32_t Cols, int32_t SrcAddr, int32_t DstAddr>
 AICORE inline void GdnA5ParallelPrefixScan()
 {
@@ -200,10 +200,16 @@ AICORE void cumsum_kernel(
 //   Pass 3: neither defined → compiles host (CPU) launcher code
 // Using these guards lets us put Vec, Cube, and host code in one file.
 #if defined(__DAV_C220_VEC__)
-  // Keep the second A5 Vector subcore in the caller so it can participate in
-  // the following MIX-core stage barrier. Returning here can terminate the
-  // inlined caller on C310; guard the work instead.
-  if (vid == 0) {
+#if defined(GDN_A5_KERNEL)
+  const bool run_cumsum_worker = (vid == 0);
+  const int64_t worker_id = static_cast<int64_t>(cid);
+  const int64_t worker_num = static_cast<int64_t>(block_num);
+#else
+  const bool run_cumsum_worker = true;
+  const int64_t worker_id = static_cast<int64_t>(cid) * 2 + static_cast<int64_t>(vid);
+  const int64_t worker_num = static_cast<int64_t>(block_num) * 2;
+#endif
+  if (run_cumsum_worker) {
 
   // set_mask_norm(): Reset Vec mask to normal mode (all lanes active).
   // set_vector_mask(-1, -1): Enable all SIMD lanes (128 lanes for fp32).
@@ -271,8 +277,8 @@ AICORE void cumsum_kernel(
     //   for (int i = blockIdx.x; i < total; i += gridDim.x)
     // Stage-level SyncAll in the fused caller makes each block's GM output
     // visible before transpose, so chunks can remain grid-stride partitioned.
-    const int64_t chunk_begin = static_cast<int64_t>(cid);
-    const int64_t chunk_stride = static_cast<int64_t>(block_num);
+    const int64_t chunk_begin = worker_id;
+    const int64_t chunk_stride = worker_num;
     for (int64_t gi = chunk_begin; gi < total_chunks; gi += chunk_stride) {
       int64_t seq_idx = gi / chunks_per_seq;
       int64_t local_chunk = gi % chunks_per_seq;
@@ -321,53 +327,8 @@ AICORE void cumsum_kernel(
       set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
       wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
 
-      // ── Vec compute: prefix sum over rows (all H heads in parallel) ───
-      // Row 0: acc[h] = g[0,h];  g_sum[0,h] = acc[h]
-      UbND<float, 1, HTC> g_row_0;
-      TASSIGN(g_row_0, GUbAddr);
-      // TMOV(dst, src): Element-wise copy, like dst = src.clone() in UB.
-      TMOV(acc_ub, g_row_0);
-      pipe_barrier(PIPE_V);
-
-      UbND<float, 1, HTC> s_row_0;
-      TASSIGN(s_row_0, SUbAddr);
-      TMOV(s_row_0, acc_ub);
-      pipe_barrier(PIPE_V);
-
-      // Rows 1..valid-1:  acc[h] += g[i,h];  g_sum[i,h] = acc[h]
-      for (int32_t i = 1; i < valid; ++i) {
-        UbND<float, 1, HTC> g_row_i;
-        TASSIGN(g_row_i, GUbAddr + i * RowBytes);
-        // TADD(dst, a, b): Element-wise add, like dst = a + b. All in UB.
-        // Operates on all HTC elements in parallel (SIMD).
-        // *** The one load-bearing sync (see chain-sync note above): Vec→Scalar
-        // after this per-row write to acc_ub, ordering it before the scalar issuer
-        // launches the next row. Every other barrier in this chain is plain PIPE_V.
-        TADD(acc_ub, acc_ub, g_row_i);
-#if defined(GDN_A5_KERNEL)
-        pipe_barrier(PIPE_ALL);
-#else
-        AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
-#endif
-
-        UbND<float, 1, HTC> s_row_i;
-        TASSIGN(s_row_i, SUbAddr + i * RowBytes);
-        TMOV(s_row_i, acc_ub);
-        pipe_barrier(PIPE_V);
-      }
-
-      // Zero-fill rows beyond valid (tail padding for downstream kernels)
-      // TEXPANDS(tile, scalar): Fill entire tile with a scalar value.
-      // Equivalent to: tile[:] = scalar  (like torch.full_like(tile, scalar))
-      TEXPANDS(acc_ub, 0.0f);
-      pipe_barrier(PIPE_V);
-      for (int32_t i = valid; i < ChunkSize; ++i) {
-        UbND<float, 1, HTC> s_row_i;
-        TASSIGN(s_row_i, SUbAddr + i * RowBytes);
-        TMOV(s_row_i, acc_ub);
-        pipe_barrier(PIPE_V);
-      }
+      // 7-step Hillis-Steele parallel prefix scan (replaces 127 serial V_S iterations).
+      GdnA5ParallelPrefixScan<ChunkSize, HTC, GUbAddr, SUbAddr>();
       // ── DMA: store g_sum from UB → GM (MTE3 pipe) ────────────────────
       // ── Synchronization: Vec → MTE3 ───────────────────────────────────
       // Vec signals MTE3 that computation is done and UB data is ready to store.
@@ -389,18 +350,10 @@ AICORE void cumsum_kernel(
         // (MTE3→Vec) after if reusing the same UB region.
         TSTORE(gs_gm, s_store);
       }
-      // ── Synchronization: MTE3 → Vec ───────────────────────────────────
-      // MTE3 signals Vec that the DMA store is complete and UB can be reused.
-      // Vec waits before starting the next iteration's TLOAD into the same UB region.
-      // Without this, the next TLOAD could overwrite data still being stored.
-      // MTE3 → Vec sync: wait for DMA store before reusing UB next iter
-#if defined(GDN_A5_KERNEL)
       set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
       wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-#else
       set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
       wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-#endif
     }
   }
   // ── Variable-length sequence path (cu_seqlens != nullptr) ─────────────
@@ -413,8 +366,7 @@ AICORE void cumsum_kernel(
       int64_t nc = (slen + ChunkSize - 1) / ChunkSize;
 
       for (int64_t c = 0; c < nc; ++c) {
-        if (gi % static_cast<int64_t>(block_num) ==
-            static_cast<int64_t>(cid)) {
+        if (gi % worker_num == worker_id) {
           int64_t chunk_start = bos + c * ChunkSize;
           int64_t remaining = slen - c * ChunkSize;
           int32_t valid = static_cast<int32_t>(
@@ -439,45 +391,7 @@ AICORE void cumsum_kernel(
           wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
 
           // Prefix sum: acc = g[0]; g_sum[0] = acc
-          UbND<float, 1, HTC> g_row_0;
-          TASSIGN(g_row_0, GUbAddr);
-          TMOV(acc_ub, g_row_0);
-          pipe_barrier(PIPE_V);
-
-          UbND<float, 1, HTC> s_row_0;
-          TASSIGN(s_row_0, SUbAddr);
-          TMOV(s_row_0, acc_ub);
-          pipe_barrier(PIPE_V);
-
-          // acc += g[i]; g_sum[i] = acc
-          for (int32_t i = 1; i < valid; ++i) {
-            UbND<float, 1, HTC> g_row_i;
-            TASSIGN(g_row_i, GUbAddr + i * RowBytes);
-            // The one load-bearing sync (see chain-sync note above): Vec→Scalar
-            // after this per-row write to acc_ub. All other barriers here are PIPE_V.
-            TADD(acc_ub, acc_ub, g_row_i);
-#if defined(GDN_A5_KERNEL)
-            pipe_barrier(PIPE_ALL);
-#else
-            AscendC::SetFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
-            AscendC::WaitFlag<AscendC::HardEvent::V_S>(EVENT_ID2);
-#endif
-
-            UbND<float, 1, HTC> s_row_i;
-            TASSIGN(s_row_i, SUbAddr + i * RowBytes);
-            TMOV(s_row_i, acc_ub);
-            pipe_barrier(PIPE_V);
-          }
-
-          // Zero-fill padding rows
-          TEXPANDS(acc_ub, 0.0f);
-          pipe_barrier(PIPE_V);
-          for (int32_t i = valid; i < ChunkSize; ++i) {
-            UbND<float, 1, HTC> s_row_i;
-            TASSIGN(s_row_i, SUbAddr + i * RowBytes);
-            TMOV(s_row_i, acc_ub);
-            pipe_barrier(PIPE_V);
-          }
+          GdnA5ParallelPrefixScan<ChunkSize, HTC, GUbAddr, SUbAddr>();
           // Store g_sum to GM
           set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
           wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -490,13 +404,10 @@ AICORE void cumsum_kernel(
             TASSIGN(s_store, SUbAddr);
             TSTORE(gs_gm, s_store);
           }
-#if defined(GDN_A5_KERNEL)
           set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
           wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-#else
           set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
           wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-#endif
         }
         gi++;
       }

@@ -30,5 +30,15 @@ static graphStatus InferShape(gert::InferShapeContext *context)
     return GRAPH_SUCCESS;
 }
 
-IMPL_OP_INFERSHAPE(MegaGdnPrefillOp).InferShape(InferShape);
+static graphStatus InferDataType(gert::InferDataTypeContext *context)
+{
+    context->SetOutputDataType(kNormOutputIndex, context->GetInputDataType(kZIndex));
+    context->SetOutputDataType(kConvStateOutputIndex, context->GetInputDataType(kConvStateIndex));
+    context->SetOutputDataType(kSsmCacheOutputIndex, context->GetInputDataType(kSsmCacheIndex));
+    return GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(MegaGdnPrefillOp)
+    .InferShape(InferShape)
+    .InferDataType(InferDataType);
 }  // namespace ge
