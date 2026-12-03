@@ -18,7 +18,6 @@ limitations under the License.
 #include "cross_attention_tiling.h"
 #include "register/op_def_registry.h"
 #include "tiling/platform/platform_ascendc.h"
-#include <cstdio>
 #include <limits>
 
 namespace optiling {
@@ -78,7 +77,7 @@ ge::graphStatus TilingCrossAttentionAscend950(gert::TilingContext* context)
     }
     auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     Xllm::CrossAttentionTilingData native{};
-    if (Xllm::ComputeCrossAttentionTiling(shape, scaleValue, platform.GetCoreNumAic(), native) != 0) {
+    if (Xllm::ComputeCrossAttentionTiling(shape, scaleValue, platform.GetCoreNumAic(), native) != ge::GRAPH_SUCCESS) {
         return ge::GRAPH_FAILED;
     }
     CrossAttentionArch35TilingData serialized;

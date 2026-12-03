@@ -1,8 +1,8 @@
-/** Host side CrossAttention tiling (plain C++, no device code). */
+/** Host side CrossAttention tiling (host C++, no device code). */
 #include "cross_attention_tiling.h"
 
 #include <cmath>
-#include <cstdio>
+#include "log/log.h"
 
 namespace Xllm {
 namespace {
@@ -28,29 +28,29 @@ inline uint32_t ClampU32(uint32_t v, uint32_t lo, uint32_t hi)
 }
 } // namespace
 
-int32_t ComputeCrossAttentionTiling(const CrossAttentionShape& shape, float scaleValue, uint32_t aicCoreNum,
-                                    CrossAttentionTilingData& out)
+ge::graphStatus ComputeCrossAttentionTiling(const CrossAttentionShape& shape, float scaleValue, uint32_t aicCoreNum,
+                                            CrossAttentionTilingData& out)
 {
     if (shape.headDim != CA_HEAD_DIM_FIXED) {
-        printf("[CrossAttention] unsupported headDim=%u (only 128)\n", shape.headDim);
-        return 1;
+        OP_LOGE("CrossAttention", "unsupported headDim=%u (only 128)", shape.headDim);
+        return ge::GRAPH_FAILED;
     }
     if (shape.blockSize != CA_KV_TILE) {
-        printf("[CrossAttention] unsupported blockSize=%u (must equal kvTile=128)\n", shape.blockSize);
-        return 2;
+        OP_LOGE("CrossAttention", "unsupported blockSize=%u (must equal kvTile=128)", shape.blockSize);
+        return ge::GRAPH_FAILED;
     }
     if (shape.kvHeads == 0 || shape.qHeads == 0 || shape.qHeads % shape.kvHeads != 0) {
-        printf("[CrossAttention] qHeads=%u must be a multiple of kvHeads=%u\n", shape.qHeads, shape.kvHeads);
-        return 3;
+        OP_LOGE("CrossAttention", "qHeads=%u must be a multiple of kvHeads=%u", shape.qHeads, shape.kvHeads);
+        return ge::GRAPH_FAILED;
     }
     const uint32_t groupSize = shape.qHeads / shape.kvHeads;
     if (shape.qSeqlen == 0 || shape.batch == 0) {
-        printf("[CrossAttention] empty problem: batch=%u qSeqlen=%u\n", shape.batch, shape.qSeqlen);
-        return 5;
+        OP_LOGE("CrossAttention", "empty problem: batch=%u qSeqlen=%u", shape.batch, shape.qSeqlen);
+        return ge::GRAPH_FAILED;
     }
     if (shape.maxNumBlocksPerBatch == 0) {
-        printf("[CrossAttention] maxNumBlocksPerBatch must be >= 1\n");
-        return 6;
+        OP_LOGE("CrossAttention", "maxNumBlocksPerBatch must be >= 1");
+        return ge::GRAPH_FAILED;
     }
 
     // A group larger than one cube fractal (16 rows) is split along its heads: one task covers only
@@ -123,7 +123,7 @@ int32_t ComputeCrossAttentionTiling(const CrossAttentionShape& shape, float scal
     out.userWsBytes = out.pStageOff + 64ull;
     out.tilingVersion = CA_TILING_VERSION;
     out.reserved0 = 0;
-    return 0;
+    return ge::GRAPH_SUCCESS;
 }
 
 } // namespace Xllm
