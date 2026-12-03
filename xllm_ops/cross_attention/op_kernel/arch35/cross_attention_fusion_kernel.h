@@ -442,24 +442,22 @@ private:
                                    bool vPanel = false)
     {
         const uint64_t off = KVElemBase(d, beat);
-        // F3: the tail beat of the single-segment path loads only the valid rows.
-        // Rows above the trim keep stale L1 bytes; they are value-safe because
-        // softmax masks S columns beyond kvLen to CA_MINV (exp -> exact 0), so the
-        // stale K columns contribute nothing to P and the stale V rows are
-        // multiplied by exact-zero P columns (stale data on this path is always
-        // finite: prior-task panels or zero-init L1 -- a fill+flag redesign to
-        // force zeros was implemented, probed, and removed: the MTE3 fill raced
-        // same-slot MTE2 loads of later beats and corrupted valid rows; probes in
-        // implementation/work). K trims to the exact rows (its straddle S columns
-        // are masked, so Nd2Nz's pad content is irrelevant); V trims to a 16-row
-        // boundary so the straddle rows hold real data instead of pads. kSeg>1
-        // shapes keep the original full-block load untouched.
+        // F3/F4: the tail beat never leaves uninitialized GM bytes in the panel.
+        // K trims to the exact valid rows (kSeg==1 only, as before): its straddling
+        // S columns are masked to CA_MINV (exp -> exact 0), so the pad content of
+        // the partial block is irrelevant. V cannot just trim: PV sums all
+        // CA_KV_TILE lanes and an exact-zero P column only kills a lane when the V
+        // row is finite (0 * NaN is NaN). So the V tail copies the exact valid rows
+        // and then overwrites the straddle block's unused rows [nValid%16, 16) with
+        // duplicates of this beat's own leading valid rows (always finite KV).
+        // Rows above the straddle keep stale L1 bytes -- safe by induction: every
+        // earlier writer of a V slot placed only finite data there (full loads or
+        // tails fixed like this) and L1 starts zeroed. kSeg>1 tails take the same
+        // path; the old full-128 load read past segValid into uninitialized rows.
         uint32_t nValue = CA_KV_TILE;
-        if (tc_.kSeg == 1u && (beat + 1u) * tc_.kvTile > d.segValid) {
+        const bool tail = (beat + 1u) * tc_.kvTile > d.segValid;
+        if (tail && (vPanel || tc_.kSeg == 1u)) {
             nValue = d.segValid - beat * tc_.kvTile;
-            if (vPanel) {
-                nValue = CaAlignUp(nValue, CA_BLOCK_CUBE);
-            }
         }
         Nd2NzParams nd;
         nd.ndNum = 1;
@@ -471,6 +469,23 @@ private:
         nd.dstNzNStride = 1;
         nd.dstNzMatrixStride = 0;
         DataCopy(b1, src[off], nd);
+        if (tail && vPanel && (nValue % CA_BLOCK_CUBE) != 0u) {
+            // b1's NZ layout spaces 16-row blocks by CA_BLOCK_CUBE*CA_C0 elements
+            // (the stride SplitBForPv reads back) and rows by CA_C0 within a block.
+            // Duplicate the beat's rows [0, ...) until block-local rows
+            // [nValue%16, 16) are covered; each chunk stays inside the valid row
+            // count, so no GM read ever crosses segValid.
+            uint32_t rem = CA_BLOCK_CUBE - (nValue % CA_BLOCK_CUBE);
+            uint32_t dst = (nValue / CA_BLOCK_CUBE) * CA_BLOCK_CUBE * CA_C0 +
+                           (nValue % CA_BLOCK_CUBE) * CA_C0;
+            Nd2NzParams nf = nd;
+            while (rem != 0u) {
+                nf.nValue = static_cast<uint16_t>(rem > nValue ? nValue : rem);
+                DataCopy(b1[dst], src[off], nf);
+                dst += nf.nValue * CA_C0;
+                rem -= nf.nValue;
+            }
+        }
     }
 
     // The A panel has two L1 layouts, decided by whether rows is divisible by
