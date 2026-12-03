@@ -163,7 +163,9 @@ def cpu_cross_attention(query, key_cache, value_cache, block_tables, actual_kv_l
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-@pytest.mark.parametrize("q_head_num, kv_head_num", [(16, 4)])
+# (17,1)/(26,1)/(22,2): non power-of-2 groupSize tails g=1/10/6 exercise the contiguous
+# Q panel packing; (16,4) is the original power-of-2 path.
+@pytest.mark.parametrize("q_head_num, kv_head_num", [(16, 4), (17, 1), (26, 1), (22, 2)])
 @pytest.mark.parametrize("head_dim", [128])
 @pytest.mark.parametrize("batch", [1, 6, 8])
 @pytest.mark.parametrize("decoder_prompt_len", [3])
