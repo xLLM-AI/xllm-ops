@@ -7,7 +7,7 @@
 #include <string>
 
 #include "ecr_expert_selection_threshold_contract.h"
-#include "err/ops_err.h"
+#include "log/ops_log.h"
 #include "register/op_def_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 
@@ -40,21 +40,18 @@ ge::graphStatus CheckTensor(gert::TilingContext* context,
       is_output ? context->GetOutputShape(index) : context->GetInputShape(index);
   const char* kind = is_output ? "output" : "input";
   if (desc == nullptr || shape == nullptr) {
-    OP_LOGE(kOpName, "%s '%s' desc or shape is null", kind, name);
+    OPS_LOG_E(kOpName, "%s '%s' desc or shape is null", kind, name);
     return ge::GRAPH_FAILED;
   }
   if (desc->GetDataType() != expected_dtype) {
-    OP_LOGE(kOpName,
-            "%s '%s' dtype must be %s, got %s (%d); only float32/int32 are "
-            "supported",
-            kind, name, DtypeName(expected_dtype),
-            DtypeName(desc->GetDataType()),
-            static_cast<int32_t>(desc->GetDataType()));
+    OPS_LOG_E(kOpName, "%s '%s' dtype must be %s, got %s (%d)", kind, name,
+              DtypeName(expected_dtype), DtypeName(desc->GetDataType()),
+              static_cast<int32_t>(desc->GetDataType()));
     return ge::GRAPH_FAILED;
   }
   if (desc->GetStorageFormat() != ge::FORMAT_ND) {
-    OP_LOGE(kOpName, "%s '%s' format must be ND, got %d", kind, name,
-            static_cast<int32_t>(desc->GetStorageFormat()));
+    OPS_LOG_E(kOpName, "%s '%s' format must be ND, got %d", kind, name,
+              static_cast<int32_t>(desc->GetStorageFormat()));
     return ge::GRAPH_FAILED;
   }
   const gert::Shape& actual = shape->GetOriginShape();
@@ -64,9 +61,10 @@ ge::graphStatus CheckTensor(gert::TilingContext* context,
         vector ? "[" + std::to_string(first) + "]"
                : "[" + std::to_string(first) + ", " + std::to_string(second) +
                      "]";
-    OP_LOGE(kOpName, "%s '%s' shape mismatch: expected %s, got %s", kind, name,
-            expected.c_str(),
-            ops::ecr_threshold::ShapeText(actual).c_str());
+    OPS_LOG_E(kOpName,
+              "%s '%s' shape mismatch: expected %s, got %s", kind, name,
+              expected.c_str(),
+              ops::ecr_threshold::ShapeText(actual).c_str());
     return ge::GRAPH_FAILED;
   }
   return ge::GRAPH_SUCCESS;
@@ -102,21 +100,21 @@ ge::graphStatus CheckTensors(gert::TilingContext* context,
 
 static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   if (context == nullptr || context->GetPlatformInfo() == nullptr) {
-    OP_LOGE(kOpName, "tiling context or platform info is null");
+    OPS_LOG_E(kOpName, "tiling context or platform info is null");
     return ge::GRAPH_FAILED;
   }
   const auto* prob_shape =
       context->GetInputShape(ops::ecr_threshold::kInputProb);
   if (prob_shape == nullptr) {
-    OP_LOGE(kOpName, "input 'prob' shape is null");
+    OPS_LOG_E(kOpName, "input 'prob' shape is null");
     return ge::GRAPH_FAILED;
   }
   ops::ecr_threshold::Contract contract;
   if (!ops::ecr_threshold::BuildContract(
           context, prob_shape->GetOriginShape(), false, contract)) {
-    OP_LOGE(kOpName, "unsupported input: %s",
-            contract.error[0] == '\0' ? "unknown contract error"
-                                      : contract.error);
+    OPS_LOG_E(kOpName, "unsupported input: %s",
+              contract.error[0] == '\0' ? "unknown contract error"
+                                        : contract.error);
     return ge::GRAPH_FAILED;
   }
   if (CheckTensors(context, contract) != ge::GRAPH_SUCCESS) {
@@ -134,7 +132,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   auto* raw_tiling = context->GetRawTilingData();
   if (raw_tiling == nullptr || raw_tiling->GetData() == nullptr ||
       raw_tiling->GetCapacity() < tiling.GetDataSize()) {
-    OP_LOGE(kOpName, "raw tiling buffer is null or too small");
+    OPS_LOG_E(kOpName, "raw tiling buffer is null or too small");
     return ge::GRAPH_FAILED;
   }
   tiling.SaveToBuffer(raw_tiling->GetData(), raw_tiling->GetCapacity());
@@ -150,7 +148,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
 
   size_t* workspace = context->GetWorkspaceSizes(1);
   if (workspace == nullptr) {
-    OP_LOGE(kOpName, "workspace size buffer is null");
+    OPS_LOG_E(kOpName, "workspace size buffer is null");
     return ge::GRAPH_FAILED;
   }
   workspace[0] = static_cast<size_t>(platform.GetLibApiWorkSpaceSize());
