@@ -32,11 +32,11 @@ extern "C" __global__ __aicore__ void cross_attention(GM_ADDR query, GM_ADDR key
         const auto* tilingDataPtr = reinterpret_cast<const __gm__ Xllm::CrossAttentionTilingData*>(tiling);
         GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
         if ASCEND_IS_AIC {
-            CallCrossAttentionArch35Aic<DTYPE_QUERY, DTYPE_BLOCK_TABLE, DTYPE_ACTUAL_KV_LENS>(
+            CallCrossAttentionArch35Aic<DTYPE_QUERY>(
                 query, key, value, block_table, actual_kv_lens, userWorkspace, tilingDataPtr);
         }
         if ASCEND_IS_AIV {
-            CallCrossAttentionArch35<DTYPE_QUERY, DTYPE_BLOCK_TABLE, DTYPE_ACTUAL_KV_LENS>(
+            CallCrossAttentionArch35<DTYPE_QUERY>(
                 query, key, value, block_table, actual_kv_lens, attn_out, userWorkspace, tilingDataPtr);
         }
         AscendC::PipeBarrier<PIPE_ALL>();
