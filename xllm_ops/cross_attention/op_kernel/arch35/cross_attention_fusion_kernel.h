@@ -442,18 +442,15 @@ private:
                                    bool vPanel = false)
     {
         const uint64_t off = KVElemBase(d, beat);
-        // F3/F4: the tail beat never leaves uninitialized GM bytes in the panel.
+        // F3/F4: the tail beat never leaves uninitialized bytes in the panels.
         // K trims to the exact valid rows (kSeg==1 only, as before): its straddling
-        // S columns are masked to CA_MINV (exp -> exact 0), so the pad content of
-        // the partial block is irrelevant. V cannot just trim: PV sums all
-        // CA_KV_TILE lanes and an exact-zero P column only kills a lane when the V
-        // row is finite (0 * NaN is NaN). So the V tail copies the exact valid rows
-        // and then overwrites the straddle block's unused rows [nValid%16, 16) with
-        // duplicates of this beat's own leading valid rows (always finite KV).
-        // Rows above the straddle keep stale L1 bytes -- safe by induction: every
-        // earlier writer of a V slot placed only finite data there (full loads or
-        // tails fixed like this) and L1 starts zeroed. kSeg>1 tails take the same
-        // path; the old full-128 load read past segValid into uninitialized rows.
+        // S columns are masked to CA_MINV before softmax, so the pad and stale-row
+        // content cannot reach P. V cannot just trim: PV sums all CA_KV_TILE lanes
+        // and an exact-zero P column only kills a lane when the V row is finite
+        // (0 * NaN = NaN), and L1 is uninitialized SRAM with no zeroing pass in
+        // this kernel -- a first-touch slot can hold any bit pattern. So the V tail
+        // copies the exact valid rows and then duplicates the beat's own leading
+        // rows across every remaining row up to CA_KV_TILE (all finite KV data).
         uint32_t nValue = CA_KV_TILE;
         const bool tail = (beat + 1u) * tc_.kvTile > d.segValid;
         if (tail && (vPanel || tc_.kSeg == 1u)) {
@@ -469,21 +466,28 @@ private:
         nd.dstNzNStride = 1;
         nd.dstNzMatrixStride = 0;
         DataCopy(b1, src[off], nd);
-        if (tail && vPanel && (nValue % CA_BLOCK_CUBE) != 0u) {
-            // b1's NZ layout spaces 16-row blocks by CA_BLOCK_CUBE*CA_C0 elements
-            // (the stride SplitBForPv reads back) and rows by CA_C0 within a block.
-            // Duplicate the beat's rows [0, ...) until block-local rows
-            // [nValue%16, 16) are covered; each chunk stays inside the valid row
-            // count, so no GM read ever crosses segValid.
-            uint32_t rem = CA_BLOCK_CUBE - (nValue % CA_BLOCK_CUBE);
-            uint32_t dst = (nValue / CA_BLOCK_CUBE) * CA_BLOCK_CUBE * CA_C0 +
-                           (nValue % CA_BLOCK_CUBE) * CA_C0;
+        if (tail && vPanel) {
+            // One descriptor fills rows [nValue, 128): q = min(nValue, 16) rows are
+            // re-read per matrix (srcNdMatrixStride = 0) and laid down contiguously
+            // (dstNzMatrixStride = q in C0 units, the unit SplitBForPv and the
+            // Nd2Nz strides use); a second descriptor covers the < q remainder.
+            // The duplicates all come from valid rows, so no GM read crosses
+            // segValid and no PV lane can ever see a stale L1 row.
+            const uint32_t fill = CA_KV_TILE - nValue;
+            const uint32_t q = (nValue < CA_BLOCK_CUBE) ? nValue : CA_BLOCK_CUBE;
             Nd2NzParams nf = nd;
-            while (rem != 0u) {
-                nf.nValue = static_cast<uint16_t>(rem > nValue ? nValue : rem);
+            nf.dstNzMatrixStride = q;
+            nf.nValue = static_cast<uint16_t>(q);
+            uint32_t dst = nValue * CA_C0;
+            if (fill >= q) {
+                nf.ndNum = static_cast<uint16_t>(fill / q);
                 DataCopy(b1[dst], src[off], nf);
-                dst += nf.nValue * CA_C0;
-                rem -= nf.nValue;
+                dst += (fill / q) * q * CA_C0;
+            }
+            if ((fill % q) != 0u) {
+                nf.ndNum = 1;
+                nf.nValue = static_cast<uint16_t>(fill % q);
+                DataCopy(b1[dst], src[off], nf);
             }
         }
     }

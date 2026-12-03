@@ -15,29 +15,25 @@ if (BUILD_OPEN_PROJECT)
     )
 endif()
 
-# Split the registration into unit-independent options and per-unit architecture
-# macros. The unit-independent row has an empty COMPUTE_UNIT, which the ini
-# consumers treat as SOC_ALL and merge with the unit-scoped rows at compile time
-# (ascendc_impl_build's get_shortsoc_compile_option), so it carries only things
-# every target needs: the warning/sync flags and the catlass include paths.
-# The -DCATLASS_ARCH value must stay unit-scoped: catlass headers gate the whole
-# arch22 template definitions on `#if defined(CATLASS_ARCH) && CATLASS_ARCH ==
-# 2201` (macro presence, not the catlass.hpp BYTE_PER_BLK_FP fallback), so an
-# arch22 build without the explicit define fails to compile the catlass kernel,
-# while the Ascend950 build needs 3510 (BYTE_PER_BLK_FP=64, MX_* constants) plus
-# the CV channel and registers tilingKey 3510 to match its 128B tiling data
-# (the default key 0 keeps the A2 catlass 112B layout).
-# Units are registered as static rows over the concrete product names that
-# cmake/scripts/util/opdesc_parser.py's SOC_TO_SHORT_SOC_MAP accepts (family
-# short names like ascend910_93 or ascend310p are map VALUES, not keys). No unit
-# is ever forwarded from ASCEND_COMPUTE_UNIT itself: the foreach this replaces
-# iterated the list-form cache value (a trailing ';' produced an empty item that
-# was written out as a poisoned SOC_ALL row) and would forward unsupported units
-# such as kirinx90, which has no map entry (KeyError under the legacy opdesc
-# parser, or a misparsed compiler option under the V2 gen_options writer).
-# Unknown units therefore compile from the unit-independent row only, exactly
-# what the CrossAttention sources support (arch35 for 950, arch22 for the 910
-# and 310p products listed here).
+# Registration is static, never forwarded from ASCEND_COMPUTE_UNIT: its
+# list-form cache value ends in ';' so a foreach over it produced an empty
+# item written out as a poisoned unit-less SOC_ALL row, and units absent from
+# opdesc_parser.py's SOC_TO_SHORT_SOC_MAP (e.g. kirinx90) would raise KeyError
+# under the legacy parser or be misparsed as compiler options under the V2
+# gen_options writer. The empty-COMPUTE_UNIT row is merged into every unit's
+# options at compile time (ascendc_impl_build's get_shortsoc_compile_option
+# adds the unit row and the SOC_ALL row), so it carries only the
+# unit-independent flags and catlass include paths. -DCATLASS_ARCH must stay
+# unit-scoped: the arch22 catlass templates are gated on
+# `#if defined(CATLASS_ARCH) && CATLASS_ARCH == 2201` (macro presence, not the
+# catlass.hpp BYTE_PER_BLK_FP fallback), so a 2201 row is required, and
+# Ascend950 (arch35 / DAV_3510) needs 3510 (BYTE_PER_BLK_FP=64, MX_*) plus the
+# CV channel. Unit rows enumerate concrete product names because the map keys
+# are products -- family short names (ascend910_93, ascend310p) are map values,
+# not keys. Ascend950 also registers tilingKey 3510 to match its 128B tiling
+# data (the default key 0 keeps the A2 catlass 112B layout), per-unit under the
+# V2 mechanism and via add_ops_tiling_keys otherwise, where the key must land
+# in the tiling-keys ini for ascendc_bin_param_build.
 add_ops_compile_options(
     OP_NAME CrossAttention
     OPTIONS --cce-auto-sync=on
