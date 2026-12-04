@@ -253,6 +253,12 @@ def gamma_add_rms_norm_npu(x1, x2, gamma, eps=1e-6,
         x1, x2, gamma, eps, add_gamma_offset)
 
 
+def add_gamma_add_rms_norm_npu(x1, x2, x3, gamma, eps=1e-6,
+                               add_gamma_offset=False):
+    return custom_ops_lib.add_gamma_add_rms_norm(
+        x1, x2, x3, gamma, eps, add_gamma_offset)
+
+
 def hc_pre_va_npu(
     hidden: torch.Tensor,
     hc_fn: torch.Tensor,
