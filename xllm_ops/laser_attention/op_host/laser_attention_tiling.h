@@ -57,5 +57,34 @@ TILING_DATA_FIELD_DEF(bool, isHighPrecision);    // 高性能
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(LaserAttention, LaserAttentionTilingData)
+
+// Ascend950 (arch35) native CV tiling; key 3510 keeps the A2/A3 layout
+// independent. Field order mirrors the POD in
+// op_kernel/arch35/laser_attention_tiling.h byte for byte.
+BEGIN_TILING_DATA_DEF(LaserAttentionArch35TilingData)
+TILING_DATA_FIELD_DEF(uint32_t, batch);
+TILING_DATA_FIELD_DEF(uint32_t, headNum);
+TILING_DATA_FIELD_DEF(uint32_t, kvHeads);
+TILING_DATA_FIELD_DEF(uint32_t, headGroupSize);
+TILING_DATA_FIELD_DEF(uint32_t, headDim);
+TILING_DATA_FIELD_DEF(uint32_t, qSeqlen);
+TILING_DATA_FIELD_DEF(uint32_t, kSeqlen);
+TILING_DATA_FIELD_DEF(float, scaleValue);
+TILING_DATA_FIELD_DEF(uint32_t, qTileNum);
+TILING_DATA_FIELD_DEF(uint32_t, kvTile);
+TILING_DATA_FIELD_DEF(uint32_t, kvLoops);
+TILING_DATA_FIELD_DEF(uint32_t, taskNum);
+TILING_DATA_FIELD_DEF(uint32_t, usedCoreNum);
+TILING_DATA_FIELD_DEF(uint32_t, visibleCols);
+TILING_DATA_FIELD_DEF(uint32_t, dtype);
+TILING_DATA_FIELD_DEF(uint32_t, vDtype);
+TILING_DATA_FIELD_DEF(uint32_t, outDtype);
+TILING_DATA_FIELD_DEF(uint32_t, tilingVersion);
+TILING_DATA_FIELD_DEF(uint32_t, reserved0);
+TILING_DATA_FIELD_DEF(uint32_t, reserved1);
+TILING_DATA_FIELD_DEF(uint64_t, userWsBytes);
+END_TILING_DATA_DEF;
+
+REGISTER_TILING_DATA_CLASS(LaserAttention_3510, LaserAttentionArch35TilingData)
 }  // namespace optiling
 #endif // LASER_ATTENTION_H_
