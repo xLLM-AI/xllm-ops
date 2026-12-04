@@ -56,8 +56,8 @@
     - `query`、`key`支持INT8，不支持FLOAT8_e4m3fn、HIFLOAT8和FLOAT4_e2m1。
     - `query_dequant_scale`和`key_dequant_scale`支持FLOAT16，不支持FLOAT32和FLOAT8_e8m0。
     - `weights`支持FLOAT16，不支持FLOAT32。
-    - 不支持`output_idx_offset`和`return_value`。
-    - `query`的N仅支持64，`key`的N仅支持1。
+    - xLLM 的候选路径使用 `return_value=0`。
+    - xLLM 候选路径支持 32 或 64 个 query 头，key 头数为 1。
     - `topk`支持[1, 2048]。
 
 ## 调用示例
@@ -66,3 +66,9 @@
 |----------|----------|------|
 | PyTorch API | - | 通过 xllm_ops 接口调用 QuantLightningIndexerV2Va 算子。 |
 | aclnn API | - | 通过 aclnnQuantLightningIndexerV2Va 两段式接口调用 QuantLightningIndexerV2Va 算子。 |
+
+## Candidate-driven QLI on Ascend A3
+
+The arch22 implementation and the companion `quant_sparse_lightning_indexer_metadata_va` operator are adapted from [vLLM Ascend at 3a7b4c59](https://github.com/vllm-project/vllm-ascend/tree/3a7b4c59c111bdbd96f10ab1c542bfa4596c4c1a/csrc/attention). The source files retain their notices and are distributed under the [CANN Open Software License Agreement 2.0](https://gitcode.com/cann/ops-transformer/blob/814116886e54f04053f8870a400dfd31c46bf53c/LICENSE), for use in systems with Huawei AI Processors and/or Software as defined there. Standalone source distributions must include the license text from `third_party/ops-transformer/LICENSE`.
+
+The legacy V2 and extended V3 ACLNN interfaces dispatch to the same V2 kernel. Mode 1 emits block IDs and, when requested, their valid count per query and key head. Mode 2 with these counts gathers the candidate blocks (eight compressed keys per block) before QK. Dense metadata can split long KV rows across cores and schedule a TopK merge. The candidate consumer uses separate sparse metadata based on the valid counts.

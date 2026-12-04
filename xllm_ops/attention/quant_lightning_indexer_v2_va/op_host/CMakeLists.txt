@@ -10,10 +10,7 @@
 add_op_to_compiled_list()
 
 if (BUILD_OPEN_PROJECT)
-    # M2: 原 _depends 指向 attention/lightning_indexer_v2, 该算子目录在本仓 (xllm_ops) 不存在;
-    # custom_build.cmake 对缺失目录的 GLOB 结果为空且 install ... OPTIONAL 不报错, 依赖恒为空,
-    # 属死依赖, 故删除。
-    target_sources(op_host_aclnn PRIVATE
+    target_sources(op_host_aclnnInner PRIVATE
         quant_lightning_indexer_v2_va_def.cpp
     )
 endif()
@@ -28,5 +25,13 @@ add_ops_compile_options(
 )
 
 if (NOT BUILD_OPS_RTY_KERNEL)
-    add_modules_sources(OPTYPE quant_lightning_indexer_v2_va ACLNNTYPE aclnn)
+    add_modules_sources(OPTYPE quant_lightning_indexer_v2_va ACLNNTYPE aclnn_inner)
 endif()
+
+if (ENABLE_BUILT_IN)
+    set(qli_license_dir share/info/ops_xllm/licenses)
+else()
+    set(qli_license_dir packages/vendors/${VENDOR_NAME}_xllm_math/licenses)
+endif()
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/ops-transformer/LICENSE"
+        DESTINATION "${qli_license_dir}" RENAME CANN-Open-Software-License-Agreement-2.0.txt)

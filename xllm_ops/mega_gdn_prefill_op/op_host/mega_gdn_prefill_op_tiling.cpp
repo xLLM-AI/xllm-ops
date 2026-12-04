@@ -24,6 +24,7 @@ constexpr uint64_t kHWorkspaceAlignmentBytes = 16 * 1024 * 1024;
 constexpr uint64_t kHWorkspaceMaxPhaseBytes = 8 * 1024 * 1024;
 constexpr uint32_t kPreferredBaseDim = 3072;
 constexpr uint32_t kPackedHeadDim = 128;
+constexpr uint64_t kA2A3StreamWindowTokens = 8192;
 
 enum class GdnTargetArch : uint32_t {
   A2A3 = 0,
@@ -86,7 +87,14 @@ ConvChannelTiling ResolveConvChannelTiling(uint32_t conv_dim,
                                            const GdnArchPolicy& policy,
                                            uint32_t vector_task_count) {
   if (policy.target != GdnTargetArch::A5) {
-    const uint32_t base_dim = std::min<uint32_t>(conv_dim, kPreferredBaseDim);
+    constexpr uint32_t kA2A3MaxBaseDim = 4096;
+    if (conv_dim <= kA2A3MaxBaseDim) {
+      return {conv_dim, 1};
+    }
+    if (conv_dim == 5120) {
+      return {kPreferredBaseDim, 2};
+    }
+    const uint32_t base_dim = std::min<uint32_t>(conv_dim, kA2A3MaxBaseDim);
     return {base_dim, CeilDiv(conv_dim, base_dim)};
   }
 
@@ -165,30 +173,45 @@ uint64_t CalcUserWorkspaceBytes(uint32_t block_dim,
                                 uint32_t heads,
                                 uint32_t conv_dim,
                                 uint32_t conv_state_len) {
+  // Stage-disjoint lifetime aliasing + kernel-internal chunk-window streaming for A2/A3:
+  //   - packed_qkv_compute: [q, k, v]; v slice is reused as v_new after WY
+  //   - g_ptr: reused as g_t after cumsum
+  //   - slot_a_matrix: reused across compact_conv_state_snapshot -> a_matrix -> w
+  //   - slot_a_inv: reused across a_inv (and group KK cache) -> s
+  //   - h_ws (4 tiles/blk): reused as o_ws_{qk,qs,gated} (3 tiles/blk) after H
+  //   - when batch_size == 1 and tokens > kA2A3StreamWindowTokens, cap workspace
+  //     at kA2A3StreamWindowTokens + FP32 carry state + 2-slot cu_seqlens.
+  constexpr uint64_t kHActualPadBytes = 512;
+  const bool use_stream_windows =
+      (batch_size == 1 && static_cast<uint64_t>(tokens) > kA2A3StreamWindowTokens);
+  const uint64_t eff_tokens =
+      use_stream_windows ? kA2A3StreamWindowTokens : static_cast<uint64_t>(tokens);
+  const uint64_t eff_matrices =
+      use_stream_windows ? ((kA2A3StreamWindowTokens / kChunkSize) * heads)
+                         : static_cast<uint64_t>(matrices);
   uint64_t bytes = 0;
-  bytes += AlignWorkspace(static_cast<uint64_t>(batch_size) * conv_state_len *
-                          conv_dim * kDtypeBytes);
-  bytes +=
-      AlignWorkspace(static_cast<uint64_t>(tokens) * conv_dim * kDtypeBytes);
-  bytes += AlignWorkspace(static_cast<uint64_t>(tokens) * heads * kFloatBytes);
-  bytes += AlignWorkspace(static_cast<uint64_t>(tokens) * heads * kDtypeBytes);
-  bytes += AlignWorkspace(static_cast<uint64_t>(tokens) * heads * kDtypeBytes);
+  bytes += AlignWorkspace(eff_tokens * conv_dim * kDtypeBytes);
+  bytes += AlignWorkspace(eff_tokens * heads * kFloatBytes);
+  bytes += AlignWorkspace(eff_tokens * heads * kDtypeBytes);
   bytes += AlignWorkspace(3 * kChunkSize * kChunkSize * kDtypeBytes);
-  bytes += AlignWorkspace(static_cast<uint64_t>(tokens) * heads * kFloatBytes);
-  bytes += AlignWorkspace(static_cast<uint64_t>(tokens) * heads * kFloatBytes);
-  bytes += AlignWorkspace(static_cast<uint64_t>(tokens) * heads * kDtypeBytes);
-  bytes += 2 * AlignWorkspace(static_cast<uint64_t>(tokens) * heads *
-                              kChunkSize * kDtypeBytes);
-  bytes += 2 * AlignWorkspace(static_cast<uint64_t>(tokens) * heads * kHeadDim *
-                              kDtypeBytes);
-  bytes += AlignWorkspace(static_cast<uint64_t>(matrices) * kHeadDim *
-                          kHeadDim * kDtypeBytes);
-  bytes += AlignWorkspace(static_cast<uint64_t>(tokens) * heads * kHeadDim *
-                          kDtypeBytes);
+  bytes += AlignWorkspace(eff_tokens * heads * kFloatBytes);
+  bytes += AlignWorkspace(eff_tokens * heads * kDtypeBytes);
+  const uint64_t conv_snap_bytes =
+      static_cast<uint64_t>(batch_size) * conv_state_len * conv_dim * kDtypeBytes;
+  const uint64_t token_mat_bytes = eff_tokens * heads * kChunkSize * kDtypeBytes;
+  const uint64_t s_mat_bytes = eff_matrices * kHeadDim * kHeadDim * kDtypeBytes;
+  bytes += AlignWorkspace(std::max(conv_snap_bytes, token_mat_bytes));
+  bytes += AlignWorkspace(std::max(token_mat_bytes, s_mat_bytes));
+  bytes += AlignWorkspace(eff_tokens * heads * kHeadDim * kDtypeBytes);
   const uint64_t tile_bytes = kChunkSize * kChunkSize * kDtypeBytes;
-  bytes += static_cast<uint64_t>(block_dim) *
-           (15 * tile_bytes + 8 * kHWorkspacePadBytes);
-  bytes += kHWorkspaceAlignmentBytes + kHWorkspaceMaxPhaseBytes;
+  bytes += AlignWorkspace(static_cast<uint64_t>(block_dim) * 4 * tile_bytes);
+  bytes += AlignWorkspace(static_cast<uint64_t>(block_dim) * 4 *
+                          (tile_bytes + kHActualPadBytes));
+  if (use_stream_windows) {
+    bytes += AlignWorkspace(static_cast<uint64_t>(heads) * kHeadDim * kHeadDim *
+                            kFloatBytes);
+    bytes += AlignWorkspace(2 * 64);
+  }
   return bytes;
 }
 }  // namespace
@@ -370,6 +393,27 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   tiling.set_total_tokens(tokens);
   tiling.set_ffts_addr(ffts_addr);
 
+  const auto* ssm_cache_desc = context->GetInputDesc(SSM_CACHE_INDEX);
+  const auto* ssm_cache_out_desc = context->GetOutputDesc(2);
+  if (ssm_cache_desc == nullptr) {
+    return ge::GRAPH_FAILED;
+  }
+  const ge::DataType ssm_cache_dtype = ssm_cache_desc->GetDataType();
+  if (ssm_cache_out_desc != nullptr &&
+      ssm_cache_out_desc->GetDataType() != ssm_cache_dtype) {
+    return ge::GRAPH_FAILED;
+  }
+  uint64_t state_tiling_key = 100;
+  if (ssm_cache_dtype == ge::DT_FLOAT) {
+    state_tiling_key = 100;
+  } else if (ssm_cache_dtype == ge::DT_FLOAT16) {
+    state_tiling_key = 101;
+  } else if (ssm_cache_dtype == ge::DT_BF16) {
+    state_tiling_key = 102;
+  } else {
+    return ge::GRAPH_FAILED;
+  }
+  context->SetTilingKey(state_tiling_key);
   context->SetBlockDim(block_dim);
   if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
     return ge::GRAPH_FAILED;

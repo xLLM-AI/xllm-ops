@@ -741,7 +741,8 @@ template <bool FuseGatedRmsNorm = false,
           bool EnableHoPipeline = false,
           bool EnableHoOverlap = true,
           bool LoadInitialStateCache = false,
-          bool EnableKktSolvePipeline = false>
+          bool EnableKktSolvePipeline = false,
+          typename StateCacheT = float>
 AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr, GM_ADDR g_in_ptr, GM_ADDR beta_ptr,
                                     GM_ADDR msk_lower_ptr, GM_ADDR msk_full_ptr, GM_ADDR minus_id_ptr,
                                     GM_ADDR cu_seqlens_ptr, GM_ADDR o_ptr, GM_ADDR g_sum_ptr, GM_ADDR g_t_ptr,
@@ -1077,7 +1078,7 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
     GDN_STAGE_SYNC();
 
     mk_h::chunk_h_kernel<D, C, StoreFinalStateCache,
-                         LoadInitialStateCache>(
+                         LoadInitialStateCache, StateCacheT>(
         reinterpret_cast<__gm__ ComputeT *>(q_ptr),
         reinterpret_cast<__gm__ ComputeT *>(k_ptr),
         reinterpret_cast<__gm__ ComputeT *>(w_ptr),
@@ -1097,9 +1098,9 @@ AICORE inline void mega_kernel_impl(GM_ADDR q_ptr, GM_ADDR k_ptr, GM_ADDR v_ptr,
         use_h_o_pipeline ? 1u : 0u,
 #endif
         reinterpret_cast<__gm__ int32_t *>(kkt_ws_ptr), ffts_addr,
-        reinterpret_cast<__gm__ float *>(initial_state_cache_ptr),
+        reinterpret_cast<__gm__ StateCacheT *>(initial_state_cache_ptr),
         reinterpret_cast<__gm__ int32_t *>(initial_state_indices_ptr),
-        reinterpret_cast<__gm__ float *>(final_state_cache_ptr),
+        reinterpret_cast<__gm__ StateCacheT *>(final_state_cache_ptr),
         reinterpret_cast<__gm__ int32_t *>(state_indices_ptr),
         state_index_stride, state_cache_slots);
 

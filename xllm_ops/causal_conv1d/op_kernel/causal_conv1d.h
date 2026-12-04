@@ -203,6 +203,7 @@ protected:
     TEventID initSyncMte3ToVEvent_;
     TEventID specWritebackMte2ToMte3Event_[2];
     TEventID specWritebackMte3ToMte2Event_[2];
+    TEventID packedNormVToSEvent_;
 
     AscendC::GlobalTensor<T> xGm;
     AscendC::GlobalTensor<T> weightGm;
@@ -231,13 +232,12 @@ template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::InitSharedBuffersAndEvents()
 {
     pipe.InitBuffer(inBuf, RING_SLOTS * MAX_BLOCK_DIM * sizeof(T));
-    const int32_t outSlotCount = IsPackedQkvOutput() ? 1 : 2;
+    constexpr int32_t outSlotCount = 2;
     pipe.InitBuffer(outBuf, outSlotCount * MAX_BLOCK_DIM * sizeof(T));
     pipe.InitBuffer(calcBuf, (MAX_WIDTH + 4) * MAX_BLOCK_DIM * sizeof(float));
     if (IsPackedQkvOutput()) {
         pipe.InitBuffer(packedQkvNormBuf,
-                        (PACKED_QKV_REDUCE_TMP_ELEMS + PACKED_QKV_REDUCE_SUM_ELEMS +
-                         PACKED_QKV_NORM_ELEMS) * sizeof(float));
+                        (PACKED_QKV_REDUCE_TMP_ELEMS + PACKED_QKV_REDUCE_SUM_ELEMS) * sizeof(float));
     }
     AllocEvents();
 }
@@ -268,6 +268,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::AllocEvents()
     specWritebackMte2ToMte3Event_[1] = GetTPipePtr()->AllocEventID<HardEvent::MTE2_MTE3>();
     specWritebackMte3ToMte2Event_[0] = GetTPipePtr()->AllocEventID<HardEvent::MTE3_MTE2>();
     specWritebackMte3ToMte2Event_[1] = GetTPipePtr()->AllocEventID<HardEvent::MTE3_MTE2>();
+    packedNormVToSEvent_ = GetTPipePtr()->AllocEventID<HardEvent::V_S>();
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
@@ -296,6 +297,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ReleaseEvents()
     GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_MTE3>(specWritebackMte2ToMte3Event_[1]);
     GetTPipePtr()->ReleaseEventID<HardEvent::MTE3_MTE2>(specWritebackMte3ToMte2Event_[0]);
     GetTPipePtr()->ReleaseEventID<HardEvent::MTE3_MTE2>(specWritebackMte3ToMte2Event_[1]);
+    GetTPipePtr()->ReleaseEventID<HardEvent::V_S>(packedNormVToSEvent_);
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
@@ -647,7 +649,6 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::PreparePackedQkvOutput(const LocalTe
     LocalTensor<float> normScratch = packedQkvNormBuf.Get<float>();
     LocalTensor<float> reduceTmpF = normScratch;
     LocalTensor<float> sumF = normScratch[PACKED_QKV_REDUCE_TMP_ELEMS];
-    LocalTensor<float> normF = normScratch[PACKED_QKV_REDUCE_TMP_ELEMS + PACKED_QKV_REDUCE_SUM_ELEMS];
 
     const int32_t headDim = static_cast<int32_t>(tilingData_->packedHeadDim);
     const int32_t qkDim = static_cast<int32_t>(tilingData_->packedQDim + tilingData_->packedKDim);
@@ -682,13 +683,12 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::PreparePackedQkvOutput(const LocalTe
         Adds(sumF, sumF, 1.0e-6f, headCount);
         PipeBarrier<PIPE_V>();
         Sqrt(sumF, sumF, headCount);
-        PipeBarrier<PIPE_V>();
-
-        const uint32_t dstShape[2] = {static_cast<uint32_t>(headCount), static_cast<uint32_t>(headDim)};
-        const uint32_t srcShape[2] = {static_cast<uint32_t>(headCount), 1};
-        Broadcast<float, 2, 1, false>(normF, sumF, dstShape, srcShape);
-        PipeBarrier<PIPE_V>();
-        Div(headF, headF, normF, qkElems);
+        SetFlag<HardEvent::V_S>(packedNormVToSEvent_);
+        WaitFlag<HardEvent::V_S>(packedNormVToSEvent_);
+        for (int32_t h = 0; h < headCount; ++h) {
+            const float invNorm = 1.0f / sumF.GetValue(h);
+            Muls(headF[h * headDim], headF[h * headDim], invNorm, headDim);
+        }
         PipeBarrier<PIPE_V>();
         Cast(outSlotT[localOffset], headF, RoundMode::CAST_RINT, qkElems);
         PipeBarrier<PIPE_V>();
@@ -752,7 +752,141 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
     LocalTensor<T> ring = inBuf.Get<T>();
     LocalTensor<T> outT = outBuf.Get<T>();
     const bool hasActivation = HasActivation();
+    const bool packedQkvOutput = IsPackedQkvOutput();
     RestoreFnLocalPartials(baseDim);
+
+    if constexpr (kTemplateWidth == 4 && IsSameType<T, bfloat16_t>::value) {
+        if (packedQkvOutput && hasActivation && !HasBias()) {
+            LocalTensor<float> &weightF = cl.weightF;
+            LocalTensor<float> states[3] = {cl.tmpF, cl.accF, cl.biasF};
+            int32_t rot = 0;
+
+            LocalTensor<float> normScratch = packedQkvNormBuf.Get<float>();
+            LocalTensor<float> sumF = normScratch[PACKED_QKV_REDUCE_TMP_ELEMS];
+            LocalTensor<PackedQkvT> outPacked = outT.template ReinterpretCast<PackedQkvT>();
+
+            const int32_t headDim = static_cast<int32_t>(tilingData_->packedHeadDim);
+            const int32_t qkDim = static_cast<int32_t>(tilingData_->packedQDim + tilingData_->packedKDim);
+            const int32_t channelEnd = channelStart + baseDim;
+            const int32_t qkStart = (channelStart > 0) ? channelStart : 0;
+            const int32_t qkEnd = (channelEnd < qkDim) ? channelEnd : qkDim;
+            const int32_t totalHeadCount = (headDim > 0 && qkEnd > qkStart) ? ((qkEnd - qkStart) / headDim) : 0;
+            const int32_t cuSeqlen = static_cast<int32_t>(tilingData_->cuSeqlen);
+
+            BinaryRepeatParams reduceParams;
+            reduceParams.src0BlkStride = 1;
+            reduceParams.src1BlkStride = 1;
+            reduceParams.dstBlkStride = 1;
+            reduceParams.src0RepStride = headDim / 8;
+            reduceParams.src1RepStride = headDim / 8;
+            reduceParams.dstRepStride = 64 / 8;
+
+            for (int32_t t = 0; t < len; ++t) {
+                const int32_t slotCurr = SlotCurr(t);
+                WaitFlag<HardEvent::MTE2_V>(inputMte2ToVEvent_[slotCurr]);
+
+                if (t + 1 < len) {
+                    const int32_t slotNext = SlotPrefetch(t);
+                    const int64_t xOffsetNext = static_cast<int64_t>(start + t + 1) * dim + channelStart;
+                    WaitFlag<HardEvent::V_MTE2>(inputVToMte2Event_);
+                    DataCopy(ring[slotNext * MAX_BLOCK_DIM], xGm[xOffsetNext], baseDim);
+                    SetFlag<HardEvent::MTE2_V>(inputMte2ToVEvent_[slotNext]);
+                }
+
+                LocalTensor<float> &s0 = states[rot];
+                LocalTensor<float> &s1 = states[(rot == 2) ? 0 : (rot + 1)];
+                LocalTensor<float> &s2 = states[(rot == 0) ? 2 : (rot - 1)];
+
+                Cast(currF, ring[slotCurr * MAX_BLOCK_DIM], RoundMode::CAST_NONE, baseDim);
+                PipeBarrier<PIPE_V>();
+
+                MulAddDst(s0, currF, weightF[3 * MAX_BLOCK_DIM], baseDim);
+                if (t + 1 < len) {
+                    MulAddDst(s1, currF, weightF[2 * MAX_BLOCK_DIM], baseDim);
+                    MulAddDst(s2, currF, weightF[1 * MAX_BLOCK_DIM], baseDim);
+                }
+                PipeBarrier<PIPE_V>();
+
+                // Single full-width Silu into currF; s0 (4096 floats) is now free scratch!
+                Silu(currF, s0, baseDim);
+                PipeBarrier<PIPE_V>();
+
+                const int32_t outSlot = t & 1;
+                LocalTensor<T> outSlotT = outT[outSlot * MAX_BLOCK_DIM];
+                LocalTensor<PackedQkvT> outSlotPacked = outPacked[outSlot * MAX_BLOCK_DIM];
+                if (t >= 2) {
+                    WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
+                }
+
+                // Preserve existing post-SiLU BF16 rounding before Q/K L2Norm and V output
+                // so fast path matches PreparePackedQkvOutput numerical semantics.
+                Cast(outSlotT, currF, RoundMode::CAST_RINT, baseDim);
+                PipeBarrier<PIPE_V>();
+
+                // Pure-vector L2Norm on BF16-rounded Q/K using dead s0 as reduceTmp/normF!
+                for (int32_t headOffset = 0; headOffset < totalHeadCount;
+                     headOffset += PACKED_QKV_NORM_HEADS_PER_PASS) {
+                    const int32_t remainingHeads = totalHeadCount - headOffset;
+                    const int32_t headCount = (remainingHeads < PACKED_QKV_NORM_HEADS_PER_PASS)
+                                                  ? remainingHeads
+                                                  : PACKED_QKV_NORM_HEADS_PER_PASS;
+                    const int32_t localOffset = qkStart - channelStart + headOffset * headDim;
+                    const int32_t qkElems = headCount * headDim;
+                    LocalTensor<float> headF = currF[localOffset];
+
+                    Cast(headF, outSlotT[localOffset], RoundMode::CAST_NONE, qkElems);
+                    PipeBarrier<PIPE_V>();
+
+                    Mul(s0, headF, headF, 64, headCount, reduceParams);
+                    PipeBarrier<PIPE_V>();
+                    MulAddDst(s0, headF[64], headF[64], 64, headCount, reduceParams);
+                    PipeBarrier<PIPE_V>();
+                    AscendCUtils::SetMask<float>(64);
+                    WholeReduceSum<float, false>(sumF, s0, 64, headCount, 1, 1, 64 / 8);
+                    PipeBarrier<PIPE_V>();
+                    Adds(sumF, sumF, 1.0e-6f, headCount);
+                    PipeBarrier<PIPE_V>();
+                    Sqrt(sumF, sumF, headCount);
+                    PipeBarrier<PIPE_V>();
+
+                    const uint32_t dstShape[2] = {static_cast<uint32_t>(headCount), static_cast<uint32_t>(headDim)};
+                    const uint32_t srcShape[2] = {static_cast<uint32_t>(headCount), 1};
+                    Broadcast<float, 2, 1, false>(s0, sumF, dstShape, srcShape);
+                    PipeBarrier<PIPE_V>();
+                    Div(headF, headF, s0, qkElems);
+                    PipeBarrier<PIPE_V>();
+                    Cast(outSlotT[localOffset], headF, RoundMode::CAST_RINT, qkElems);
+                    PipeBarrier<PIPE_V>();
+                }
+
+                if constexpr (IsSameType<PackedQkvT, half>::value) {
+                    Cast(currF, outSlotT, RoundMode::CAST_NONE, baseDim);
+                    PipeBarrier<PIPE_V>();
+                    Cast(outSlotPacked, currF, RoundMode::CAST_RINT, baseDim);
+                }
+                SetFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
+
+                WaitFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
+                WritePackedQkvOutput(outSlotPacked, start + t, channelStart, baseDim, cuSeqlen);
+                if (t + 2 < len) {
+                    SetFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
+                }
+
+                if (t + 1 < len) {
+                    PipeBarrier<PIPE_V>();
+                    Cast(currF, ring[slotCurr * MAX_BLOCK_DIM], RoundMode::CAST_NONE, baseDim);
+                    if (t + 2 < len) {
+                        SetFlag<HardEvent::V_MTE2>(inputVToMte2Event_);
+                    }
+                    PipeBarrier<PIPE_V>();
+                    Mul(s0, currF, weightF[0 * MAX_BLOCK_DIM], baseDim);
+                    PipeBarrier<PIPE_V>();
+                    rot = (rot == 2) ? 0 : (rot + 1);
+                }
+            }
+            return;
+        }
+    }
 
     for (int32_t t = 0; t < len; ++t) {
         const int32_t slotCurr = SlotCurr(t);
@@ -769,10 +903,9 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
 
         ComputeFnRollingOutput(slotCurr, baseDim);
 
-        const bool packedQkvOutput = IsPackedQkvOutput();
-        const int32_t outSlot = packedQkvOutput ? 0 : (t & 1);
+        const int32_t outSlot = t & 1;
         LocalTensor<T> outSlotT = outT[outSlot * MAX_BLOCK_DIM];
-        if ((packedQkvOutput && t >= 1) || (!packedQkvOutput && t >= 2)) {
+        if (t >= 2) {
             WaitFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
         }
 
@@ -806,7 +939,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
             const int64_t outOffset = static_cast<int64_t>(start + t) * dim + channelStart;
             DataCopy(yGm[outOffset], outSlotT, baseDim);
         }
-        if ((packedQkvOutput && t + 1 < len) || (!packedQkvOutput && t + 2 < len)) {
+        if (t + 2 < len) {
             SetFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
         }
 

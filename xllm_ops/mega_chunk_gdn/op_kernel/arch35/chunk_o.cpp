@@ -3262,6 +3262,14 @@ AICORE void GDN_CHUNK_O_KERNEL(
         chunk_global_idx++;
       }
     }
+    if (use_precomputed_qs) {
+      if (cube_owned_idx_v >= 1) {
+        wait_flag_dev(6);
+      }
+      if (cube_owned_idx_v >= 2) {
+        wait_flag_dev(7);
+      }
+    }
   }
 #endif
 
@@ -3639,6 +3647,14 @@ AICORE void GDN_CHUNK_O_KERNEL(
       if (local_rows > HalfChunk) {
         local_rows = HalfChunk;
       }
+      const int64_t next_group_work = GetHoOwnedItem(
+          group_owned_idx + 1, group_work_count,
+          static_cast<int64_t>(cid),
+          static_cast<int64_t>(block_num), rebalance_group_owners,
+          group_balanced_span, h_o_heavy_core_count,
+          h_o_light_core_count, group_prefix_rounds,
+          group_tail_owner_shift);
+      const bool has_next_group = next_group_work < group_work_count;
       for (int32_t group_lane = 0; group_lane < GROUP; ++group_lane) {
         const int32_t head_idx = head_group * GROUP + group_lane;
         const int32_t slot = group_lane & 1;
@@ -3694,7 +3710,8 @@ AICORE void GDN_CHUNK_O_KERNEL(
               total_tokens, chunk_token_start, next_head_idx,
               valid_rows, local_rows, static_cast<int32_t>(vid),
               next_row_gate_addr, 0u,
-              (next_inplace_lane2 || next_releases_qk) ? 1u : 0u,
+              (has_next_group && (next_inplace_lane2 || next_releases_qk)) ? 1u
+                                                                           : 0u,
               GroupFlowFlag, QkMailboxFreeFlag,
               next_inplace_lane2
                   ? GroupFlowFlag
@@ -3711,8 +3728,7 @@ AICORE void GDN_CHUNK_O_KERNEL(
         }
 
         const bool release_group_flow =
-            !use_inplace_lane2 &&
-            (group_lane + 2 < GROUP || group_lane + 1 == GROUP);
+            !use_inplace_lane2 && (group_lane + 2 < GROUP);
         ConsumeQKVTile<HiddenSize, ChunkSize, FuseGatedRmsNorm
                        >(
             S_handle, qkv_mailbox, O_handle, z_handle,
@@ -3735,13 +3751,7 @@ AICORE void GDN_CHUNK_O_KERNEL(
         produced_output = true;
       }
       ++group_owned_idx;
-      group_work = GetHoOwnedItem(
-          group_owned_idx, group_work_count,
-          static_cast<int64_t>(cid),
-          static_cast<int64_t>(block_num), rebalance_group_owners,
-          group_balanced_span, h_o_heavy_core_count,
-          h_o_light_core_count, group_prefix_rounds,
-          group_tail_owner_shift);
+      group_work = next_group_work;
     }
 
     if (produced_output) {
@@ -3802,11 +3812,21 @@ AICORE void GDN_CHUNK_O_KERNEL(
           slot == 0 ? GateSlot0Addr : GateSlot1Addr;
 
       if (!current_gating_published) {
+        const uint32_t release_current_qk =
+            GetHoOwnedItem(owned_idx + 2, h_o_total_items,
+                           static_cast<int64_t>(cid),
+                           static_cast<int64_t>(block_num),
+                           rebalance_h_o_consumers, h_o_balanced_span,
+                           h_o_heavy_core_count, h_o_light_core_count,
+                           h_o_owned_prefix_count,
+                           h_o_tail_owner_shift) < h_o_total_items
+                ? 1u
+                : 0u;
         PublishGatedQKTile<HiddenSize, ChunkSize>(
             G_handle, qk_mailbox, gated_mailbox,
             static_cast<int64_t>(cid), total_tokens,
             chunk_token_start, head_idx, valid_rows, local_rows,
-            static_cast<int32_t>(vid), row_gate_addr, 1u, 1u,
+            static_cast<int32_t>(vid), row_gate_addr, 1u, release_current_qk,
             slot, 6 + slot, 2 + slot);
       }
 
@@ -3846,6 +3866,16 @@ AICORE void GDN_CHUNK_O_KERNEL(
                            : workspace_ping_qk_gated_handle;
         const int32_t next_row_gate_addr =
             next_slot == 0 ? GateSlot0Addr : GateSlot1Addr;
+        const uint32_t release_next_qk =
+            GetHoOwnedItem(owned_idx + 3, h_o_total_items,
+                           static_cast<int64_t>(cid),
+                           static_cast<int64_t>(block_num),
+                           rebalance_h_o_consumers, h_o_balanced_span,
+                           h_o_heavy_core_count, h_o_light_core_count,
+                           h_o_owned_prefix_count,
+                           h_o_tail_owner_shift) < h_o_total_items
+                ? 1u
+                : 0u;
 
         PublishGatedQKTile<HiddenSize, ChunkSize>(
             G_handle, next_qk_mailbox, next_gated_mailbox,
@@ -3853,7 +3883,7 @@ AICORE void GDN_CHUNK_O_KERNEL(
             next_chunk_token_start, next_head_idx,
             next_valid_rows, next_local_rows,
             static_cast<int32_t>(vid), next_row_gate_addr,
-            1u, 1u, next_slot, 6 + next_slot, 2 + next_slot);
+            1u, release_next_qk, next_slot, 6 + next_slot, 2 + next_slot);
       }
 
       ConsumeQKVTile<HiddenSize, ChunkSize, FuseGatedRmsNorm>(

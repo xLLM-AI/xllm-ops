@@ -293,10 +293,11 @@ void QuantLightningIndexerV2MetadataVaCpuKernel::CalcSplitInfo(SplitContext &spl
 {
     // 计算每个batch的切分，统计是否为空batch，记录最后有效batch（每个batch的每个N2切分是一样的）
     SplitInfo &splitInfo = splitContext.splitInfo;
+    uint32_t maxS2Size = 0;
     for (uint32_t bIdx = 0; bIdx < static_cast<uint32_t>(batchSize_); bIdx++) {
         uint32_t s1Size = GetS1SeqSize(bIdx);
         uint32_t s2Size = GetS2SeqSize(bIdx);
-        maxS2Size_ = std::max(maxS2Size_, s2Size);
+        maxS2Size = std::max(maxS2Size, s2Size);
         splitInfo.s1GBaseNum[bIdx] = (static_cast<uint64_t>(s1Size) * groupSize_ + (mBaseSize_ - 1U)) / mBaseSize_;
         splitInfo.s1GTailSize[bIdx] = (static_cast<uint64_t>(s1Size) * groupSize_) % mBaseSize_;
         splitInfo.s2BaseNum[bIdx] = (s2Size + s2BaseSize_ - 1U) / s2BaseSize_;
@@ -305,6 +306,11 @@ void QuantLightningIndexerV2MetadataVaCpuKernel::CalcSplitInfo(SplitContext &spl
             splitInfo.isKvSeqAllZero = false;
         }
     }
+    // Splitting one query across cores also needs a vector TopK merge. Use
+    // committed (compressed) keys to decide when that cost is worthwhile.
+    constexpr uint32_t kMinSplitTiles = 5;
+    supportFd_ = maxS2Size >= static_cast<uint32_t>(topk_) &&
+                 maxS2Size > kMinSplitTiles * s2BaseSize_;
 }
 
 

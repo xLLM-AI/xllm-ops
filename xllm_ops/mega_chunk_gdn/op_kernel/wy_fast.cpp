@@ -1047,6 +1047,8 @@ AICORE void GDN_WY_FAST_KERNEL(
     // Same WY math as above; only the work enumeration changes for varlen input.
     int64_t gi = 0;
     bool first_iter_v = true;
+    bool a2_mte3_pending = false;
+    bool a1_mte3_pending = false;
     for (int64_t si = 0; si < num_seqs; ++si) {
       int64_t bos = static_cast<int64_t>(cu_seqlens[si]);
       int64_t eos = static_cast<int64_t>(cu_seqlens[si + 1]);
@@ -1111,6 +1113,13 @@ AICORE void GDN_WY_FAST_KERNEL(
             // Tail-safe A loading is especially important in varlen mode because
             // the final chunk of one sequence may be immediately followed by the
             // first chunk of the next sequence in packed storage.
+#if !defined(PTO_NPU_ARCH_A5)
+            if (a1_mte3_pending) {
+              wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
+              wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+              a1_mte3_pending = false;
+            }
+#endif
             if (local_rows > 0) {
               int64_t a_gm_offset =
                   ((chunk_token_start +
@@ -1148,6 +1157,12 @@ AICORE void GDN_WY_FAST_KERNEL(
             TCVT(a1_ub, a1_ub_half, pto::RoundMode::CAST_NONE);
             // Form the beta-scaled tile that the later U = A2 * V matmul consumes.
             TMUL(a2_ub, a1_ub, beta_2d_ub);
+#if !defined(PTO_NPU_ARCH_A5)
+            if (a2_mte3_pending) {
+              wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+              a2_mte3_pending = false;
+            }
+#endif
             TCVT(a2_ub_half, a2_ub, pto::RoundMode::CAST_NONE);
 
 #if defined(PTO_NPU_ARCH_A5)
@@ -1167,11 +1182,13 @@ AICORE void GDN_WY_FAST_KERNEL(
                   a2_shape, a2_stride);
               TSTORE(workspace_a2_global, a2_ub_half);
             }
-            pipe_barrier(PIPE_ALL);
 #if defined(PTO_NPU_ARCH_A5)
+            pipe_barrier(PIPE_ALL);
             gdn_sync::RecordVecGm(1 | (2 << 4) | (2 << 8));
 #else
             ffts_cross_core_sync(PIPE_MTE3, 1 | (2 << 4) | (2 << 8));
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+            a2_mte3_pending = true;
 #endif
 
             // G is pre-transposed to [H, total_tokens] for contiguous loads.
@@ -1222,11 +1239,14 @@ AICORE void GDN_WY_FAST_KERNEL(
                   a1_shape, a1_stride);
               TSTORE(workspace_a1_global, a1_ub_half);
             }
-            pipe_barrier(PIPE_ALL);
 #if defined(PTO_NPU_ARCH_A5)
+            pipe_barrier(PIPE_ALL);
             gdn_sync::RecordVecGm(1 | (2 << 4) | (1 << 8));
 #else
             ffts_cross_core_sync(PIPE_MTE3, 1 | (2 << 4) | (1 << 8));
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+            a1_mte3_pending = true;
 #endif
             first_iter_v = false;
           }
@@ -1234,6 +1254,15 @@ AICORE void GDN_WY_FAST_KERNEL(
         }
       }
     }
+#if !defined(PTO_NPU_ARCH_A5)
+    if (a2_mte3_pending) {
+      wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
+    }
+    if (a1_mte3_pending) {
+      wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
+      wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID2);
+    }
+#endif
   }
 #endif
 
@@ -1445,6 +1474,9 @@ AICORE void GDN_WY_FAST_KERNEL(
                   a2_shape, a2_stride);
               TLOAD(a2_l1, workspace_a2_global);
             }
+#if !defined(PTO_NPU_ARCH_A5)
+            ffts_cross_core_sync(PIPE_MTE2, 1 | (2 << 4) | (3 << 8));
+#endif
 
             set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
             wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
@@ -1466,8 +1498,6 @@ AICORE void GDN_WY_FAST_KERNEL(
             }
 #if defined(PTO_NPU_ARCH_A5)
             gdn_sync::FreeVecGm(1 | (2 << 4) | (3 << 8));
-#else
-            ffts_cross_core_sync(PIPE_FIX, 1 | (2 << 4) | (3 << 8));
 #endif
 
 #if defined(PTO_NPU_ARCH_A5)
@@ -1483,6 +1513,9 @@ AICORE void GDN_WY_FAST_KERNEL(
                   a1_shape, a1_stride);
               TLOAD(a1_l1, workspace_a1_global);
             }
+#if !defined(PTO_NPU_ARCH_A5)
+            ffts_cross_core_sync(PIPE_MTE2, 1 | (2 << 4) | (4 << 8));
+#endif
 
             set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
             wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
@@ -1504,8 +1537,6 @@ AICORE void GDN_WY_FAST_KERNEL(
             }
 #if defined(PTO_NPU_ARCH_A5)
             gdn_sync::FreeVecGm(1 | (2 << 4) | (4 << 8));
-#else
-            ffts_cross_core_sync(PIPE_FIX, 1 | (2 << 4) | (4 << 8));
 #endif
           }
           gi++;

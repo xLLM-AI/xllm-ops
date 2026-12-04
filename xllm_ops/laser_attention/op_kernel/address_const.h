@@ -107,6 +107,44 @@ namespace Address {
         int32_t k;    // 基本块的数量
     };
 
+    // The compact dense round uses two rows and 32 columns on each of 24 cores.
+    // Decoding in tile coordinates removes products and divisions of linear
+    // block offsets. Keeping the two padded sizes constant lets CCEC lower
+    // their quotients to multiply-high and shift.
+    template <int Tiles>
+    __aicore__ __inline__ void MapDenseRound(
+        ForWardAddrOnline *addr, int64_t &count, uint32_t round, uint32_t core)
+    {
+        constexpr uint32_t cores = 24;
+        constexpr uint32_t query_pairs = 3 * Tiles / 2;
+        const uint32_t pairs = query_pairs / cores + (core < query_pairs % cores);
+        const uint32_t first_column = round * 32;
+        const uint32_t limit = pairs * Tiles;
+        if (first_column >= limit) {
+            count = 0;
+            return;
+        }
+        const uint32_t rows = first_column / Tiles;
+        const uint32_t column = first_column - rows * Tiles;
+        const uint32_t global_row = 2 * (rows * cores + core);
+        const uint32_t head = global_row / Tiles;
+        const uint32_t remaining = limit - first_column;
+        const uint32_t length = remaining < 32 ? remaining : 32;
+        const uint32_t room = Tiles - column;
+        const uint32_t first = length < room ? length : room;
+        addr[0] = {0, static_cast<int32_t>(head), static_cast<int32_t>(global_row - head * Tiles),
+            static_cast<int32_t>(column), static_cast<int32_t>(first), 2, static_cast<int32_t>(first * 2)};
+        count = 1;
+        if (length > first) {
+            const uint32_t next_row = global_row + 2 * cores;
+            const uint32_t next_head = next_row / Tiles;
+            const uint32_t tail = length - first;
+            addr[1] = {0, static_cast<int32_t>(next_head), static_cast<int32_t>(next_row - next_head * Tiles),
+                0, static_cast<int32_t>(tail), 2, static_cast<int32_t>(tail * 2)};
+            count = 2;
+        }
+    }
+
     // vector的全局信息
     struct GLOBAL_INFO {
         int64_t cubeNum = 0;             // cube数量

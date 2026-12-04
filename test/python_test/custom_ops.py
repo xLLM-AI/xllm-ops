@@ -5,6 +5,15 @@ import custom_ops_lib
 CHUNK_SIZE = 128
 
 
+def ada_rms_norm_npu(x, scale, shift, weight=None, eps=1e-6):
+    return custom_ops_lib.ada_rms_norm(x, scale, shift, weight, eps)
+
+
+# rms_norm_channels: channel-axis RMSNorm on a contiguous [B, C, T, H, W] tensor.
+def rms_norm_channels_npu(value, gamma, eps=1e-12):
+    return custom_ops_lib.rms_norm_channels(value, gamma, eps)
+
+
 # x_attention
 def x_attention_npu(query, key_cache, value_cache, unshared_key, unshared_value, actual_shared_kvlen, decode_step, 
                     shared_block_tables = None, 
@@ -151,6 +160,51 @@ def layer_norm_fwd_npu(x, weight, bias=None, z=None, eps=1e-6, group_size=-1,
         x, weight, bias, z, eps, group_size, norm_before_gate, is_rms_norm)
 
 
+# ecr_routing_normalize_compact (S4 top-p selection + weight normalization)
+#   prob [E,S] fp32, tau_val/tau_idx [E,B], sums/cnts [S]; returns
+#   (ids int32 [E,C], weights fp32 [E,C]) with unused slots -1/0.
+#   Positions are written per sample slice in token order; tauIdx is
+#   sample-local. Zero/one seq_lengths entry means one global sample whose
+#   single value is ignored; otherwise nonnegative lengths sum to S.
+def ecr_routing_normalize_compact_npu(prob, tau_val, tau_idx, sums, cnts,
+                                      seq_lengths=(), top_p=1.0, eps=1e-9):
+    if isinstance(seq_lengths, torch.Tensor):
+        seq_lengths = seq_lengths.detach().cpu().tolist()
+    else:
+        seq_lengths = [int(item) for item in seq_lengths]
+    return custom_ops_lib.ecr_routing_normalize_compact(
+        prob, tau_val, tau_idx, sums, cnts, seq_lengths, top_p, eps)
+
+
+# ecr_expert_selection_threshold (S2 top-p threshold detection)
+#   prob [E,S] fp32; returns (tau_val fp32 [E,B], tau_idx int32 [E,B],
+#   n_gt int32 [E,B]). tauIdx is sample-local, ties go to the smaller token.
+#   Empty samples are thresholded as (2.0, -1, 0). Zero/one seq_lengths entry
+#   means one global sample whose single value is ignored; otherwise
+#   nonnegative lengths sum to S.
+def ecr_expert_selection_threshold_npu(prob, seq_lengths=(), top_p=1.0):
+    if isinstance(seq_lengths, torch.Tensor):
+        seq_lengths = seq_lengths.detach().cpu().tolist()
+    else:
+        seq_lengths = [int(item) for item in seq_lengths]
+    return custom_ops_lib.ecr_expert_selection_threshold(
+        prob, seq_lengths, top_p)
+
+
+# ecr_token_routing_statistics (S3 per-token selection statistics)
+#   prob [E,S] fp32, tau_val fp32 [E,B], tau_idx int32 [E,B]; returns
+#   (sums fp32 [S], cnts fp32 [S]). A token counts for an expert when its
+#   probability is above tau_val, or equal to it with a sample-local index not
+#   past tau_idx. Lengths follow the S2 convention.
+def ecr_token_routing_statistics_npu(prob, tau_val, tau_idx, seq_lengths=()):
+    if isinstance(seq_lengths, torch.Tensor):
+        seq_lengths = seq_lengths.detach().cpu().tolist()
+    else:
+        seq_lengths = [int(item) for item in seq_lengths]
+    return custom_ops_lib.ecr_token_routing_statistics(
+        prob, tau_val, tau_idx, seq_lengths)
+
+
 # moe_fused_add_topk (MoE fused sigmoid + group topk routing)
 def moe_fused_add_topk_npu(x, add_num, group_num, group_topk, top_n, top_k,
                            mapping_num=None, mapping_table=None,
@@ -202,7 +256,7 @@ def scatter_nd_update_v2_npu(var, indices, updates, strides):
 
 
 # quant_lightning_indexer_v2_metadata_va (AICPU-only metadata producer for the
-# QLI v3 candidate path): builds the 1024 x int32 per-core tiling metadata that
+# QLI V2 candidate path): builds the 1024 x int32 per-core tiling metadata that
 # the fused top-k kernel consumes. Every tensor input is optional; the output
 # device is resolved from the first present tensor. Returns the 1024-length
 # int32 metadata tensor.
@@ -257,6 +311,18 @@ def add_gamma_add_rms_norm_npu(x1, x2, x3, gamma, eps=1e-6,
                                add_gamma_offset=False):
     return custom_ops_lib.add_gamma_add_rms_norm(
         x1, x2, x3, gamma, eps, add_gamma_offset)
+
+
+# split_qkv_norm_rope: fused SplitQKV + QK-RMSNorm + RoPE (NeoX half-split).
+#   qkv:[B,S,(Nq+2*Nk)*D+tail], gamma:[D], cos/sin:[B,S,rope_stride].
+#   Returns (q, k, v): BSND [B,S,H*D] or BNSD [B,H,S,D] when layout_bnsd=True.
+def split_qkv_norm_rope_npu(qkv, q_gamma, k_gamma, cos, sin, num_q_heads,
+                            num_kv_heads, eps=1e-6, gqa_expand=False,
+                            layout_bnsd=False, kv_interleaved=False,
+                            rope_dim=0):
+    return custom_ops_lib.split_qkv_norm_rope(
+        qkv, q_gamma, k_gamma, cos, sin, num_q_heads, num_kv_heads, eps,
+        gqa_expand, layout_bnsd, kv_interleaved, rope_dim)
 
 
 def hc_pre_va_npu(
@@ -353,7 +419,8 @@ def hc_pre_inv_rms_npu(x, epsilon=1e-6):
 
 
 # laser_attention: standard flash attention (BNSD layout), used by wan2.2.
-# query/key/value: [B, N, S, D] fp16/bf16. Returns (softmax_log_max_sum, attention_out) in fp32.
+# The softmax statistics are FP32. The attention output is BF16 for BF16 Q/K
+# with FP16 V on A3, and FP32 for the same-dtype FP16 and BF16 signatures.
 def laser_attention_npu(query, key, value, scale_value, head_num,
                         input_layout="BNSD", atten_mask=None, alibi_mask=None,
                         drop_mask=None, keep_prob=1.0, pre_tokens=2147483647,
