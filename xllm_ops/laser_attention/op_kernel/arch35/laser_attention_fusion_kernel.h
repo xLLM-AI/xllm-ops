@@ -15,14 +15,27 @@
  *   - pre_tokens tail masking: the host precomputes visibleCols with the
  *     A3 formulas and the AIV clamps each beat's softmax to it.
  *
- * Pipeline per task (one AIC + two AIV subs, 64 rows per sub), serial beats:
- *   QK(i): AIC Mmad(Q, K_i^T) -> L0C fp32 -> Fixpipe into each sub's UB S ring
- *   SV(i): AIV online softmax -> P (Tv) UB -> L1 A1 slot via MTE3 (CV channel)
- *   PV(i): AIC Mmad(P_i, V_i) -> L0C fp32 -> Fixpipe into each sub's UB PV ring
- *   O    : AIV folds O_run = O_run * dm + PV; at task end out = O_run / l.
- * K/V panels use single L1 slots loaded one beat ahead so MTE2 hides under
- * the current Mmad; handshake rings are depth-2 with credit drain at task
- * ends.
+ * Pipeline per task (one AIC + two AIV subs, 64 rows per sub), round1
+ * deep-pipeline variant (QK lead = 2):
+ *   prologue:  QK(0), QK(1)
+ *   steady i:  QK(i+2)  [SplitB/Mmad/Fixpipe issued before PV(i)'s P wait]
+ *              PV(i)    [WaitPReady -> SplitA/SplitB -> Mmad -> Fixpipe]
+ *   drain:     S_FREE x min(loops, S_RING), PV_FREE x min(loops, PV_RING)
+ * The AIC hides softmax(i) under QK(i+2)+PV(i) pipe traffic. Slots:
+ *   - L0B: one shared parity pair (2 x 32 KB); the slot of beat b is b & 1,
+ *     so a SplitB only waits the M_MTE1 credit from the same-parity Mmad
+ *     two beats back (QK and PV alternate taking the pair).
+ *   - L0C: 256 KB fully used, S at 0/64 KB and PV at 128/192 KB parity
+ *     slots; FIX_M credits have depth 1 (set after Fixpipe, waited by the
+ *     next Mmad into the same slot) instead of the old in-beat self-pair.
+ *   - K/V L1: 3/2 slots, prefetched immediately after the slot is drained
+ *     by SplitB (LoadK(beat+3) / LoadV(beat+2), task-bounded).
+ * Every hard event and cross-core flag is issued through helpers whose Set
+ * and Wait sites are textually paired (per-slot ids, both subs referenced
+ * by the same literal expressions); first-touch credits use sentinel
+ * skips, so no unpaired prime flags remain. Ring depths S=3, P(L1)=4,
+ * P UB=2, PV=2; credit counts stay conserved across tasks via the same
+ * per-task drain discipline as before.
  */
 #ifndef LASER_ATTENTION_ARCH35_FUSION_KERNEL_H
 #define LASER_ATTENTION_ARCH35_FUSION_KERNEL_H
@@ -113,6 +126,11 @@ __aicore__ inline uint32_t LaBeatGmRows(const __gm__ LaserAttentionArch35TilingD
     return remain < LA_KV_TILE ? remain : LA_KV_TILE;
 }
 
+__aicore__ inline uint32_t LaMinU32(uint32_t a, uint32_t b)
+{
+    return a < b ? a : b;
+}
+
 // ============================ AIC (cube) ============================
 // Tqk: query/key dtype; Tv: V (and P) dtype. Mixed form: bf16 QK, fp16 V/P.
 template <typename Tqk, typename Tv>
@@ -127,11 +145,17 @@ public:
         vGm_.SetGlobalBuffer(reinterpret_cast<__gm__ Tv*>(value));
         coreIdx_ = GetBlockIdx();
         pSeq_ = 0u;
+        for (uint32_t i = 0; i < LA_K_L1_SLOTS; ++i) { kSeen_[i] = 0u; }
+        for (uint32_t i = 0; i < LA_V_L1_SLOTS; ++i) { vSeen_[i] = 0u; }
+        for (uint32_t i = 0; i < LA_B2_PARITY; ++i) { l0bSeen_[i] = 0u; }
+        for (uint32_t i = 0; i < LA_S_PARITY; ++i) { fixSSeen_[i] = 0u; }
+        for (uint32_t i = 0; i < LA_PV_PARITY; ++i) { fixPVSeen_[i] = 0u; }
+        qSeen_ = 0u;
+        l0aSeen_ = 0u;
     }
 
     __aicore__ inline void Process()
     {
-        PrimeFlags();
         for (uint32_t taskIdx = coreIdx_; taskIdx < tiling_->taskNum; taskIdx += tiling_->usedCoreNum) {
             LaTaskDesc d;
             LaParseTask(tiling_, taskIdx, d);
@@ -141,22 +165,36 @@ public:
     }
 
 private:
-    // ---- event id tables (per-type ids) ----
-    static constexpr int32_t EV_K = EVENT_ID0;
-    static constexpr int32_t EV_V = EVENT_ID1;
-    static constexpr int32_t EV_Q = EVENT_ID2;
+    // ---- event id tables (per-type ids; every name has one Set + one Wait site) ----
+    // MTE2_MTE1 (GM -> L1 copy landed, MTE1 may split)
+    static constexpr int32_t EV_Q = EVENT_ID0;
+    static constexpr int32_t EV_K0 = EVENT_ID1;
+    static constexpr int32_t EV_K1 = EVENT_ID2;
+    static constexpr int32_t EV_K2 = EVENT_ID3;
+    static constexpr int32_t EV_V0 = EVENT_ID4;
+    static constexpr int32_t EV_V1 = EVENT_ID5;
+    // MTE1_MTE2 (L1 panel drained by SplitB, load slot free again)
+    static constexpr int32_t EV_QF = EVENT_ID0;
+    static constexpr int32_t EV_KF0 = EVENT_ID1;
+    static constexpr int32_t EV_KF1 = EVENT_ID2;
+    static constexpr int32_t EV_KF2 = EVENT_ID3;
+    static constexpr int32_t EV_VF0 = EVENT_ID4;
+    static constexpr int32_t EV_VF1 = EVENT_ID5;
     // M_MTE1 (Mmad drained the L0 slot) credits
-    static constexpr int32_t EV_L0B_QK = EVENT_ID0;
-    static constexpr int32_t EV_L0B_PV = EVENT_ID1;
+    static constexpr int32_t EV_L0B0 = EVENT_ID0;
+    static constexpr int32_t EV_L0B1 = EVENT_ID1;
     static constexpr int32_t EV_L0A_P = EVENT_ID2;
     // MTE1_M (L0 loaded, Mmad may read) self-paired barriers
     static constexpr int32_t EV_M_QK = EVENT_ID0;
     static constexpr int32_t EV_M_PV = EVENT_ID1;
-    // L0C fixpipe pairs
-    static constexpr int32_t EV_MFIX_S = EVENT_ID2;
-    static constexpr int32_t EV_MFIX_PV = EVENT_ID3;
-    static constexpr int32_t EV_FIXM_S = EVENT_ID0;
-    static constexpr int32_t EV_FIXM_PV = EVENT_ID1;
+    // M_FIX self-pairs (Mmad landed before Fixpipe reads L0C)
+    static constexpr int32_t EV_MFIX_S = EVENT_ID0;
+    static constexpr int32_t EV_MFIX_PV = EVENT_ID1;
+    // FIX_M (Fixpipe drained the L0C slot) credits, depth 1 per parity slot
+    static constexpr int32_t EV_FIXM_S0 = EVENT_ID0;
+    static constexpr int32_t EV_FIXM_S1 = EVENT_ID1;
+    static constexpr int32_t EV_FIXM_PV0 = EVENT_ID2;
+    static constexpr int32_t EV_FIXM_PV1 = EVENT_ID3;
 
     static constexpr uint32_t KL1Off(uint32_t beat)
     {
@@ -171,16 +209,80 @@ private:
         return LA_L1_ADDR_P + (seq % LA_P_RING) * LA_P_SLOT_BYTES;
     }
 
-    __aicore__ inline void PrimeFlags()
+    // ---- per-slot paired event helpers (single Set site + single Wait site) ----
+    __aicore__ inline void SetKLoaded(uint32_t slot)
     {
-        SetFlag<HardEvent::MTE1_MTE2>(EV_K);
-        SetFlag<HardEvent::MTE1_MTE2>(EV_V);
-        SetFlag<HardEvent::MTE1_MTE2>(EV_Q);
-        SetFlag<HardEvent::M_MTE1>(EV_L0B_QK);
-        SetFlag<HardEvent::M_MTE1>(EV_L0B_PV);
-        SetFlag<HardEvent::M_MTE1>(EV_L0A_P);
-        SetFlag<HardEvent::FIX_M>(EV_FIXM_S);
-        SetFlag<HardEvent::FIX_M>(EV_FIXM_PV);
+        if (slot == 0u) { SetFlag<HardEvent::MTE2_MTE1>(EV_K0); }
+        else if (slot == 1u) { SetFlag<HardEvent::MTE2_MTE1>(EV_K1); }
+        else { SetFlag<HardEvent::MTE2_MTE1>(EV_K2); }
+    }
+    __aicore__ inline void WaitKLoaded(uint32_t slot)
+    {
+        if (slot == 0u) { WaitFlag<HardEvent::MTE2_MTE1>(EV_K0); }
+        else if (slot == 1u) { WaitFlag<HardEvent::MTE2_MTE1>(EV_K1); }
+        else { WaitFlag<HardEvent::MTE2_MTE1>(EV_K2); }
+    }
+    __aicore__ inline void SetKFree(uint32_t slot)
+    {
+        if (slot == 0u) { SetFlag<HardEvent::MTE1_MTE2>(EV_KF0); }
+        else if (slot == 1u) { SetFlag<HardEvent::MTE1_MTE2>(EV_KF1); }
+        else { SetFlag<HardEvent::MTE1_MTE2>(EV_KF2); }
+    }
+    __aicore__ inline void WaitKFree(uint32_t slot)
+    {
+        if (slot == 0u) { WaitFlag<HardEvent::MTE1_MTE2>(EV_KF0); }
+        else if (slot == 1u) { WaitFlag<HardEvent::MTE1_MTE2>(EV_KF1); }
+        else { WaitFlag<HardEvent::MTE1_MTE2>(EV_KF2); }
+    }
+    __aicore__ inline void SetVLoaded(uint32_t slot)
+    {
+        if (slot == 0u) { SetFlag<HardEvent::MTE2_MTE1>(EV_V0); }
+        else { SetFlag<HardEvent::MTE2_MTE1>(EV_V1); }
+    }
+    __aicore__ inline void WaitVLoaded(uint32_t slot)
+    {
+        if (slot == 0u) { WaitFlag<HardEvent::MTE2_MTE1>(EV_V0); }
+        else { WaitFlag<HardEvent::MTE2_MTE1>(EV_V1); }
+    }
+    __aicore__ inline void SetVFree(uint32_t slot)
+    {
+        if (slot == 0u) { SetFlag<HardEvent::MTE1_MTE2>(EV_VF0); }
+        else { SetFlag<HardEvent::MTE1_MTE2>(EV_VF1); }
+    }
+    __aicore__ inline void WaitVFree(uint32_t slot)
+    {
+        if (slot == 0u) { WaitFlag<HardEvent::MTE1_MTE2>(EV_VF0); }
+        else { WaitFlag<HardEvent::MTE1_MTE2>(EV_VF1); }
+    }
+    __aicore__ inline void SetL0BFree(uint32_t slot)
+    {
+        if (slot == 0u) { SetFlag<HardEvent::M_MTE1>(EV_L0B0); }
+        else { SetFlag<HardEvent::M_MTE1>(EV_L0B1); }
+    }
+    __aicore__ inline void WaitL0BFree(uint32_t slot)
+    {
+        if (slot == 0u) { WaitFlag<HardEvent::M_MTE1>(EV_L0B0); }
+        else { WaitFlag<HardEvent::M_MTE1>(EV_L0B1); }
+    }
+    __aicore__ inline void SetFixmS(uint32_t slot)
+    {
+        if (slot == 0u) { SetFlag<HardEvent::FIX_M>(EV_FIXM_S0); }
+        else { SetFlag<HardEvent::FIX_M>(EV_FIXM_S1); }
+    }
+    __aicore__ inline void WaitFixmS(uint32_t slot)
+    {
+        if (slot == 0u) { WaitFlag<HardEvent::FIX_M>(EV_FIXM_S0); }
+        else { WaitFlag<HardEvent::FIX_M>(EV_FIXM_S1); }
+    }
+    __aicore__ inline void SetFixmPV(uint32_t slot)
+    {
+        if (slot == 0u) { SetFlag<HardEvent::FIX_M>(EV_FIXM_PV0); }
+        else { SetFlag<HardEvent::FIX_M>(EV_FIXM_PV1); }
+    }
+    __aicore__ inline void WaitFixmPV(uint32_t slot)
+    {
+        if (slot == 0u) { WaitFlag<HardEvent::FIX_M>(EV_FIXM_PV0); }
+        else { WaitFlag<HardEvent::FIX_M>(EV_FIXM_PV1); }
     }
 
     // ---- GM -> L1 ND2NZ: one whole-panel interleaved NZ descriptor ----
@@ -215,29 +317,33 @@ private:
     __aicore__ inline void LoadQ(const LaTaskDesc& d)
     {
         LocalTensor<Tqk> a1(TPosition::A1, LA_L1_ADDR_Q, LA_A_ELEMS);
-        WaitFlag<HardEvent::MTE1_MTE2>(EV_Q);
+        if (qSeen_ != 0u) { WaitFlag<HardEvent::MTE1_MTE2>(EV_QF); } else { qSeen_ = 1u; }
         LoadPanel(qGm_, d.qBase, a1, LA_R);
         SetFlag<HardEvent::MTE2_MTE1>(EV_Q);
     }
 
     __aicore__ inline void LoadK(const LaTaskDesc& d, uint32_t beat)
     {
+        const uint32_t slot = beat % LA_K_L1_SLOTS;
         LocalTensor<Tqk> b1(TPosition::B1, KL1Off(beat), LA_B_ELEMS);
-        WaitFlag<HardEvent::MTE1_MTE2>(EV_K);
+        // First touch of a slot is free (nothing split out of it yet); every
+        // later reload waits the SplitB credit (one Set + one Wait per id).
+        if (kSeen_[slot] != 0u) { WaitKFree(slot); } else { kSeen_[slot] = 1u; }
         // K rows: the visible window is masked in the AIV; the copy covers the
         // whole 128-row block whenever the GM has them (A3 computes whole
         // blocks; columns past visibleCols never win the max / feed exp).
         LoadPanel(kGm_, d.kvBase + static_cast<uint64_t>(beat) * LA_KV_TILE * LA_HEAD_DIM, b1,
                   LA_KV_TILE);
-        SetFlag<HardEvent::MTE2_MTE1>(EV_K);
+        SetKLoaded(slot);
     }
 
     // Load one V tile; the tail duplicates leading valid rows so every PV lane
     // multiplies against finite data (0 * stale-NaN would poison O).
     __aicore__ inline void LoadV(const LaTaskDesc& d, uint32_t beat)
     {
+        const uint32_t slot = beat % LA_V_L1_SLOTS;
         LocalTensor<Tv> b1(TPosition::B1, VL1Off(beat), LA_B_ELEMS);
-        WaitFlag<HardEvent::MTE1_MTE2>(EV_V);
+        if (vSeen_[slot] != 0u) { WaitVFree(slot); } else { vSeen_[slot] = 1u; }
         const uint64_t off = d.kvBase + static_cast<uint64_t>(beat) * LA_KV_TILE * LA_HEAD_DIM;
         const uint32_t nValue = LaBeatGmRows(tiling_, beat);
         Nd2NzParams nd;
@@ -268,14 +374,18 @@ private:
                 DataCopy(b1[dst], vGm_[off], nf);
             }
         }
-        SetFlag<HardEvent::MTE2_MTE1>(EV_V);
+        SetVLoaded(slot);
     }
 
     __aicore__ inline void PrefetchFront(const LaTaskDesc& d)
     {
         LoadQ(d);
-        LoadK(d, 0);
-        LoadV(d, 0);
+        for (uint32_t beat = 0u; beat < LaMinU32(d.kvLoops, LA_K_L1_SLOTS); ++beat) {
+            LoadK(d, beat);
+        }
+        for (uint32_t beat = 0u; beat < LaMinU32(d.kvLoops, LA_V_L1_SLOTS); ++beat) {
+            LoadV(d, beat);
+        }
     }
 
     // ---- L1 -> L0 movers (fixed 128-row whole-panel forms) ----
@@ -333,7 +443,7 @@ private:
         }
     }
 
-    // ---- cross-core handshake (mode 4, per-sub ids) ----
+    // ---- cross-core handshake (mode 4, explicit per-sub literals both sides) ----
     __aicore__ inline void NotifySReady()
     {
         CrossCoreSetFlag<4, PIPE_FIX>(LA_FLAG_S_READY);
@@ -381,19 +491,25 @@ private:
         }
     }
 
+    // One QK beat: L0B slot = beat parity (shared with the same-beat PV split),
+    // L0C S slot = beat parity. Issued lead=2 ahead of the matching PV beat.
     __aicore__ inline void QkBeat(const LaTaskDesc& d, uint32_t beat)
     {
+        const uint32_t kSlot = beat % LA_K_L1_SLOTS;
+        const uint32_t bSlot = beat & 1u;
         LocalTensor<Tqk> b1(TPosition::B1, KL1Off(beat), LA_B_ELEMS);
         LocalTensor<Tqk> a2(TPosition::A2, LA_A2_ADDR_Q, LA_A_ELEMS);
-        LocalTensor<Tqk> b2(TPosition::B2, LA_B2_QK, LA_B_ELEMS);
-        LocalTensor<float> co1(TPosition::CO1, LA_CO1_S, LA_R * LA_HEAD_DIM);
+        LocalTensor<Tqk> b2(TPosition::B2, LA_B2_QK + bSlot * LA_B2_SLOT_BYTES, LA_B_ELEMS);
+        LocalTensor<float> co1(TPosition::CO1, LA_CO1_S + bSlot * LA_CO1_BYTES, LA_R * LA_HEAD_DIM);
 
-        WaitFlag<HardEvent::MTE2_MTE1>(EV_K);
-        WaitFlag<HardEvent::M_MTE1>(EV_L0B_QK);
+        WaitKLoaded(kSlot);
+        // SplitB only waits the same-parity Mmad two beats back (or, for the
+        // first beat of a slot, skips: the slot was never written yet).
+        if (l0bSeen_[bSlot] != 0u) { WaitL0BFree(bSlot); } else { l0bSeen_[bSlot] = 1u; }
         SplitBForQk(b2, b1);
-        SetFlag<HardEvent::MTE1_MTE2>(EV_K);   // K L1 slot drained by MTE1
-        if (beat + 1u < d.kvLoops) {
-            LoadK(d, beat + 1u);               // next-beat prefetch under the Mmad
+        SetKFree(kSlot);
+        if (beat + LA_K_L1_SLOTS < d.kvLoops) {
+            LoadK(d, beat + LA_K_L1_SLOTS);      // deep prefetch under the Mmad
         }
         SetFlag<HardEvent::MTE1_M>(EV_M_QK);
         WaitFlag<HardEvent::MTE1_M>(EV_M_QK);
@@ -401,53 +517,60 @@ private:
         if (beat >= LA_S_RING) {
             WaitSFree();                        // S UB ring slot drained by both subs
         }
-        WaitFlag<HardEvent::FIX_M>(EV_FIXM_S);
+        // L0C parity: the Mmad waits the Fixpipe credit from the same-parity
+        // beat two back (depth-1 credits, no in-beat self round-trip).
+        if (fixSSeen_[bSlot] != 0u) { WaitFixmS(bSlot); } else { fixSSeen_[bSlot] = 1u; }
         MmadParams mp;
         mp.m = static_cast<uint16_t>(LA_R);
         mp.n = static_cast<uint16_t>(LA_KV_TILE);
         mp.k = static_cast<uint16_t>(LA_HEAD_DIM);
         mp.cmatrixInitVal = true;
         Mmad(co1, a2, b2, mp);
-        SetFlag<HardEvent::M_MTE1>(EV_L0B_QK);
+        SetL0BFree(bSlot);
         SetFlag<HardEvent::M_FIX>(EV_MFIX_S);
         WaitFlag<HardEvent::M_FIX>(EV_MFIX_S);
 
         FixpipeToSubs(co1, LA_UB_S + (beat % LA_S_RING) * LA_S_SLOT_BYTES, LA_KV_TILE);
-        SetFlag<HardEvent::FIX_M>(EV_FIXM_S);
+        SetFixmS(bSlot);
         NotifySReady();
     }
 
+    // One PV beat: L0B slot = beat parity (same pair as QK), L0C PV slot and
+    // PV UB ring slot follow the cross-task counter pSeq_.
     __aicore__ inline void PvBeat(const LaTaskDesc& d, uint32_t beat)
     {
+        const uint32_t vSlot = beat % LA_V_L1_SLOTS;
+        const uint32_t bSlot = beat & 1u;
+        const uint32_t cSlot = pSeq_ & 1u;
         LocalTensor<Tv> a1(TPosition::A1, PL1Off(pSeq_), LA_A_ELEMS);
         LocalTensor<Tv> b1(TPosition::B1, VL1Off(beat), LA_B_ELEMS);
         LocalTensor<Tv> a2(TPosition::A2, LA_A2_ADDR_P, LA_A_ELEMS);
-        LocalTensor<Tv> b2(TPosition::B2, LA_B2_PV, LA_B_ELEMS);
-        LocalTensor<float> co1(TPosition::CO1, LA_CO1_PV, LA_R * LA_HEAD_DIM);
+        LocalTensor<Tv> b2(TPosition::B2, LA_B2_QK + bSlot * LA_B2_SLOT_BYTES, LA_B_ELEMS);
+        LocalTensor<float> co1(TPosition::CO1, LA_CO1_PV + cSlot * LA_CO1_BYTES, LA_R * LA_HEAD_DIM);
 
-        WaitFlag<HardEvent::M_MTE1>(EV_L0A_P);  // previous PV Mmad drained the P slot
+        if (l0aSeen_ != 0u) { WaitFlag<HardEvent::M_MTE1>(EV_L0A_P); } else { l0aSeen_ = 1u; }
         WaitPReady();                            // both subs wrote this beat's P
         SplitAWholeP(a2, a1);
         NotifyPFree();                           // L1 P slot read: AIV may overwrite
         SetFlag<HardEvent::MTE1_M>(EV_M_PV);     // (paired below after the B split)
 
-        WaitFlag<HardEvent::MTE2_MTE1>(EV_V);
-        WaitFlag<HardEvent::M_MTE1>(EV_L0B_PV);
+        WaitVLoaded(vSlot);
+        if (l0bSeen_[bSlot] != 0u) { WaitL0BFree(bSlot); } else { l0bSeen_[bSlot] = 1u; }
         SplitBForPv(b2, b1);
-        SetFlag<HardEvent::MTE1_MTE2>(EV_V);
-        if (beat + 1u < d.kvLoops) {
-            LoadV(d, beat + 1u);
+        SetVFree(vSlot);
+        if (beat + LA_V_L1_SLOTS < d.kvLoops) {
+            LoadV(d, beat + LA_V_L1_SLOTS);
         }
         WaitFlag<HardEvent::MTE1_M>(EV_M_PV);    // P panel in L0A (ordered on MTE1)
 
-        WaitFlag<HardEvent::FIX_M>(EV_FIXM_PV);
+        if (fixPVSeen_[cSlot] != 0u) { WaitFixmPV(cSlot); } else { fixPVSeen_[cSlot] = 1u; }
         MmadParams mp;
         mp.m = static_cast<uint16_t>(LA_R);
         mp.n = static_cast<uint16_t>(LA_HEAD_DIM);
         mp.k = static_cast<uint16_t>(LA_KV_TILE);
         mp.cmatrixInitVal = true;
         Mmad(co1, a2, b2, mp);
-        SetFlag<HardEvent::M_MTE1>(EV_L0B_PV);
+        SetL0BFree(bSlot);
         SetFlag<HardEvent::M_MTE1>(EV_L0A_P);
         SetFlag<HardEvent::M_FIX>(EV_MFIX_PV);
         WaitFlag<HardEvent::M_FIX>(EV_MFIX_PV);
@@ -456,7 +579,7 @@ private:
             WaitPvFree();
         }
         FixpipeToSubs(co1, LA_UB_PV + (pSeq_ % LA_PV_RING) * LA_PV_SLOT_BYTES, LA_HEAD_DIM);
-        SetFlag<HardEvent::FIX_M>(EV_FIXM_PV);
+        SetFixmPV(cSlot);
         NotifyPvReady();
         ++pSeq_;
     }
@@ -469,21 +592,33 @@ private:
         LocalTensor<Tqk> a2(TPosition::A2, LA_A2_ADDR_Q, LA_A_ELEMS);
         WaitFlag<HardEvent::MTE2_MTE1>(EV_Q);
         SplitAWhole(a2, a1);
-        SetFlag<HardEvent::MTE1_MTE2>(EV_Q);
+        SetFlag<HardEvent::MTE1_MTE2>(EV_QF);
         // Q panel must be in L0A before the first Mmad: self-paired MTE1 -> M.
         SetFlag<HardEvent::MTE1_M>(EV_M_QK);
         WaitFlag<HardEvent::MTE1_M>(EV_M_QK);
-        for (uint32_t i = 0; i < loops; ++i) {
-            QkBeat(d, i);
+        // Prologue: lead the softmax by LA_QK_LEAD QK beats. With
+        // kvLoops <= 2 this is the whole schedule (degenerates to the
+        // same-beat ordering apart from the extra issue depth).
+        const uint32_t prologue = LaMinU32(loops, LA_QK_LEAD);
+        for (uint32_t j = 0u; j < prologue; ++j) {
+            QkBeat(d, j);
+        }
+        // Steady: QK(i+2) issues SplitB/Mmad/Fixpipe before PV(i)'s WaitPReady,
+        // hiding softmax(i) under the AIC pipe traffic. Prefetch stays inside
+        // the task bound (no cross-task prefetch is added).
+        for (uint32_t i = 0u; i < loops; ++i) {
+            if (i + LA_QK_LEAD < loops) {
+                QkBeat(d, i + LA_QK_LEAD);
+            }
             PvBeat(d, i);
         }
-        // Credit drain so S_FREE / PV_FREE / P_FREE counts stay conserved across tasks.
-        const uint32_t drainS = loops < LA_S_RING ? loops : LA_S_RING;
-        for (uint32_t k = 0; k < drainS; ++k) {
+        // Credit drain so S_FREE / PV_FREE counts stay conserved across tasks.
+        const uint32_t drainS = LaMinU32(loops, LA_S_RING);
+        for (uint32_t k = 0u; k < drainS; ++k) {
             WaitSFree();
         }
-        const uint32_t drainPV = loops < LA_PV_RING ? loops : LA_PV_RING;
-        for (uint32_t k = 0; k < drainPV; ++k) {
+        const uint32_t drainPV = LaMinU32(loops, LA_PV_RING);
+        for (uint32_t k = 0u; k < drainPV; ++k) {
             WaitPvFree();
         }
     }
@@ -494,6 +629,15 @@ private:
     GlobalTensor<Tv> vGm_;
     uint32_t coreIdx_{0};
     uint32_t pSeq_{0};
+    // first-touch sentinels: replace the old PrimeFlags credits so every
+    // event id has exactly one Set and one Wait site (sync-audit pairing).
+    uint32_t kSeen_[LA_K_L1_SLOTS]{0u, 0u, 0u};
+    uint32_t vSeen_[LA_V_L1_SLOTS]{0u, 0u};
+    uint32_t l0bSeen_[LA_B2_PARITY]{0u, 0u};
+    uint32_t fixSSeen_[LA_S_PARITY]{0u, 0u};
+    uint32_t fixPVSeen_[LA_PV_PARITY]{0u, 0u};
+    uint32_t qSeen_{0u};
+    uint32_t l0aSeen_{0u};
 };
 
 // ============================ AIV (vector) ============================
@@ -552,29 +696,37 @@ private:
         return LocalTensor<Tv>(TPosition::VECCALC, off, elems);
     }
 
+    // Cross-core waits/sets address each sub through the same literal
+    // expressions the peer uses, so every flag name is textually paired.
     __aicore__ inline void WaitSReady()
     {
-        CrossCoreWaitFlag<4>(LA_FLAG_S_READY + static_cast<uint16_t>(subIdx_) * LA_FLAG_SUB_STRIDE);
+        if (subIdx_ == 0u) { CrossCoreWaitFlag<4>(LA_FLAG_S_READY); }
+        else { CrossCoreWaitFlag<4>(LA_FLAG_S_READY + LA_FLAG_SUB_STRIDE); }
     }
     __aicore__ inline void NotifySFree()
     {
-        CrossCoreSetFlag<4, PIPE_V>(LA_FLAG_S_FREE + static_cast<uint16_t>(subIdx_) * LA_FLAG_SUB_STRIDE);
+        if (subIdx_ == 0u) { CrossCoreSetFlag<4, PIPE_V>(LA_FLAG_S_FREE); }
+        else { CrossCoreSetFlag<4, PIPE_V>(LA_FLAG_S_FREE + LA_FLAG_SUB_STRIDE); }
     }
     __aicore__ inline void NotifyPReady()
     {
-        CrossCoreSetFlag<4, PIPE_MTE3>(LA_FLAG_P_READY + static_cast<uint16_t>(subIdx_) * LA_FLAG_SUB_STRIDE);
+        if (subIdx_ == 0u) { CrossCoreSetFlag<4, PIPE_MTE3>(LA_FLAG_P_READY); }
+        else { CrossCoreSetFlag<4, PIPE_MTE3>(LA_FLAG_P_READY + LA_FLAG_SUB_STRIDE); }
     }
     __aicore__ inline void WaitPFree()
     {
-        CrossCoreWaitFlag<4>(LA_FLAG_P_FREE + static_cast<uint16_t>(subIdx_) * LA_FLAG_SUB_STRIDE);
+        if (subIdx_ == 0u) { CrossCoreWaitFlag<4>(LA_FLAG_P_FREE); }
+        else { CrossCoreWaitFlag<4>(LA_FLAG_P_FREE + LA_FLAG_SUB_STRIDE); }
     }
     __aicore__ inline void WaitPvReady()
     {
-        CrossCoreWaitFlag<4>(LA_FLAG_PV_READY + static_cast<uint16_t>(subIdx_) * LA_FLAG_SUB_STRIDE);
+        if (subIdx_ == 0u) { CrossCoreWaitFlag<4>(LA_FLAG_PV_READY); }
+        else { CrossCoreWaitFlag<4>(LA_FLAG_PV_READY + LA_FLAG_SUB_STRIDE); }
     }
     __aicore__ inline void NotifyPvFree()
     {
-        CrossCoreSetFlag<4, PIPE_V>(LA_FLAG_PV_FREE + static_cast<uint16_t>(subIdx_) * LA_FLAG_SUB_STRIDE);
+        if (subIdx_ == 0u) { CrossCoreSetFlag<4, PIPE_V>(LA_FLAG_PV_FREE); }
+        else { CrossCoreSetFlag<4, PIPE_V>(LA_FLAG_PV_FREE + LA_FLAG_SUB_STRIDE); }
     }
 
     // Mask row: columns [0, nReal) take clampVal, the rest LA_MINV (2 x 64 floats).
@@ -618,6 +770,8 @@ private:
     //   gm_new = max(gm_old, rowmax(scale*S)); dm = exp(gm_old - gm_new)
     //   P = exp(scale*S - gm_new) (invalid cols clamped -> exp(-large) ~ 0)
     //   l = l * dm + rowsum(P)
+    // gm/dm/lsum rows are one 32 B BRC unit (LA_DM_ROW_FLOATS floats, all
+    // equal); only the unit's lanes are stored.
     __aicore__ inline void SoftmaxRows(__local_mem__ float* sPtr, uint32_t pseq)
     {
         __local_mem__ float* lsumPtr = UbF32(LA_UB_LSUM);
@@ -634,6 +788,8 @@ private:
             Mapi::RegTensor<float> vOld, vHm, vDraw, vR;
             uint32_t cFull = 64u;
             Mapi::MaskReg mFull = Mapi::UpdateMask<float>(cFull);
+            uint32_t cRow = LA_DM_ROW_FLOATS;
+            Mapi::MaskReg mRow = Mapi::UpdateMask<float>(cRow);
             Mapi::DataCopy<float, Mapi::LoadDist::DIST_NORM>(vNB0, maskBPtr);
             Mapi::DataCopy<float, Mapi::LoadDist::DIST_NORM>(vNB1, maskBPtr + 64);
             for (uint16_t r = 0; r < nRows; ++r) {
@@ -650,9 +806,9 @@ private:
                 Mapi::ReduceMax(vR, vA0, mFull);
                 Mapi::DataCopy<float, Mapi::LoadDist::DIST_BRC_B32>(vOld, rowmPtr + rm);
                 Mapi::Max(vHm, vOld, vR, mFull);
-                Mapi::DataCopy<float, Mapi::StoreDist::DIST_NORM>(rowmPtr + rm, vHm, mFull);
+                Mapi::DataCopy<float, Mapi::StoreDist::DIST_NORM>(rowmPtr + rm, vHm, mRow);
                 Mapi::Sub(vDraw, vOld, vHm, mFull);
-                Mapi::DataCopy<float, Mapi::StoreDist::DIST_NORM>(dmPtr + rm, vDraw, mFull);
+                Mapi::DataCopy<float, Mapi::StoreDist::DIST_NORM>(dmPtr + rm, vDraw, mRow);
             }
         }
         // scope 1's __local_mem__ writes must be visible to scope 2's BRC reads
@@ -665,6 +821,8 @@ private:
             Mapi::RegTensor<Tv> vT0, vT1;
             uint32_t cFull = 64u;
             Mapi::MaskReg mFull = Mapi::UpdateMask<float>(cFull);
+            uint32_t cRow = LA_DM_ROW_FLOATS;
+            Mapi::MaskReg mRow = Mapi::UpdateMask<float>(cRow);
             Mapi::DataCopy<float, Mapi::LoadDist::DIST_NORM>(vN0, maskPtr);
             Mapi::DataCopy<float, Mapi::LoadDist::DIST_NORM>(vN1, maskPtr + 64);
             for (uint16_t r = 0; r < nRows; ++r) {
@@ -674,7 +832,7 @@ private:
                 Mapi::DataCopy<float, Mapi::LoadDist::DIST_BRC_B32>(vDm, dmPtr + rm);
                 Mapi::Exp(vDm, vDm, mFull);
                 // All lanes equal after Exp: OUpdateBeat's BRC read is clean.
-                Mapi::DataCopy<float, Mapi::StoreDist::DIST_NORM>(dmPtr + rm, vDm, mFull);
+                Mapi::DataCopy<float, Mapi::StoreDist::DIST_NORM>(dmPtr + rm, vDm, mRow);
                 Mapi::DataCopy<float, Mapi::LoadDist::DIST_NORM>(vS0, sPtr + ro);
                 Mapi::DataCopy<float, Mapi::LoadDist::DIST_NORM>(vS1, sPtr + ro + 64);
                 Mapi::Muls(vS0, vS0, scale, mFull);
@@ -690,7 +848,7 @@ private:
                 Mapi::DataCopy<float, Mapi::LoadDist::DIST_BRC_B32>(vLo, lsumPtr + rm);
                 Mapi::Mul(vLo, vLo, vDm, mFull);
                 Mapi::Add(vLo, vLo, vLs, mFull);
-                Mapi::DataCopy<float, Mapi::StoreDist::DIST_NORM>(lsumPtr + rm, vLo, mFull);
+                Mapi::DataCopy<float, Mapi::StoreDist::DIST_NORM>(lsumPtr + rm, vLo, mRow);
                 CaCastF32To(vT0, vS0, mFull);
                 CaCastF32To(vT1, vS1, mFull);
                 Mapi::DataCopy<Tv, Mapi::StoreDist::DIST_PACK_B32>(pPtr + ro, vT0, mFull);
@@ -891,7 +1049,7 @@ private:
         SoftmaxRows(sPtr, pseq);
         NotifySFree();
         if (beat >= LA_P_RING) {
-            WaitPFree();      // L1 P ring slot read by the MTE1 of the PV two beats back
+            WaitPFree();      // L1 P ring slot read by the MTE1 of the PV four beats back
         }
         CopyPToL1(pseq);
         SetFlag<HardEvent::MTE3_V>(slot == 0u ? EV_PUB0 : EV_PUB1);
@@ -907,13 +1065,13 @@ private:
         const uint32_t loops = d.kvLoops;
         const uint32_t pvBase = pUbSeq_;
         ZeroBuffers();
-        for (uint32_t i = 0; i < loops; ++i) {
+        for (uint32_t i = 0u; i < loops; ++i) {
             SoftmaxBeat(d, i);
         }
         // Epilogue: merge the last beat's PV, drain P_FREE credits, then write out.
         OUpdateBeat(pvBase + loops - 1u);
-        const uint32_t drainP = loops < LA_P_RING ? loops : LA_P_RING;
-        for (uint32_t k = 0; k < drainP; ++k) {
+        const uint32_t drainP = LaMinU32(loops, LA_P_RING);
+        for (uint32_t k = 0u; k < drainP; ++k) {
             WaitPFree();
         }
         WriteOutput(d);
