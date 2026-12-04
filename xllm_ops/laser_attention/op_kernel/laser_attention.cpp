@@ -10,9 +10,13 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "kernel_operator.h"
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#include "arch35/laser_attention_fusion_helper.h"
+#else
 #include "lib/matmul_intf.h"
 #include "CubeForward.h"
 #include "VectorForward.h"
+#endif
 
 using namespace AscendC;
 
@@ -33,6 +37,28 @@ extern "C" __global__ __aicore__ void laser_attention(
     __gm__ uint8_t *__restrict__ workspace,
     __gm__ uint8_t *__restrict__ tiling_para_gm)
 {
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+    // Ascend950 (arch35) native CV path; the A2/A3 body below is compiled
+    // only for the legacy arch and stays byte-identical.
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+    if (TILING_KEY_IS(3510)) {
+        KERNEL_TASK_TYPE(3510, KERNEL_TYPE_MIX_AIC_1_2);
+        AscendC::InitSocState();
+        SetSysWorkspace(workspace);
+        const auto* tilingDataPtr = reinterpret_cast<const __gm__
+            ops::laser_attention::arch35::LaserAttentionArch35TilingData*>(tiling_para_gm);
+        if ASCEND_IS_AIC {
+            ops::laser_attention::arch35::CallLaserAttentionArch35Aic<DTYPE_QUERY, DTYPE_VALUE>(
+                q_gm, k_gm, v_gm, tilingDataPtr);
+        }
+        if ASCEND_IS_AIV {
+            ops::laser_attention::arch35::CallLaserAttentionArch35Aiv<DTYPE_VALUE, DTYPE_ATTENTION_OUT>(
+                attention_out_gm, tilingDataPtr);
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
+    }
+    return;
+#else
     GET_TILING_DATA(tiling_data_in, tiling_para_gm);
     const LaserAttentionTilingData* __restrict tiling_data = &tiling_data_in;
     SetSysWorkspace(workspace);
@@ -202,4 +228,5 @@ extern "C" __global__ __aicore__ void laser_attention(
     }
 #endif
 #endif
+#endif  // __NPU_ARCH__ == 3510
 }
