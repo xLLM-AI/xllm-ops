@@ -307,6 +307,12 @@ def gamma_add_rms_norm_npu(x1, x2, gamma, eps=1e-6,
         x1, x2, gamma, eps, add_gamma_offset)
 
 
+def add_gamma_add_rms_norm_npu(x1, x2, x3, gamma, eps=1e-6,
+                               add_gamma_offset=False):
+    return custom_ops_lib.add_gamma_add_rms_norm(
+        x1, x2, x3, gamma, eps, add_gamma_offset)
+
+
 # split_qkv_norm_rope: fused SplitQKV + QK-RMSNorm + RoPE (NeoX half-split).
 #   qkv:[B,S,(Nq+2*Nk)*D+tail], gamma:[D], cos/sin:[B,S,rope_stride].
 #   Returns (q, k, v): BSND [B,S,H*D] or BNSD [B,H,S,D] when layout_bnsd=True.
