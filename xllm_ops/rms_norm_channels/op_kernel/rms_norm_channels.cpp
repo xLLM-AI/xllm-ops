@@ -13,6 +13,7 @@
 
 #include "kernel_operator.h"
 #if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)
+#include "c_api/asc_simd.h"
 #include "simt_api/asc_bf16.h"
 #include "simt_api/asc_fp16.h"
 #include "simt_api/asc_simt.h"
