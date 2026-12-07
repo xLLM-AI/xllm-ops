@@ -299,3 +299,29 @@ def test_ecr_expert_selection_threshold_rejects_bad_lengths():
     prob = torch.zeros(2, 16, dtype=torch.float32, device="npu:0")
     with pytest.raises(RuntimeError):
         custom_ops.ecr_expert_selection_threshold_npu(prob, [8, 4], 0.5)
+
+
+@pytest.mark.parametrize("bad_top_p",
+                         [0.0, -0.5, 1.5, float("nan"), float("inf")])
+def test_ecr_expert_selection_threshold_rejects_bad_top_p(bad_top_p):
+    """top_p outside (0, 1] is rejected by the tiling contract."""
+    try:
+        torch_npu.npu.set_device(0)
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"NPU device not available: {exc}")
+
+    prob = torch.full((2, 8), 0.5, dtype=torch.float32, device="npu:0")
+    with pytest.raises(RuntimeError):
+        custom_ops.ecr_expert_selection_threshold_npu(prob, [8], bad_top_p)
+
+
+def test_ecr_expert_selection_threshold_rejects_int32_prob():
+    """prob must stay float32; an integer tensor must fail before the kernel."""
+    try:
+        torch_npu.npu.set_device(0)
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"NPU device not available: {exc}")
+
+    prob = torch.zeros(2, 8, dtype=torch.int32, device="npu:0")
+    with pytest.raises(RuntimeError):
+        custom_ops.ecr_expert_selection_threshold_npu(prob, [8], 0.5)
