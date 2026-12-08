@@ -15,8 +15,8 @@
  *   - pre_tokens tail masking: the host precomputes visibleCols with the
  *     A3 formulas and the AIV clamps each beat's softmax to it.
  *
- * Pipeline per task (one AIC + two AIV subs, 64 rows per sub), round1
- * deep-pipeline variant (QK lead = 2):
+ * Pipeline per task (one AIC + two AIV subs, 64 rows per sub),
+ * deep-pipeline form (QK lead = 2):
  *   prologue:  QK(0), QK(1)
  *   steady i:  QK(i+2)  [SplitB/Mmad/Fixpipe issued before PV(i)'s P wait]
  *              PV(i)    [WaitPReady -> SplitA/SplitB -> Mmad -> Fixpipe]
@@ -27,15 +27,15 @@
  *     two beats back (QK and PV alternate taking the pair).
  *   - L0C: 256 KB fully used, S at 0/64 KB and PV at 128/192 KB parity
  *     slots; FIX_M credits have depth 1 (set after Fixpipe, waited by the
- *     next Mmad into the same slot) instead of the old in-beat self-pair.
+ *     next Mmad into the same slot).
  *   - K/V L1: 3/2 slots, prefetched immediately after the slot is drained
  *     by SplitB (LoadK(beat+3) / LoadV(beat+2), task-bounded).
  * Every hard event and cross-core flag is issued through helpers whose Set
  * and Wait sites are textually paired (per-slot ids, both subs referenced
  * by the same literal expressions); first-touch credits use sentinel
  * skips, so no unpaired prime flags remain. Ring depths S=3, P(L1)=4,
- * P UB=2, PV=2; credit counts stay conserved across tasks via the same
- * per-task drain discipline as before.
+ * P UB=2, PV=2; credit counts stay conserved across tasks via per-task
+ * drain.
  */
 #ifndef LASER_ATTENTION_ARCH35_FUSION_KERNEL_H
 #define LASER_ATTENTION_ARCH35_FUSION_KERNEL_H
@@ -629,8 +629,8 @@ private:
     GlobalTensor<Tv> vGm_;
     uint32_t coreIdx_{0};
     uint32_t pSeq_{0};
-    // first-touch sentinels: replace the old PrimeFlags credits so every
-    // event id has exactly one Set and one Wait site (sync-audit pairing).
+    // first-touch sentinels: every event id has exactly one Set and one Wait
+    // site (sync-audit pairing); the first use of a slot skips the wait.
     uint32_t kSeen_[LA_K_L1_SLOTS]{0u, 0u, 0u};
     uint32_t vSeen_[LA_V_L1_SLOTS]{0u, 0u};
     uint32_t l0bSeen_[LA_B2_PARITY]{0u, 0u};

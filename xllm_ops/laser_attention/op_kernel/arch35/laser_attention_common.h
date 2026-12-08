@@ -4,12 +4,11 @@
  * scheme (CV direct path + FA2 online softmax), simplified for laser to a
  * fixed 128-row q tile.
  *
- * round1 (perf/laser-a5-20261204): deep-pipeline variant — AIC leads the
- * softmax by 2 QK beats (prologue QK(0..1), steady [QK(i+2) -> PV(i)]), L0B
+ * Deep-pipeline constants: the AIC leads the softmax by 2 QK beats, L0B
  * uses one shared 2 x 32 KB parity slot pair, L0C is fully used (S and PV
- * each 2 x 64 KB parity slots), and the handshake rings deepen to
- * S=3 / P(L1)=4 / K=3 / V=2 with per-slot paired events. The dm/gm/lsum
- * broadcast rows compact to one 32 B unit per row to pay for the S ring.
+ * each 2 x 64 KB parity slots), the handshake rings run S=3 / P(L1)=4 /
+ * K=3 / V=2 with per-slot paired events, and the dm/gm/lsum broadcast rows
+ * use one 32 B unit per row.
  */
 #ifndef LASER_ATTENTION_ARCH35_COMMON_H
 #define LASER_ATTENTION_ARCH35_COMMON_H
