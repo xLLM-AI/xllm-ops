@@ -202,6 +202,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "moe_gating_top_k_hash"
         "add_rms_norm_bias"
         "gamma_add_rms_norm"
+        "rms_norm_channels"
         "lightning_indexer_quant"
         "lightning_indexer_quant_metadata"
         "compressor"
