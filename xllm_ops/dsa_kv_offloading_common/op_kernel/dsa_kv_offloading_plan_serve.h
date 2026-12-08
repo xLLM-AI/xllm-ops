@@ -155,6 +155,7 @@ class SparseKvPlan final {
   static constexpr int32_t kBufferCount = 14;
   static constexpr int32_t kMetadataValidCountOffset = 0;
   static constexpr int32_t kMetadataBufferBytes = 3 * 32;
+  static constexpr int32_t kMaxExactFp32Integer = 1 << 24;
   static constexpr int32_t kWorkBufferBytes =
       kBufferCount * kMaxTopK * kInt32Bytes + kMetadataBufferBytes;
 
@@ -333,9 +334,10 @@ class SparseKvPlan final {
     // indexer output, after potentially invalid scored positions. Scan every
     // physical position instead of taking the first min(KV length, top-k).
     int32_t valid_count = 0;
-    if constexpr (CompactIndices) {
-      // NoPE uses the same FP32 token range already required by Sort. Reuse
-      // sort scratch before Sort starts; keep original top-k ranks unchanged.
+    if (CompactIndices ||
+        (ExportPlan && row.visible_kv_length <= kMaxExactFp32Integer)) {
+      // Reuse sort scratch before Sort starts; keep original top-k ranks
+      // unchanged.
       LocalTensor<float> tokens_float = sort_temp;
       LocalTensor<uint8_t> positive_mask =
           sorted_pairs.ReinterpretCast<uint8_t>();
@@ -592,17 +594,34 @@ class SparseKvPlan final {
       set_wait_flag<HardEvent::MTE2_S>(HardEvent::MTE2_S);
       DataCopyPad(plan_tokens_[topk_offset], source_tokens, topk_copy_params);
       set_wait_flag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
-      for (int32_t rank = 0; rank < topk_count_; ++rank) {
-        const int32_t value = sparse_indices.GetValue(rank);
-        if (value < -1) sparse_indices.SetValue(rank, -value - 2);
-      }
-      // The immutable miss plan is already published. Order the scalar
-      // decoding before MTE3 publishes the separate attention indices.
-      set_wait_flag<HardEvent::S_MTE3>(HardEvent::S_MTE3);
+      set_wait_flag<HardEvent::S_V>(HardEvent::S_V);
+      LocalTensor<float> attention_indices =
+          source_index_storage.ReinterpretCast<float>();
+      Cast(attention_indices,
+           sparse_indices,
+           RoundMode::CAST_ROUND,
+           topk_count_);
+      PipeBarrier<PIPE_V>();
+      Adds(attention_indices, attention_indices, 1.0F, topk_count_);
+      PipeBarrier<PIPE_V>();
+      Abs(attention_indices, attention_indices, topk_count_);
+      PipeBarrier<PIPE_V>();
+      Adds(attention_indices, attention_indices, -1.0F, topk_count_);
+      PipeBarrier<PIPE_V>();
+      Cast(source_index_storage,
+           attention_indices,
+           RoundMode::CAST_ROUND,
+           topk_count_);
+      PipeBarrier<PIPE_V>();
+      set_wait_flag<HardEvent::V_MTE3>(HardEvent::V_MTE3);
+      DataCopyPad(selection_sparse_indices_[topk_offset],
+                  source_index_storage,
+                  topk_copy_params);
+    } else {
+      DataCopyPad(selection_sparse_indices_[topk_offset],
+                  sparse_indices,
+                  topk_copy_params);
     }
-    DataCopyPad(selection_sparse_indices_[topk_offset],
-                sparse_indices,
-                topk_copy_params);
     if constexpr (CompactIndices) {
       // Keep the original positional miss encoding for Serve. Compact only
       // the independent attention output, preserving duplicate multiplicity
@@ -668,6 +687,10 @@ class SparseKvPlan final {
       // next row's MTE2 input and scalar sort scratch; order both consumers
       // before reloading or rewriting either range.
       set_wait_flag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+    }
+    if constexpr (CompactIndices || ExportPlan) {
+      // ArithProgression can write the next row's source indices on the
+      // scalar pipe while MTE3 is still copying this row's output.
       set_wait_flag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
     }
   }
@@ -701,9 +724,15 @@ class SparseKvPlan final {
   TBuf<QuePosition::VECCALC> work_buffer_;
 };
 
-template <typename T, int32_t kRopeDim, bool ImmutablePlan>
+template <typename T,
+          int32_t kRopeDim,
+          bool ImmutablePlan,
+          bool Grouped = false>
 class SparseKvServe final {
  public:
+  static_assert(!Grouped || ImmutablePlan,
+                "grouped serve requires immutable plan slots");
+
   __aicore__ inline SparseKvServe(TPipe* pipe,
                                   int32_t worker_count,
                                   int32_t query_token_count,
@@ -759,6 +788,15 @@ class SparseKvServe final {
           reinterpret_cast<__gm__ T*>(selection_k_rope));
     }
     pipe_->InitBuffer(kv_queue_, 2, (kKvDim + kRopeDim) * sizeof(T));
+    if constexpr (Grouped) {
+      if (uses_grouping()) {
+        pipe_->InitBuffer(
+            group_work_,
+            (7 * kMaxTopK + kHashSize + 6 * kGroupEntries) * kInt32Bytes +
+                3 * kMaskBytes);
+        return;
+      }
+    }
     pipe_->InitBuffer(index_queue_, 1, kCopyIndexTileSize * kInt32Bytes);
   }
 
@@ -769,6 +807,12 @@ class SparseKvServe final {
       copy_current_to_host(token_row);
     }
 
+    if constexpr (Grouped) {
+      if (uses_grouping()) {
+        serve_grouped(task_id);
+        return;
+      }
+    }
     const int32_t active_row_count = query_token_count_ * topk_head_count_;
     const int64_t work_item_count =
         static_cast<int64_t>(active_row_count) * topk_count_;
@@ -845,6 +889,192 @@ class SparseKvServe final {
   }
 
  private:
+  static constexpr int32_t kGroupEntries = 2048;
+  static constexpr int32_t kHashSize = 2 * kGroupEntries;
+  static constexpr int32_t kShardBuckets = 1024;
+  static constexpr int32_t kMaskBytes = 288;
+
+  struct HistoryGroups {
+    LocalTensor<int32_t> hash;
+    LocalTensor<int32_t> block;
+    LocalTensor<int32_t> offset;
+    LocalTensor<int32_t> head;
+    LocalTensor<int32_t> next;
+    LocalTensor<int32_t> row;
+    LocalTensor<int32_t> slot;
+    int32_t sources = 0;
+    int32_t destinations = 0;
+  };
+
+  __aicore__ inline bool uses_grouping() const {
+    return query_token_count_ > 1 && topk_head_count_ == 1 &&
+           topk_count_ == kMaxTopK && worker_count_ > 0 &&
+           worker_count_ <= kShardBuckets;
+  }
+
+  __aicore__ inline void reset_groups(HistoryGroups& groups) {
+    set_wait_flag<HardEvent::S_V>(HardEvent::S_V);
+    Duplicate(groups.hash, -1, kHashSize);
+    set_wait_flag<HardEvent::V_S>(HardEvent::V_S);
+    groups.sources = 0;
+    groups.destinations = 0;
+  }
+
+  __aicore__ inline void flush_groups(HistoryGroups& groups) {
+    for (int32_t source = 0; source < groups.sources; ++source) {
+      const int64_t physical =
+          static_cast<int64_t>(groups.block.GetValue(source)) * kPageSize +
+          groups.offset.GetValue(source);
+      LocalTensor<T> data = load_source(physical, false);
+      for (int32_t dest = groups.head.GetValue(source); dest >= 0;
+           dest = groups.next.GetValue(dest)) {
+        write_selection(
+            data, groups.row.GetValue(dest), groups.slot.GetValue(dest));
+      }
+      kv_queue_.FreeTensor(data);
+    }
+  }
+
+  __aicore__ inline void group_miss(HistoryGroups& groups,
+                                    const QueryRow& row,
+                                    int32_t token,
+                                    int32_t slot) {
+    if (groups.destinations == kGroupEntries) {
+      flush_groups(groups);
+      reset_groups(groups);
+    }
+    const int32_t block = full_block_table_.GetValue(
+        static_cast<int64_t>(row.cache_row) * full_block_table_stride_ +
+        token / kPageSize);
+    const int32_t offset = token % kPageSize;
+    uint32_t bucket = (static_cast<uint32_t>(block) * 2654435761U ^
+                       static_cast<uint32_t>(offset) * 2246822519U) &
+                      (kHashSize - 1);
+    int32_t source = groups.hash.GetValue(bucket);
+    while (source >= 0 && (groups.block.GetValue(source) != block ||
+                           groups.offset.GetValue(source) != offset)) {
+      bucket = (bucket + 1) & (kHashSize - 1);
+      source = groups.hash.GetValue(bucket);
+    }
+    if (source < 0) {
+      source = groups.sources++;
+      groups.hash.SetValue(bucket, source);
+      groups.block.SetValue(source, block);
+      groups.offset.SetValue(source, offset);
+      groups.head.SetValue(source, -1);
+    }
+    const int32_t dest = groups.destinations++;
+    groups.row.SetValue(dest, row.state_row);
+    groups.slot.SetValue(dest, slot);
+    groups.next.SetValue(dest, groups.head.GetValue(source));
+    groups.head.SetValue(source, dest);
+  }
+
+  __aicore__ inline void serve_grouped(int32_t worker) {
+    LocalTensor<int32_t> scratch = group_work_.Get<int32_t>();
+    LocalTensor<int32_t> tokens = scratch;
+    LocalTensor<int32_t> slots = scratch[kMaxTopK];
+    LocalTensor<int32_t> shard_mask = scratch[2 * kMaxTopK];
+    LocalTensor<int32_t> shards = scratch[3 * kMaxTopK];
+    LocalTensor<float> work = scratch[4 * kMaxTopK].ReinterpretCast<float>();
+    LocalTensor<int32_t> selected_tokens = scratch[5 * kMaxTopK];
+    LocalTensor<int32_t> selected_slots = scratch[6 * kMaxTopK];
+    LocalTensor<int32_t> hash = scratch[7 * kMaxTopK];
+    LocalTensor<int32_t> data = hash[kHashSize];
+    HistoryGroups groups{hash,
+                         data,
+                         data[kGroupEntries],
+                         data[2 * kGroupEntries],
+                         data[3 * kGroupEntries],
+                         data[4 * kGroupEntries],
+                         data[5 * kGroupEntries]};
+    LocalTensor<uint8_t> lower =
+        data[6 * kGroupEntries].ReinterpretCast<uint8_t>();
+    LocalTensor<uint8_t> upper = lower[kMaskBytes];
+    LocalTensor<uint8_t> misses = upper[kMaskBytes];
+    const float start =
+        static_cast<float>(worker * kShardBuckets / worker_count_);
+    const float end =
+        static_cast<float>((worker + 1) * kShardBuckets / worker_count_);
+    const DataCopyExtParams copy{1, kMaxTopK * kInt32Bytes, 0, 0, 0};
+    const DataCopyPadExtParams<int32_t> pad{false, 0, 0, 0};
+    GatherMaskParams gather;
+    gather.repeatTimes = 1;
+    gather.src0BlockStride = 1;
+    gather.src0RepeatStride = 8;
+    gather.src1RepeatStride = 8;
+    Duplicate(shard_mask, kShardBuckets - 1, kMaxTopK);
+    reset_groups(groups);
+    for (int32_t query = 0; query < query_token_count_; ++query) {
+      const QueryRow row =
+          resolve_query_row<true, true>(query, 1, query_row_descriptor_);
+      if (row.visible_kv_length <= 0) {
+        continue;
+      }
+      const int64_t base = static_cast<int64_t>(query) * kMaxTopK;
+      DataCopyPad(tokens, topk_indices_[base], copy, pad);
+      DataCopyPad(slots, selection_sparse_indices_[base], copy, pad);
+      set_wait_flag<HardEvent::MTE2_V>(HardEvent::MTE2_V);
+      And(shards.ReinterpretCast<uint16_t>(),
+          tokens.ReinterpretCast<uint16_t>(),
+          shard_mask.ReinterpretCast<uint16_t>(),
+          2 * kMaxTopK);
+      PipeBarrier<PIPE_V>();
+      Cast(work, shards, RoundMode::CAST_ROUND, kMaxTopK);
+      PipeBarrier<PIPE_V>();
+      CompareScalar(lower, work, start, CMPMODE::GE, kMaxTopK);
+      CompareScalar(upper, work, end, CMPMODE::LT, kMaxTopK);
+      PipeBarrier<PIPE_V>();
+      And(lower.ReinterpretCast<uint16_t>(),
+          lower.ReinterpretCast<uint16_t>(),
+          upper.ReinterpretCast<uint16_t>(),
+          kMaskBytes / sizeof(uint16_t));
+      Cast(work, slots, RoundMode::CAST_ROUND, kMaxTopK);
+      PipeBarrier<PIPE_V>();
+      CompareScalar(misses, work, -1.0F, CMPMODE::LT, kMaxTopK);
+      PipeBarrier<PIPE_V>();
+      And(misses.ReinterpretCast<uint16_t>(),
+          lower.ReinterpretCast<uint16_t>(),
+          misses.ReinterpretCast<uint16_t>(),
+          kMaskBytes / sizeof(uint16_t));
+      PipeBarrier<PIPE_V>();
+      uint64_t count = 0;
+      GatherMask(selected_tokens,
+                 tokens,
+                 misses.ReinterpretCast<uint32_t>(),
+                 true,
+                 kMaxTopK,
+                 gather,
+                 count);
+      PipeBarrier<PIPE_V>();
+      GatherMask(selected_slots,
+                 slots,
+                 misses.ReinterpretCast<uint32_t>(),
+                 true,
+                 kMaxTopK,
+                 gather,
+                 count);
+      set_wait_flag<HardEvent::V_S>(HardEvent::V_S);
+      for (int32_t entry = 0; entry < static_cast<int32_t>(count); ++entry) {
+        const int32_t token = selected_tokens.GetValue(entry);
+        const int32_t slot = -selected_slots.GetValue(entry) - 2;
+        if (token < row.current_start) {
+          group_miss(groups, row, token, slot);
+        } else {
+          copy_miss(token,
+                    slot,
+                    query,
+                    row.cache_row,
+                    row.current_start,
+                    row.visible_kv_length,
+                    row.state_row);
+        }
+      }
+      set_wait_flag<HardEvent::S_V>(HardEvent::S_V);
+    }
+    flush_groups(groups);
+  }
+
   __aicore__ inline void copy_current_to_host(int32_t token_row) {
     const int32_t append_slot = slot_mapping_.GetValue(token_row);
     if (append_slot < 0) {
@@ -889,56 +1119,55 @@ class SparseKvServe final {
                                    int32_t current_start,
                                    int32_t visible_kv_length,
                                    int32_t state_row) {
-    LocalTensor<T> data = kv_queue_.AllocTensor<T>();
-    const DataCopyPadExtParams<T> pad_params{false, 0, 0, 0};
-    const DataCopyExtParams kv_params{
-        1, static_cast<uint32_t>(kKvDim * sizeof(T)), 0, 0, 0};
-
     const bool use_current =
         logical_token >= current_start && logical_token < visible_kv_length;
-    const int32_t current_offset = logical_token - current_start;
-    const int32_t current_token_row =
-        use_current
-            ? current_row_map_.GetValue(static_cast<int64_t>(token_row) *
-                                            current_row_map_stride_ +
-                                        current_offset)
-            : -1;
+    int64_t source;
     // Current KV stays readable in HBM while other cores append it to Host.
     // Read it directly here without waiting for those Host writes.
     if (use_current) {
-      DataCopyPad(data,
-                  current_kv_[static_cast<int64_t>(current_token_row) * kKvDim],
-                  kv_params,
-                  pad_params);
-      if constexpr (kRopeDim > 0) {
-        const DataCopyExtParams rope_params{1, kRopeDim * sizeof(T), 0, 0, 0};
-        DataCopyPad(
-            data[kKvDim],
-            current_k_rope_[static_cast<int64_t>(current_token_row) * kRopeDim],
-            rope_params,
-            pad_params);
-      }
+      source = current_row_map_.GetValue(static_cast<int64_t>(token_row) *
+                                             current_row_map_stride_ +
+                                         logical_token - current_start);
     } else {
       const int32_t logical_block = logical_token / kPageSize;
       const int32_t token_in_block = logical_token % kPageSize;
       const int32_t physical_block = full_block_table_.GetValue(
           static_cast<int64_t>(cache_row) * full_block_table_stride_ +
           logical_block);
-      const int64_t physical_token =
+      source =
           static_cast<int64_t>(physical_block) * kPageSize + token_in_block;
-      DataCopyPad(
-          data, full_kv_cache_[physical_token * kKvDim], kv_params, pad_params);
-      if constexpr (kRopeDim > 0) {
-        const DataCopyExtParams rope_params{1, kRopeDim * sizeof(T), 0, 0, 0};
-        DataCopyPad(data[kKvDim],
-                    full_k_rope_[physical_token * kRopeDim],
-                    rope_params,
-                    pad_params);
-      }
+    }
+    LocalTensor<T> data = load_source(source, use_current);
+    write_selection(data, state_row, selection_slot);
+    kv_queue_.FreeTensor(data);
+  }
+
+  __aicore__ inline LocalTensor<T> load_source(int64_t source,
+                                               bool use_current) {
+    LocalTensor<T> data = kv_queue_.AllocTensor<T>();
+    const DataCopyPadExtParams<T> pad_params{false, 0, 0, 0};
+    const DataCopyExtParams kv_params{1, kKvDim * sizeof(T), 0, 0, 0};
+    DataCopyPad(data,
+                use_current ? current_kv_[source * kKvDim]
+                            : full_kv_cache_[source * kKvDim],
+                kv_params,
+                pad_params);
+    if constexpr (kRopeDim > 0) {
+      const DataCopyExtParams rope_params{1, kRopeDim * sizeof(T), 0, 0, 0};
+      DataCopyPad(data[kKvDim],
+                  use_current ? current_k_rope_[source * kRopeDim]
+                              : full_k_rope_[source * kRopeDim],
+                  rope_params,
+                  pad_params);
     }
     kv_queue_.EnQue(data);  // codespell:ignore enque
-    data = kv_queue_.DeQue<T>();
+    return kv_queue_.DeQue<T>();
+  }
 
+  __aicore__ inline void write_selection(LocalTensor<T> data,
+                                         int32_t state_row,
+                                         int32_t selection_slot) {
+    const DataCopyExtParams kv_params{1, kKvDim * sizeof(T), 0, 0, 0};
     const int64_t physical_selection_slot =
         static_cast<int64_t>(state_row) * kMaxTopK + selection_slot;
     DataCopyPad(
@@ -950,7 +1179,6 @@ class SparseKvServe final {
                   data[kKvDim],
                   rope_params);
     }
-    kv_queue_.FreeTensor(data);
   }
 
   template <HardEvent Event>
@@ -984,6 +1212,7 @@ class SparseKvServe final {
 
   TQueBind<QuePosition::VECIN, QuePosition::VECOUT, 2> kv_queue_;
   TQueBind<QuePosition::VECIN, QuePosition::VECOUT, 1> index_queue_;
+  TBuf<QuePosition::VECCALC> group_work_;
 };
 
 }  // namespace xllm_ops::dsa_kv_offloading
