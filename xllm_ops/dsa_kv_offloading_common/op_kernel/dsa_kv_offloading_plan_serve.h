@@ -687,6 +687,10 @@ class SparseKvPlan final {
       // next row's MTE2 input and scalar sort scratch; order both consumers
       // before reloading or rewriting either range.
       set_wait_flag<HardEvent::V_MTE2>(HardEvent::V_MTE2);
+    }
+    if constexpr (CompactIndices || ExportPlan) {
+      // ArithProgression can write the next row's source indices on the
+      // scalar pipe while MTE3 is still copying this row's output.
       set_wait_flag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
     }
   }
