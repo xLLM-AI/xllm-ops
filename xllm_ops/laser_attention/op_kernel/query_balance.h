@@ -1,0 +1,74 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#pragma once
+#include "kernel_operator.h"
+
+// Compact dense attention assigns 256-query groups cyclically. Estimate each
+// core's cost per group from equal initial work, then redistribute whole tail
+// groups without changing the per-query order of reductions.
+namespace QueryBalance {
+constexpr int cores = 24;
+constexpr int maxTransfer = 8;
+constexpr int lineWords = 32;
+
+__aicore__ inline int SampleRound(bool paired, int rows, int rounds)
+{
+    const int minGroups = rows / 256 * 3 / cores;
+    if (!paired || get_block_num() != cores || minGroups < 32 ||
+        rounds < 1024 || rounds > 16000) {
+        return 0;
+    }
+    // Sample later when there are enough unstarted groups to transfer.
+    return minGroups >= 50 ? rounds * 7 / 10 : rounds / 2;
+}
+
+__aicore__ inline __gm__ uint32_t* Mailbox(__gm__ float* sums)
+{
+    // Per-core scratch has two banks of eight 256x128 sections. Compact
+    // dense mapping uses at most two sections per bank. Reserve 3 KiB
+    // in the last unused section of core zero for one cache line per core.
+    return reinterpret_cast<__gm__ uint32_t*>(sums) + 15 * 256 * 128;
+}
+
+__aicore__ inline void Flush(AscendC::GlobalTensor<uint32_t>& line)
+{
+    AscendC::DataCacheCleanAndInvalid<uint32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+        AscendC::DcciDst::CACHELINE_OUT>(line);
+}
+
+template <typename Mapping>
+__aicore__ inline void Distribute(__gm__ uint32_t* table, int rows, Mapping& mapping)
+{
+    const int groups = rows / 256 * 3;
+    uint64_t cost[cores];
+    int assigned[cores], quota[cores];
+    for (int i = 0; i < cores; ++i) {
+        AscendC::GlobalTensor<uint32_t> line;
+        line.SetGlobalBuffer(table + lineWords * i, lineWords);
+        Flush(line);
+        cost[i] = line.GetValue(0);
+        assigned[i] = quota[i] = groups / cores + (i < groups % cores);
+    }
+    for (int step = 0; step < cores * maxTransfer; ++step) {
+        int donor = -1, receiver = -1;
+        uint64_t latest = 0, earliest = ~0ULL;
+        for (int i = 0; i < cores; ++i) {
+            uint64_t finish = cost[i] * quota[i];
+            if (assigned[i] - quota[i] < maxTransfer && finish > latest) {
+                latest = finish;
+                donor = i;
+            }
+            if (quota[i] - assigned[i] < maxTransfer && finish + cost[i] < earliest) {
+                earliest = finish + cost[i];
+                receiver = i;
+            }
+        }
+        if (latest <= earliest || donor < 0 || receiver < 0) break;
+        --quota[donor];
+        ++quota[receiver];
+    }
+    mapping.Rebalance(get_block_idx(), assigned, quota);
+}
+}

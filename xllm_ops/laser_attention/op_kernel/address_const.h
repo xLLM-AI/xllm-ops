@@ -13,6 +13,9 @@
 #ifndef __ADDRESS_CONST_H__
 #define __ADDRESS_CONST_H__
 
+#include <cstdint>
+#include <limits>
+
 namespace Address {
     // 定义常量
     const int SIZE_128 = 128;
@@ -28,6 +31,15 @@ namespace Address {
     const int ATTENTION_SCORE_BLOCK_SIZE = BASE_BLOCK_LENGTH * BASE_BLOCK_LENGTH;
     const int ROWSUM_BLOCK_SIZE = SIZE_128;
     const int OUTPUT_BLOCK_SIZE = SIZE_128 * BASE_BLOCK_LENGTH;
+
+    __aicore__ __inline__ int32_t MixedDenseBlocksPerRound(int32_t keyRows)
+    {
+        constexpr int32_t maxKeyTiles = 32;
+        constexpr int32_t queryPair = 2;
+        const int32_t keyTiles = keyRows / BASE_BLOCK_LENGTH;
+        // Bound the section count for a long Q with short K.
+        return (keyTiles < maxKeyTiles ? keyTiles : maxKeyTiles) * queryPair;
+    }
 
 
     // 反向最长的分段数
@@ -107,43 +119,124 @@ namespace Address {
         int32_t k;    // 基本块的数量
     };
 
-    // The compact dense round uses two rows and 32 columns on each of 24 cores.
-    // Decoding in tile coordinates removes products and divisions of linear
-    // block offsets. Keeping the two padded sizes constant lets CCEC lower
-    // their quotients to multiply-high and shift.
-    template <int Tiles>
-    __aicore__ __inline__ void MapDenseRound(
-        ForWardAddrOnline *addr, int64_t &count, uint32_t round, uint32_t core)
-    {
-        constexpr uint32_t cores = 24;
-        constexpr uint32_t query_pairs = 3 * Tiles / 2;
-        const uint32_t pairs = query_pairs / cores + (core < query_pairs % cores);
-        const uint32_t first_column = round * 32;
-        const uint32_t limit = pairs * Tiles;
-        if (first_column >= limit) {
-            count = 0;
-            return;
+    // A dense round covers at most two row groups when its column tile count
+    // fits a key row. Use tile coordinates to keep address decoding in 32 bits.
+    class DenseRoundMapping {
+    public:
+        __aicore__ __inline__ void Init(int64_t queryTiles, int64_t keyTiles, int64_t totalRows,
+            int64_t headsPerBatch, int64_t cores, int64_t core, int64_t rowsPerRound, int64_t columnsPerRound)
+        {
+            columnsPerRound_ = 0;
+            if (queryTiles <= 0 || rowsPerRound <= 0 || queryTiles % rowsPerRound != 0 ||
+                columnsPerRound <= 0 || keyTiles < columnsPerRound || headsPerBatch <= 0 ||
+                cores <= 0 || core >= cores ||
+                totalRows > std::numeric_limits<uint32_t>::max()) {
+                return;
+            }
+            const int64_t rowGroups = totalRows / rowsPerRound;
+            const int64_t groupsOnCore = rowGroups / cores + (core < rowGroups % cores);
+            const int64_t columnLimit = groupsOnCore * keyTiles;
+            if (columnLimit > std::numeric_limits<uint32_t>::max()) {
+                return;
+            }
+            queryTiles_ = queryTiles;
+            keyTiles_ = keyTiles;
+            headsPerBatch_ = headsPerBatch;
+            firstRow_ = core * rowsPerRound;
+            rowStride_ = cores * rowsPerRound;
+            rowsPerRound_ = rowsPerRound;
+            columnsPerRound_ = columnsPerRound;
+            columnLimit_ = columnLimit;
+            groups_=rowGroups;
         }
-        const uint32_t rows = first_column / Tiles;
-        const uint32_t column = first_column - rows * Tiles;
-        const uint32_t global_row = 2 * (rows * cores + core);
-        const uint32_t head = global_row / Tiles;
-        const uint32_t remaining = limit - first_column;
-        const uint32_t length = remaining < 32 ? remaining : 32;
-        const uint32_t room = Tiles - column;
-        const uint32_t first = length < room ? length : room;
-        addr[0] = {0, static_cast<int32_t>(head), static_cast<int32_t>(global_row - head * Tiles),
-            static_cast<int32_t>(column), static_cast<int32_t>(first), 2, static_cast<int32_t>(first * 2)};
-        count = 1;
-        if (length > first) {
-            const uint32_t next_row = global_row + 2 * cores;
-            const uint32_t next_head = next_row / Tiles;
-            const uint32_t tail = length - first;
-            addr[1] = {0, static_cast<int32_t>(next_head), static_cast<int32_t>(next_row - next_head * Tiles),
-                0, static_cast<int32_t>(tail), 2, static_cast<int32_t>(tail * 2)};
-            count = 2;
+
+        __aicore__ __inline__ bool IsEnabled() const
+        {
+            return columnsPerRound_ != 0;
         }
-    }
+
+        uint32_t groups_=0,firstStop_=0,rounds_=0,extra_=0;
+        uint32_t starts_[8],limits_[8],partners_[8],startRounds_[8];
+        __aicore__ inline int Rebalance(int id,int* assigned,int* quota) {
+            if (!IsEnabled() || rowStride_!=48 || groups_<768) return 0;
+            int gap=quota[id]-assigned[id];
+            if (gap<0) columnLimit_=quota[id]*keyTiles_;
+            firstStop_=(columnLimit_+columnsPerRound_-1)/columnsPerRound_;
+            rounds_=firstStop_;
+            if(gap<=0) return rounds_;
+            int skip=0;
+            for(int i=0;i<id;++i)if(quota[i]>assigned[i])skip+=quota[i]-assigned[i];
+            for(int i=0;i<24 && gap>0;++i){
+              int pool=assigned[i]-quota[i];
+              if(pool<=0)continue;
+              if(skip>=pool){skip-=pool;continue;}
+              int n=gap<pool-skip?gap:pool-skip;
+              uint32_t start=(quota[i]+skip)*keyTiles_;
+              uint32_t limit=start+n*keyTiles_;
+              starts_[extra_]=start; limits_[extra_]=limit;
+              partners_[extra_]=i*2; startRounds_[extra_]=rounds_;
+              rounds_+=(limit+columnsPerRound_-1)/columnsPerRound_-start/columnsPerRound_;
+              extra_++;skip=0;gap-=n;
+            }
+            return rounds_;
+        }
+        __aicore__ __inline__ bool IsRunning(int64_t round) const
+        {
+            return rounds_ ? round<rounds_ : static_cast<uint64_t>(round) * columnsPerRound_ < columnLimit_;
+        }
+
+        __aicore__ __inline__ void Map(ForWardAddrOnline *addr, int64_t &count, int64_t round) const
+        {
+            if (!IsRunning(round)) {
+                count = 0;
+                return;
+            }
+            uint32_t begin = static_cast<uint32_t>(round) * columnsPerRound_;
+            uint32_t limit=columnLimit_, firstRow=firstRow_, width=columnsPerRound_;
+            if(extra_ && round>=firstStop_) {
+                int e=extra_-1;
+                while(e>0 && round<startRounds_[e])--e;
+                uint32_t firstStop_=startRounds_[e], addStart_=starts_[e],addLimit_=limits_[e],partnerRow_=partners_[e];
+                begin=(round-firstStop_+addStart_/columnsPerRound_)*columnsPerRound_;
+                firstRow=partnerRow_; limit=addLimit_;
+                if(begin<addStart_) {width-=addStart_-begin;begin=addStart_;}
+            }
+            const uint32_t row = begin / keyTiles_;
+            const uint32_t column = begin - row * keyTiles_;
+            const uint32_t globalRow = row * rowStride_ + firstRow;
+            const uint32_t remaining = limit - begin;
+            const uint32_t length = remaining < width ? remaining : width;
+            const uint32_t room = keyTiles_ - column;
+            const uint32_t first = length < room ? length : room;
+            addr[0] = MakeSection(globalRow, column, first);
+            count = 1;
+            if (length > first) {
+                addr[1] = MakeSection(globalRow + rowStride_, 0, length - first);
+                count = 2;
+            }
+        }
+
+    private:
+        __aicore__ __inline__ ForWardAddrOnline MakeSection(uint32_t row, uint32_t column, uint32_t length) const
+        {
+            const uint32_t flatHead = row / queryTiles_;
+            const uint32_t batch = flatHead < headsPerBatch_ ? 0 : flatHead / headsPerBatch_;
+            const uint32_t head = flatHead - batch * headsPerBatch_;
+            return {static_cast<int32_t>(batch), static_cast<int32_t>(head),
+                static_cast<int32_t>(row - flatHead * queryTiles_),
+                static_cast<int32_t>(column), static_cast<int32_t>(length), static_cast<int32_t>(rowsPerRound_),
+                static_cast<int32_t>(length * rowsPerRound_)};
+        }
+
+        uint32_t queryTiles_ = 0;
+        uint32_t keyTiles_ = 0;
+        uint32_t headsPerBatch_ = 0;
+        uint32_t firstRow_ = 0;
+        uint32_t rowStride_ = 0;
+        uint32_t rowsPerRound_ = 0;
+        uint32_t columnsPerRound_ = 0;
+        uint32_t columnLimit_ = 0;
+    };
 
     // vector的全局信息
     struct GLOBAL_INFO {

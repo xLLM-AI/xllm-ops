@@ -16,8 +16,8 @@
 #include <limits>
 #include <type_traits>
 #include "matmul_const.h"
+#include "query_balance.h"
 #include "AddressMappingForwardOnline.h"
-#include "kernel_operator.h"
 
 #ifdef __DAV_C220_CUBE__
 namespace CUBE_FORWARD_ONLINE {
@@ -60,9 +60,25 @@ public:
                                 int32_t sparseMode,
                                 int32_t window_length,
                                 __gm__ uint8_t* final_out = nullptr);
+    bool packedValue_=false;
+    __aicore__ inline void SetPackedValue(bool v){ packedValue_=v; }
+    __aicore__ inline void SetBsndOutput(int32_t validRows) { bsndOutputRows_ = validRows; }
+    template<typename T>
+    __aicore__ inline void linearTile(__cbuf__ T* dst,__gm__ T* src) {
+        AscendC::GlobalTensor<T> gm;
+        gm.SetGlobalBuffer(src,16384);
+        AscendC::LocalTensor<T> l1(AscendC::TPosition::A1,
+              static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dst)),16384);
+        AscendC::DataCopy(l1,gm,16384);
+    }
     __aicore__ inline void Run();
-    __aicore__ inline void EnableCompactDiagonal()
+    __aicore__ inline void EnableCompactDiagonal(bool pairedScores = false)
     {
+        paired_scores_ = pairedScores;
+        if (pairedScores) {
+            // K and V are each exactly one 128x128 b16 tile per bank.
+            l1_b_pong_ = l1_b_ping_ + 128*128;
+        }
         compact_diagonal_ = true;
         address.EnableDenseRoundMapping();
     }
@@ -74,6 +90,26 @@ private:
     template <typename T_LEFT, typename T_RIGHT, typename T_OUTPUT>
     __aicore__ __inline__ void cube1_matmul_op(
         const Address::PhyAddrForwardCube1Online<T_LEFT, T_RIGHT, T_OUTPUT> *src, int64_t src_len);
+
+    __aicore__ __inline__ bool UseQueryStripes(int32_t ky) const {
+        return MIXED_QK && !IF_BF16 && compact_diagonal_ && B == 1 &&
+               N == 3 && G == 1 && D == 128 && !qk_triangle && !sparseMode && ky == 2;
+    }
+
+    __aicore__ __inline__ void ComputeQueryPair(__cbuf__ TYPE *k,
+                                               __gm__ WORKSPACE_TYPE *scores) {
+        auto l0b = ping_pong_flag_l0_b_ ? l0_b_pong_ : l0_b_ping_;
+        const auto event = ping_pong_flag_l0_b_ + 2;
+        wait_flag(PIPE_M, PIPE_MTE1, event);
+        load_cbuf_to_cb(l0b, k, 0, 64, 1, 0, 0, false, inc);
+        set_flag(PIPE_MTE1, PIPE_M, event);
+        wait_flag(PIPE_MTE1, PIPE_M, event);
+        mad(l0_c_ping_, l0_a_ping_, l0b, 256, 128, 128, 3, 0, 0, 1);
+        set_flag(PIPE_M, PIPE_MTE1, event);
+        ping_pong_flag_l0_b_ = 1 - ping_pong_flag_l0_b_;
+        copy_matrix_cc_to_gm(scores, l0_c_ping_, 0, 128, 256, 128, 256,
+                             3, F322F16, 0, false, true);
+    }
 
     __aicore__ __inline__ void cube1_base_matmul(
         __cbuf__ TYPE* l1_a,
@@ -88,10 +124,11 @@ private:
 
     __aicore__ __inline__ void diag_matmul(__gm__ float *gm_base, __gm__ float *gm_diag, int32_t ky, bool copy_out);
 
-    template <typename T_LEFT, typename T_RIGHT, typename T_OUTPUT>
+    template <bool FIXED_PV = false, typename T_LEFT, typename T_RIGHT, typename T_OUTPUT>
     __aicore__ __inline__ void cube2_matmul_op(
         const Address::PhyAddrForwardCube2Online<T_LEFT, T_RIGHT, T_OUTPUT> *src, int64_t src_len,
         int64_t vcore_num_per_head, int64_t roundId);
+    __aicore__ __inline__ void RunPv(int64_t round);
     // CUBE2
 
 private:
@@ -103,6 +140,45 @@ private:
     __gm__ WORKSPACE_TYPE* __restrict__ gm_S;  // gm_c_cube1;
     __gm__ float *__restrict__ gm_O;
     __gm__ bfloat16_t *__restrict__ gm_final;
+    int32_t bsndOutputRows_ = 0;
+    __aicore__ inline int32_t OutputSequenceRow(Addr_Matmul_Fp32 addr, int32_t rowOffset)
+    {
+        return (addr.out - gm_O) / 128 % S1 + rowOffset;
+    }
+    __aicore__ inline bool TileHasOutput(Addr_Matmul_Fp32 addr, int32_t rowOffset)
+    {
+        return bsndOutputRows_ == 0 || OutputSequenceRow(addr, rowOffset) < bsndOutputRows_;
+    }
+    __aicore__ inline bool IsPartialOutputTile(Addr_Matmul_Fp32 addr, int32_t rowOffset, int32_t rows)
+    {
+        return bsndOutputRows_ > 0 && bsndOutputRows_ - OutputSequenceRow(addr, rowOffset) < rows;
+    }
+    __aicore__ inline void WriteBfloatOutput(Addr_Matmul_Fp32 addr, __cc__ float* tile,
+                                            int32_t rowOffset, int32_t rows, int32_t flag)
+    {
+        const auto offset = addr.out - gm_O;
+        if (bsndOutputRows_ == 0) {
+            copy_matrix_cc_to_gm(gm_final + offset + rowOffset * 128, tile, 0,
+                                 128, rows, 128, rows, flag, F322BF16, 0, false, true);
+            return;
+        }
+        const auto head = offset / (S1 * 128);
+        const auto row = offset / 128 - head * S1 + rowOffset;
+        const auto available = bsndOutputRows_ - row;
+        if (available > 0) {
+            const int32_t valid = available < rows ? available : rows;
+            if (flag == 0) {
+                set_flag(PIPE_M, PIPE_FIX, EVENT_ID7);
+                wait_flag(PIPE_M, PIPE_FIX, EVENT_ID7);
+            }
+            copy_matrix_cc_to_gm(gm_final + (row * N + head) * 128, tile, 0,
+                                 128, valid, N * 128, rows, flag, F322BF16, 0, false, true);
+            if (flag == 0) {
+                set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+                wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+            }
+        }
+    }
     __gm__ TYPE *__restrict__ gm_ones;
 
     __gm__ float *__restrict__ rowsum_gm;
@@ -182,6 +258,11 @@ private:
     int32_t column_per_core;
     int32_t column_remain;
 
+    bool panel_acc_ = false;
+    __gm__ TYPE* cached_query_ = nullptr;
+    bool paired_scores_ = false;
+    static constexpr int stripe_ = 8;
+    __gm__ uint32_t* table_ = nullptr;
     bool compact_diagonal_ = false;
     bool isHighPrecision = true;
     bool is_syn = false;
@@ -193,10 +274,13 @@ private:
 
 
 template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>
-template <typename T_LEFT, typename T_RIGHT, typename T_OUTPUT>
+template <bool FIXED_PV, typename T_LEFT, typename T_RIGHT, typename T_OUTPUT>
 __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::cube2_matmul_op(
     const Address::PhyAddrForwardCube2Online<T_LEFT, T_RIGHT, T_OUTPUT> *src,
     int64_t src_len, int64_t vcore_num_per_head, int64_t roundId) {
+    panel_acc_ = FIXED_PV && paired_scores_;
+    const int pGroup=paired_scores_ ? ((Y*F)%24==0 ? stripe_ : 1) : 1;
+    const auto vectorGroups = FIXED_PV ? 1 : vcore_num_per_head;
     int64_t l1_m = CUBE2_LENGTH_M;               // 128
     int64_t l1_k = CUBE2_LENGTH_K;               // 128
     int64_t l1_n = CUBE2_LENGTH_N;               // 128
@@ -217,12 +301,13 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>
     for (int32_t idx = 0; idx < src_len; ++idx) {
         // 寻址的参数
         auto left_start_addr = src[idx].left;
+        if (pGroup>1) left_start_addr += static_cast<int64_t>(cur_core_index%pGroup)*(32768-(static_cast<int64_t>(Address::MixedDenseBlocksPerRound(S2))*16384))+(pGroup-1)*(left_start_addr-src[0].left);
         auto right_start_addr = src[idx].right;
         auto result_gm = src[idx].out;
-        int32_t Ky = src[idx].ky;
+        const int32_t Ky = FIXED_PV ? 2 : src[idx].ky;
         int32_t Kx = src[idx].kx;
-        int32_t line_stride = src[idx].lineStride;
-        bool upper_right = src[idx].upperRight;
+        int32_t line_stride = paired_scores_ ? 128 * 128 : src[idx].lineStride;
+        const bool upper_right = !FIXED_PV && src[idx].upperRight;
         bool lower_left = false;
 
         auto curr_rowmax = rowmax_diag + ((roundId % 2)* MAX_SWITCH_TIME+idx)*BASE_BLOCK_SIZE*Ky;
@@ -246,46 +331,67 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>
 
             // 左矩阵按列的方向一次搬运
             wait_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_b_);
+            if constexpr (FIXED_PV) {
+                // Eight 16x128 ND matrices, each occupying 2048 half elements.
+                // Pack K1-major in L1 so one transposed Load2D feeds L0B.
+                if (packedValue_) linearTile(l1_b_buf,right_start_addr+i*l1_k*n_); else copy_gm_to_cbuf_multi_nd2nz_b16(l1_b_buf, right_start_addr + i * l1_k * n_,
+                    0, 8, 16, 128, 2048, 128, 16, 1, 2048);
+            set_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_b_);
+            }
             wait_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_a_ + 2);
 
+            if constexpr (FIXED_PV) {
+                copy_gm_to_cbuf_multi_nd2nz_b16(l1_a_buf,
+                    left_start_addr + i * (paired_scores_ ? 2*pGroup : 1) * 128 * 128, 0, 8, 16, 128, 2048, 128, 16, 1, 2048);
+            } else {
             if (!l1_skip_flag) {
               copy_gm_to_cbuf_multi_nd2nz_b16(
                   l1_a_buf,
                   (left_start_addr +
-                                 i * (IF_BF16 ? l1_k : l1_m * l1_k)),
+                                 i * (paired_scores_ ? 2*pGroup : 1) * (IF_BF16 ? l1_k : l1_m * l1_k)),
                   0,                          // sid
-                  vcore_num_per_head,         // ndNum
-                  l1_m / vcore_num_per_head,  // nValue   实际拷贝的行数
+                  vectorGroups,              // ndNum
+                  l1_m / vectorGroups,       // nValue   实际拷贝的行数
                   l1_k,                       // dValue   实际拷贝的列数
-                  128 / vcore_num_per_head * 128 *
+                  128 / vectorGroups * 128 *
                       2,                         // srcNdMatrixStride, unused
                   (IF_BF16 ? Kx * l1_k : l1_k),  // srcDValue 大矩阵的列数
                   l1_m,                          // dstNzC0Stride 目标行数
                   1,  // dstNzNStride  目标行之间间隔（1为连续）
                   128 * BLOCK_SIZE /
-                      vcore_num_per_head  // dstNzMatrixStride, unused
+                      vectorGroups  // dstNzMatrixStride, unused
               );
             }
 
+            }
+            if constexpr (FIXED_PV) {
+                set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+            }
+            if constexpr (FIXED_PV) {
+                copy_gm_to_cbuf_multi_nd2nz_b16(l1_a_buf + 128 * 128,
+                    left_start_addr + i * (paired_scores_ ? 2*pGroup : 1) * 128 * 128 + line_stride, 0, 8, 16, 128, 2048, 128, 16, 1, 2048);
+            } else {
             copy_gm_to_cbuf_multi_nd2nz_b16(
                 l1_a_buf + SIZE_128 * SIZE_128,
                 (left_start_addr +
-                               i * (IF_BF16 ? l1_k : l1_k * l1_m) +
+                               i * (paired_scores_ ? 2*pGroup : 1) * (IF_BF16 ? l1_k : l1_k * l1_m) +
                                line_stride),
                 0,                          // sid
-                vcore_num_per_head,         // ndNum
-                l1_m / vcore_num_per_head,  // nValue   实际拷贝的行数
+                vectorGroups,              // ndNum
+                l1_m / vectorGroups,       // nValue   实际拷贝的行数
                 l1_k,                       // dValue   实际拷贝的列数
-                128 / vcore_num_per_head * 128 *
+                128 / vectorGroups * 128 *
                     2,  // srcNdMatrixStride, 拷贝两块之间间隔
                 (IF_BF16 ? Kx * l1_k : l1_k),  // srcDValue 大矩阵的列数
                 l1_m,                          // dstNzC0Stride 目标行数
                 1,  // dstNzNStride  目标行之间间隔（1为连续）
                 128 * BLOCK_SIZE /
-                    vcore_num_per_head  // dstNzMatrixStride, unused
+                    vectorGroups  // dstNzMatrixStride, unused
             );
 
+            }
             // 右矩阵搬运搬运一块
+            if constexpr (!FIXED_PV) {
             copy_gm_to_cbuf_multi_nd2nz_b16(l1_b_buf,
                 right_start_addr + i * l1_k * n_,
                 0,     // sid
@@ -300,13 +406,21 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>
             );
             set_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_b_);
             wait_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_b_);
+            }
             set_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_a_ + 2);
+            if constexpr (FIXED_PV) {
+            wait_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_b_);
+            } else {
             wait_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_a_ + 2);
+            }
 
             for (int32_t n_offset = 0; n_offset < l1_n; n_offset += SIZE_128) {
                 auto l0_b_buf = reinterpret_cast<__cb__ T_RIGHT *>(ping_pong_flag_l0_b_ ? l0_b_pong_ : l0_b_ping_);
                 // 右矩阵L0B常驻：
                 wait_flag(PIPE_M, PIPE_MTE1, ping_pong_flag_l0_b_ + 2);
+                if constexpr (FIXED_PV) {
+                    load_cbuf_to_cb(l0_b_buf, l1_b_buf, 0, 64, 1, 0, 0, true, inc);
+                } else {
                 for (int nn = 0; nn < k0_ / SIZE_16; nn++) {
                     load_cbuf_to_cb(l0_b_buf + nn * n0_ * SIZE_16,
                         l1_b_buf + n_offset * l1_k + nn * SIZE_256,
@@ -319,11 +433,23 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>
                         inc              // addr_cal_mode_t
                     );
                 }
+                }
+                if constexpr (FIXED_PV) {
+                    // V has reached L0B. P can still be arriving in L1.
+            set_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_b_);
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+                } else {
                 set_flag(PIPE_MTE1, PIPE_M, ping_pong_flag_l0_b_ + 2);
                 wait_flag(PIPE_MTE1, PIPE_M, ping_pong_flag_l0_b_ + 2);
+                }
 
                 // 内循环按y方向遍历
                 for (int32_t j = 0; j < Ky; j++) {
+                    if constexpr (FIXED_PV) {
+                        if (j == 1) {
+                            wait_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_a_ + 2);
+                        }
+                    }
                     bool l0_skip_flag = (l1_skip_flag && j == 0);
                     bool last_k = (i == Kx - 1 && j != 0) || (i == Kx - 1 && j == 0 && !upper_right) ||
                                   (upper_right && i == Kx - 2 && j == 0);  // 控制搬出的标志
@@ -333,6 +459,10 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>
                     // 左矩阵pingpong
                     wait_flag(PIPE_M, PIPE_MTE1, ping_pong_flag_l0_a_);
                     if (!l0_skip_flag) {
+                        if constexpr (FIXED_PV) {
+                            load_cbuf_to_ca(l0_a_buf, l1_a_buf + j * 128 * 128,
+                                            0, 64, 1, 0, 0, false, inc);
+                        } else {
                         for (int32_t jj = 0; jj < m0_ / SIZE_16; jj++) {
                             load_cbuf_to_ca(l0_a_buf + jj * k0_ * SIZE_16,
                                 l1_a_buf + j * SIZE_128 * SIZE_128 + jj * SIZE_256,
@@ -345,10 +475,23 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>
                                 inc              // addr_cal_mode_t
                             );
                         }
+                        }
                     }
                     set_flag(PIPE_MTE1, PIPE_M, ping_pong_flag_l0_a_);
                     // matmual
                     wait_flag(PIPE_MTE1, PIPE_M, ping_pong_flag_l0_a_);
+                    if (panel_acc_) {
+                        constexpr int panel = 32;
+                        for (int row=0; row<128; row+=panel) {
+                            auto accum=l0_c_buf+row*128;
+                            mad(accum,l0_a_buf+row*128,l0_b_buf,
+                                panel,128,128,last_k ? 3 : 2,0,0,l0_c_init_flag);
+                            if (last_k) {
+                                copy_matrix_cc_to_gm(result_gm+j*128*n_+n_offset+row*n_,
+                                    accum,0,128,panel,n_,panel,3,NoQuant,0,false,true);
+                            }
+                        }
+                    } else {
                     mad(l0_c_buf,
                         l0_a_buf,
                         l0_b_buf,
@@ -377,18 +520,31 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>
                             false,    // channelSplit
                             true      // NZ2ND_EN
                         );
-                        set_flag(PIPE_M, PIPE_MTE2, EVENT_ID7);
-                        wait_flag(PIPE_M, PIPE_MTE2, EVENT_ID7);
+                        if constexpr (!FIXED_PV) {
+                            set_flag(PIPE_M, PIPE_MTE2, EVENT_ID7);
+                            wait_flag(PIPE_M, PIPE_MTE2, EVENT_ID7);
+                        }
                     }
 
+                    }
                     set_flag(PIPE_M, PIPE_MTE1, ping_pong_flag_l0_a_);
                     ping_pong_flag_l0_a_ = 1 - ping_pong_flag_l0_a_;
                     ping_pong_flag_l0_c_ = 1 - ping_pong_flag_l0_c_;
                 }
+                if constexpr (FIXED_PV) {
+                    if (last_k) {
+                        // Both result tiles consume this KV tile. MTE2 waits
+                        // once before either producer buffer can be recycled.
+                        set_flag(PIPE_M, PIPE_MTE2, EVENT_ID7);
+                        wait_flag(PIPE_M, PIPE_MTE2, EVENT_ID7);
+                    }
+                }
                 set_flag(PIPE_M, PIPE_MTE1, ping_pong_flag_l0_b_ + 2);
                 ping_pong_flag_l0_b_ = 1 - ping_pong_flag_l0_b_;
             }
+            if constexpr (!FIXED_PV) {
             set_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_b_);
+            }
             set_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_a_ + 2);
 
             ping_pong_flag_l1_a_ = 1 - ping_pong_flag_l1_a_;
@@ -443,6 +599,40 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
     }
 
+
+    if (panel_acc_) {
+        constexpr int tile = 32;
+        constexpr int groups = 128 / tile;
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
+        for (int g=0; g<groups; ++g) {
+            for (int m=0; m<tile/16; ++m) {
+                // L1 is [K/8, M, 8]. L0A is packed as [M/16,K/8,16,8].
+                int row=g*tile+m*16;
+                load_cbuf_to_ca(l0a_diag+g*tile*tile+m*16*tile,
+                    l1a_buf+(g*tile/8)*128*8+row*8,0,tile/8,8,0,0,false,inc);
+            }
+        }
+        for (int r=0; r<8; ++r) {
+            load_cbuf_to_cb_transpose(l0b_out+r*2048,l1b_buf+r*2048,0,8,1,0,inc,7);
+        }
+        set_flag(PIPE_MTE1,PIPE_M,EVENT_ID7);
+        wait_flag(PIPE_MTE1,PIPE_M,EVENT_ID7);
+        for (int g=0; g<groups; ++g) {
+            // A fully padded tile has no Fixpipe consumer. Skip its MAD
+            // as well so the subsequent tile can reuse the L0C unit flag.
+            if (copy_out && !TileHasOutput(addr, g * tile)) continue;
+            auto block = l0_c_buf + g*tile*128;
+            const int32_t flag = copy_out ? (IsPartialOutputTile(addr, g * tile, tile) ? 0 : 3) : 2;
+            mad(block,l0a_diag+g*tile*tile,l0b_out+g*tile*128,tile,tile,128,flag,0,0,1);
+            if (copy_out) {
+                WriteBfloatOutput(addr, block, g * tile, tile, flag);
+            }
+        }
+        set_flag(PIPE_M,PIPE_MTE1,EVENT_ID7);
+        wait_flag(PIPE_M,PIPE_MTE1,EVENT_ID7);
+        return;
+    }
     int32_t ca_loops = 128 / 16;
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
@@ -465,16 +655,18 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
     set_flag(PIPE_MTE1, PIPE_M, EVENT_ID7);
     wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID7);
 
-    mad(l0_c_buf, l0a_diag, l0b_out, 128, 128, 128, copy_out ? 0b11 : 0b10, 0, 0,
-        true // y == 0 ? true : false
-    );
+    if (!copy_out || TileHasOutput(addr, 0)) {
+        const int32_t flag = copy_out ? (IsPartialOutputTile(addr, 0, 128) ? 0 : 3) : 2;
+        mad(l0_c_buf, l0a_diag, l0b_out, 128, 128, 128, flag, 0, 0,
+            true // y == 0 ? true : false
+        );
 
-    if (copy_out) {
-        if constexpr (MIXED_QK) {
-            copy_matrix_cc_to_gm(
-                gm_final + (addr.out - gm_O), l0_c_buf, 0, 128, 128, 128, 128, 0b11, F322BF16, 0, false, true);
-        } else {
-            copy_matrix_cc_to_gm(addr.out, l0_c_buf, 0, 128, 128, 128, 128, 0b11, NoQuant, 0, false, true);
+        if (copy_out) {
+            if constexpr (MIXED_QK) {
+                WriteBfloatOutput(addr, l0_c_buf, 0, 128, flag);
+            } else {
+                copy_matrix_cc_to_gm(addr.out, l0_c_buf, 0, 128, 128, 128, 128, 0b11, NoQuant, 0, false, true);
+            }
         }
     }
 
@@ -517,6 +709,7 @@ template <typename T_LEFT, typename T_RIGHT, typename T_OUTPUT>
 __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::cube1_matmul_op(
     const Address::PhyAddrForwardCube1Online<T_LEFT, T_RIGHT, T_OUTPUT> *src, int64_t src_len)
 {
+    const int pGroup=paired_scores_ ? ((Y*F)%24==0 ? stripe_ : 1) : 1;
     for (int32_t idx = 0; idx < src_len; ++idx) {
         auto kx = src[idx].kx;
         auto ky = src[idx].ky;
@@ -532,13 +725,31 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
         auto gm_a = src[idx].left;
         auto gm_b = src[idx].right;
         auto gm_c = src[idx].out;
+        if (pGroup>1) gm_c += static_cast<int64_t>(cur_core_index%pGroup)*(32768-(static_cast<int64_t>(Address::MixedDenseBlocksPerRound(S2))*16384))+(pGroup-1)*(gm_c-src[0].out);
         bool upper_right = src[idx].upperRight;
         bool lower_left = src[idx].lowerLeft;
 
         for (int m_index = 0; m_index < m_loop; m_index++) {
             // Load A to L1
             auto l1_a = ping_pong_flag_l1_a_ ? l1_a_pong_ : l1_a_ping_;
+            if (paired_scores_) {
+                // Leave the packed Q pair in [192,256) KiB while PV uses [0,192).
+                l1_a = reinterpret_cast<__cbuf__ TYPE *>(192 * 1024);
+                if (cached_query_ != gm_a) {
+                    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6);
+                    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6);
+                    copy_gm_to_cbuf_multi_nd2nz_b16(l1_a,gm_a,0,16,16,128,2048,128,16,1,2048);
+                    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID6);
+                    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID6);
+                    cached_query_ = gm_a;
+                }
+            } else {
             wait_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_a_ + 2);
+            if (UseQueryStripes(ky)) {
+                // Pack the whole 256-row Q pair once per section in L0A read order.
+                copy_gm_to_cbuf_multi_nd2nz_b16(l1_a, gm_a, 0, 16, 16, 128,
+                                                2048, 128, 16, 1, 2048);
+            } else {
             copy_gm_to_cbuf_multi_nd2nz_b16(l1_a,
                 gm_a,
                 0,           // sid
@@ -551,9 +762,16 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
                 1,           // dstNzNStride  目标行之间间隔（1为连续）
                 0            // dstNzMatrixStride, unused
             );
+            }
             set_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_a_ + 2);
             wait_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_a_ + 2);
+            }
 
+            if (paired_scores_) {
+                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+                load_cbuf_to_ca(l0_a_ping_, l1_a, 0, 128, 1, 0, 0, false, inc);
+            }
             for (int n_index = 0; n_index < n_loop; n_index++) {
                 bool upper_right_flag = (upper_right && n_index == n_loop - 1);
                 auto l1_b = ping_pong_flag_l1_b_ ? l1_b_pong_ : l1_b_ping_;
@@ -577,16 +795,25 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
                 set_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_b_);
                 wait_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_b_);
 
-                cube1_base_matmul(l1_a, l1_b, gm_c, ky, line_stride, upper_right_flag);
+                if (paired_scores_) {
+                    ComputeQueryPair(l1_b, gm_c);
+                } else {
+                    cube1_base_matmul(l1_a, l1_b, gm_c, ky, line_stride, upper_right_flag);
+                }
 
                 set_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_b_);
                 ping_pong_flag_l1_b_ = 1 - ping_pong_flag_l1_b_;
-                gm_c += IF_BF16 ? SIZE_128 : SIZE_128 * SIZE_128;
+                gm_c += paired_scores_ ? 2 * pGroup * SIZE_128 * SIZE_128 : (IF_BF16 ? SIZE_128 : SIZE_128 * SIZE_128);
                 // gm_b +=
             }
 
-            set_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_a_ + 2);
-            ping_pong_flag_l1_a_ = 1 - ping_pong_flag_l1_a_;
+            if (paired_scores_) {
+                set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+                set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+            } else {
+                set_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_a_ + 2);
+                ping_pong_flag_l1_a_ = 1 - ping_pong_flag_l1_a_;
+            }
         }
     }
 }
@@ -646,6 +873,9 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
 
             wait_flag(PIPE_M, PIPE_MTE1, ping_pong_flag_l0_a_);
             if (!l0_skip_flag) {
+                if (UseQueryStripes(ky)) {
+                    load_cbuf_to_ca(l0_a, l1_a + m_offset * 128, 0, 64, 1, 0, 0, false, inc);
+                } else {
                 for (int32_t i = 0; i < m0_ / SIZE_16; i++) {
                     load_cbuf_to_ca(l0_a + i * k0_ * SIZE_16,
                         l1_a + m_offset * SIZE_16 + i * SIZE_256,  // l1_a + m_offset * SIZE_16 + i * SIZE_256
@@ -657,6 +887,7 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
                         false,                                     // transpose
                         inc                                        // addr_cal_mode_t
                     );
+                }
                 }
             }
             set_flag(PIPE_MTE1, PIPE_M, ping_pong_flag_l0_a_);
@@ -702,6 +933,25 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
 }
 
 template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>
+__aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::RunPv(int64_t round)
+{
+    Address::PhyAddrForwardCube2Online<ValueType, ValueType, float> src[16];
+    int64_t count = 0;
+    address.addrMapping_cube2(gm_P, gm_V, gm_O, src, count, round);
+    if constexpr (MIXED_QK) {
+        // JoyAI SP16 uses one KV head per rank and 128-wide physical heads.
+        // The dense mapper emits at most two sections of paired query tiles.
+        if (compact_diagonal_ && B == 1 && N == 3 && G == 1 && D == 128 &&
+            !qk_triangle && !sparseMode && (count == 1 || count == 2) &&
+            src[0].ky == 2 && (count == 1 || src[1].ky == 2)) {
+            cube2_matmul_op<true>(src, count, 1, round);
+            return;
+        }
+    }
+    cube2_matmul_op(src, count, 1, round);
+}
+
+template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>
 __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run() {
     set_padding(0);
     uint64_t config = 0x1;
@@ -711,6 +961,9 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
     uint64_t sync_config;
     is_syn = true;
     auto Z = address.get_total_rounds();
+    const int sampleAt = QueryBalance::SampleRound(paired_scores_, S1, Z);
+    const int decideAt=sampleAt+sampleAt/6;
+    uint64_t startTime=AscendC::GetSystemCycle();
     if (compact_diagonal_) {
         // These two L1 slots are exclusive to diagonal operands. Off-diagonal blocks
         // remain zero across all KV sections and both kinds of rescale.
@@ -737,11 +990,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
             }
 
             if (address.is_running(roundId)) {
-              Address::PhyAddrForwardCube2Online<ValueType, ValueType, float> src[16];
-              int64_t src_len = 0;
-              address.addrMapping_cube2(
-                  gm_P, gm_V, gm_O, src, src_len, roundId);
-              cube2_matmul_op(src, src_len, 1, roundId);
+              RunPv(roundId);
             }
             if constexpr (IF_BF16) {
               ffts_cross_core_sync(PIPE_FIX,
@@ -769,6 +1018,21 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
         }
         // /**** cube2 + cube3 + cube1 ****/
         for (int64_t roundId = 2; roundId < Z; roundId++) {
+            if(roundId==sampleAt){
+              uint32_t dt=AscendC::GetSystemCycle()-startTime;
+              AscendC::GlobalTensor<uint32_t> line;
+              line.SetGlobalBuffer(table_+32*get_block_idx(),32);
+              line.SetValue(0,dt);
+              QueryBalance::Flush(line);
+              pipe_barrier(PIPE_ALL);
+              AscendC::CrossCoreSetFlag<0,PIPE_FIX>(8);
+            }
+            if(roundId==decideAt){
+              AscendC::CrossCoreWaitFlag(8);
+              QueryBalance::Distribute(table_, S1, address);
+              Z=address.get_total_rounds();
+            }
+
 
             if (is_syn) {
                 wait_flag_dev(AIV2AICFLAGID);
@@ -785,11 +1049,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
               }
             }
             if (address.is_running(roundId - 2)) {
-              Address::PhyAddrForwardCube2Online<ValueType, ValueType, float> src[16];
-              int64_t src_len = 0;
-              address.addrMapping_cube2(
-                  gm_P, gm_V, gm_O, src, src_len, roundId - 2);
-              cube2_matmul_op(src, src_len, 1, roundId - 2);
+              RunPv(roundId - 2);
             }
             if constexpr (IF_BF16) {
               ffts_cross_core_sync(PIPE_FIX,
@@ -821,11 +1081,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
               }
             }
             if (address.is_running(roundId + Z - 2)) {
-              Address::PhyAddrForwardCube2Online<ValueType, ValueType, float> src[16];
-              int64_t src_len = 0;
-              address.addrMapping_cube2(
-                  gm_P, gm_V, gm_O, src, src_len, roundId + Z - 2);
-              cube2_matmul_op(src, src_len, 1, roundId + Z - 2);
+              RunPv(roundId + Z - 2);
             }
             if constexpr (IF_BF16) {
               ffts_cross_core_sync(PIPE_FIX,
@@ -919,6 +1175,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Ini
     }
     row_per_batch = N * L;
     this->rowsum_gm = gm_rowsum;
+    table_ = QueryBalance::Mailbox(reinterpret_cast<__gm__ float*>(gm_rowsum_diag));
     this->rowsum_diag = gm_rowsum_diag + cur_core_index * BASE_BLOCK_SIZE * 2 * MAX_SWITCH_TIME * 2;
     this->rowmax_diag = gm_rowmax_diag + cur_core_index * BASE_BLOCK_SIZE * 2 * MAX_SWITCH_TIME * 2;
 
@@ -926,7 +1183,8 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Ini
     address.init(this->B, this->N, this->S1, this->S2, 128,  this->G, this->qk_triangle,
         this->sparseMode, this->window_length);
     // 设置寻址模块核组信息
-    address.set_tiling(this->Y * this->F, cur_core_index, IF_BF16 ? 8 : 64, 2);      // A3
+    const int32_t blocksPerRound = MIXED_QK ? Address::MixedDenseBlocksPerRound(S2) : (IF_BF16 ? 8 : 64);
+    address.set_tiling(this->Y * this->F, cur_core_index, blocksPerRound, 2);
 }
 
 template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>

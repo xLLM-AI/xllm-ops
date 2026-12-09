@@ -78,23 +78,42 @@ extern "C" __global__ __aicore__ void laser_attention(
     op.Init(q_gm, k_gm, v_gm, score_gm, score_gm, gm_attention_out, gm_rowsum_diag, gm_rowmax_diag, softmax_log_max_sum,
         y, f, b, n, s1, s2, d, g, qkTriangle, sparseMode, windowLen, attention_out_gm);
     if (compact) {
-        op.EnableCompactDiagonal();
+        op.EnableCompactDiagonal(b == 1 && n == 3 && g == 3 && d == 128 &&
+                                 s1 % 256 == 0 && !qkTriangle && !sparseMode);
+    }
+    op.SetPackedValue(tiling_data->compactMode >= 2);
+    if (tiling_data->compactMode == 3) {
+        op.SetBsndOutput(s1 - windowLen);
     }
     op.Run();
 #elif __DAV_C220_VEC__
     VectorForward<half, false, half> op;
     op.Init(q_gm, k_gm, v_gm, atten_mask_gm, score_gm, score_gm, gm_attention_out, softmax_log_max_sum, gm_rowsum_diag,
-        gm_rowmax_diag, s1, s2, n, b, y, qkTriangle, windowLen / BASE_BLOCK_SIDE_LEN, maskSeqLength, scale, windowLen);
+        gm_rowmax_diag, s1, s2, n, b, y, qkTriangle, 0, maskSeqLength, scale, windowLen, true);
     op.SetHighPrecision(true);
     if (compact) {
-        op.EnableCompactDiagonal();
-        // The wider Vector store was validated on this padded dense tiling.
-        if (s1 == 125440 && s2 == 125440 && windowLen == 210) {
-            op.Run<32>();
-            return;
-        }
+        op.EnableCompactDiagonal(b == 1 && n == 3 && g == 3 && d == 128 &&
+                                 s1 % 256 == 0 && !qkTriangle && !sparseMode);
     }
-    op.Run<16>();
+    if (tiling_data->compactMode == 3) {
+        op.SetBsndOutput();
+    }
+    op.Run();
+    if (tiling_data->compactMode == 3 && tiling_data->sendPaddingRows > 0 &&
+        get_block_idx() == 0 && get_subblockid() == 0) {
+        // Empty peers have one zero transport row each. They follow the
+        // valid prefix and are disjoint from every Cube writeback.
+        const uint32_t count = tiling_data->sendPaddingRows * n * d;
+        AscendC::LocalTensor<half> zeros(AscendC::TPosition::VECCALC, 512, count);
+        AscendC::GlobalTensor<half> padding;
+        padding.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(attention_out_gm) + (s1 - windowLen) * n * d, count);
+        AscendC::Duplicate(zeros, static_cast<half>(0), count);
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        AscendC::DataCopy(padding, zeros, count);
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    }
 #endif
 #else
     // Keep scores and probabilities separate: QK is FP32; PV keeps the input
