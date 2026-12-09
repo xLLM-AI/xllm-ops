@@ -84,7 +84,8 @@ __aicore__ inline QueryRow resolve_query_row(
 
 template <bool ExportPlan,
           bool CompactIndices = false,
-          bool PreserveInactiveResident = false>
+          bool PreserveInactiveResident = false,
+          bool ExportPlanTokens = ExportPlan>
 class SparseKvPlan final {
  public:
   __aicore__ inline SparseKvPlan(TPipe* pipe,
@@ -126,14 +127,15 @@ class SparseKvPlan final {
     selection_valid_count_.SetGlobalBuffer(
         reinterpret_cast<__gm__ int32_t*>(selection_valid_count));
 
-    if constexpr (ExportPlan) {
+    if constexpr (ExportPlanTokens) {
       plan_tokens_.SetGlobalBuffer(
           reinterpret_cast<__gm__ int32_t*>(plan_tokens));
+    }
+    if constexpr (ExportPlan) {
       plan_slots_.SetGlobalBuffer(
           reinterpret_cast<__gm__ int32_t*>(plan_slots));
     }
     if constexpr (CompactIndices) {
-      static_assert(!ExportPlan);
       compact_indices_.SetGlobalBuffer(
           reinterpret_cast<__gm__ int32_t*>(compact_indices));
     }
@@ -284,9 +286,11 @@ class SparseKvPlan final {
                       sparse_indices,
                       empty_indices_params);
         }
-        if constexpr (ExportPlan) {
+        if constexpr (ExportPlanTokens) {
           DataCopyPad(
               plan_tokens_[topk_offset], sparse_indices, empty_indices_params);
+        }
+        if constexpr (ExportPlan) {
           DataCopyPad(
               plan_slots_[topk_offset], sparse_indices, empty_indices_params);
         }
@@ -334,8 +338,8 @@ class SparseKvPlan final {
     // indexer output, after potentially invalid scored positions. Scan every
     // physical position instead of taking the first min(KV length, top-k).
     int32_t valid_count = 0;
-    if (CompactIndices ||
-        (ExportPlan && row.visible_kv_length <= kMaxExactFp32Integer)) {
+    if ((CompactIndices || ExportPlan) &&
+        row.visible_kv_length <= kMaxExactFp32Integer) {
       // Reuse sort scratch before Sort starts; keep original top-k ranks
       // unchanged.
       LocalTensor<float> tokens_float = sort_temp;
@@ -587,13 +591,15 @@ class SparseKvPlan final {
     if constexpr (ExportPlan) {
       // Independent immutable plan. Serve never clears the reload encoding.
       DataCopyPad(plan_slots_[topk_offset], sparse_indices, topk_copy_params);
-      DataCopyPad(source_tokens,
-                  topk_indices_[topk_offset],
-                  topk_copy_params,
-                  int_pad_params);
-      set_wait_flag<HardEvent::MTE2_S>(HardEvent::MTE2_S);
-      DataCopyPad(plan_tokens_[topk_offset], source_tokens, topk_copy_params);
-      set_wait_flag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+      if constexpr (ExportPlanTokens) {
+        DataCopyPad(source_tokens,
+                    topk_indices_[topk_offset],
+                    topk_copy_params,
+                    int_pad_params);
+        set_wait_flag<HardEvent::MTE2_S>(HardEvent::MTE2_S);
+        DataCopyPad(plan_tokens_[topk_offset], source_tokens, topk_copy_params);
+        set_wait_flag<HardEvent::MTE3_S>(HardEvent::MTE3_S);
+      }
       set_wait_flag<HardEvent::S_V>(HardEvent::S_V);
       LocalTensor<float> attention_indices =
           source_index_storage.ReinterpretCast<float>();

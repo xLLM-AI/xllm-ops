@@ -23,18 +23,13 @@ static graphStatus InferShape(gert::InferShapeContext* context) {
   if (context->GetInputShape(8) == nullptr ||
       context->GetOutputShape(1) == nullptr)
     return GRAPH_FAILED;
-  if (context->GetInputShape(7) == nullptr ||
-      context->GetOutputShape(2) == nullptr)
-    return GRAPH_FAILED;
   *context->GetOutputShape(0) = *context->GetInputShape(0);
   *context->GetOutputShape(1) = *context->GetInputShape(8);
-  *context->GetOutputShape(2) = *context->GetInputShape(7);
   return GRAPH_SUCCESS;
 }
 static graphStatus InferType(gert::InferDataTypeContext* context) {
   context->SetOutputDataType(0, context->GetInputDataType(0));
   context->SetOutputDataType(1, context->GetInputDataType(8));
-  context->SetOutputDataType(2, context->GetInputDataType(7));
   return GRAPH_SUCCESS;
 }
 IMPL_OP_INFERSHAPE(DsaKvOffloadingServeNope)

@@ -29,8 +29,8 @@ can resolve it without the original source tree. The compile-time parameters
 
 | Kernel | Responsibility |
 | --- | --- |
-| `DsaKvOffloadingPlanNope` | NoPE planning: map logical tokens to selection slots |
-| `DsaKvOffloadingServeNope` | NoPE movement: read history, append current KV, fill misses, publish attention indices |
+| `DsaKvOffloadingPlanNope` | NoPE planning: decode `indices` and `compactIndices`, plus internal `planSlots` |
+| `DsaKvOffloadingServeNope` | NoPE movement: read grouped history/current KV, append current KV, fill misses |
 | `DsaKvOffloadingPlanRope` | RoPE planning and per-step read-only plan export |
 | `DsaKvOffloadingServeRope` | RoPE movement, optionally reusing the first-layer plan |
 
@@ -107,11 +107,13 @@ Full declarations are in `xllm_ops/dsa_kv_offloading_plan_nope/op_host/op_api/ac
 - `planSlots >= 0`: historical hit, no movement needed.
 - `planSlots <= -2`: miss; the target slot is `-value-2`.
 
-NoPE has a single consumer: Plan writes negative misses into `indices`, and
-Serve publishes non-negative slots in place after the copy. `compactIndices` is
-decoded to non-negative slots during planning and does not alias the positional
-`indices`; valid entries after holes and duplicate logical tokens keep their
-order and occurrence count.
+NoPE uses an internal executor workspace `planSlots` (allocated inside
+`aclnnDsaKvOffloadingUpdateNopeGetWorkspaceSize` with no ABI change) so Plan writes
+negative misses into `planSlots` while decoding `indices` and `compactIndices`
+to non-negative slots directly. `DsaKvOffloadingServeNope` reads `planSlots`
+read-only with grouped physical-page deduplication across query rows, preserving
+valid entries after holes and duplicate logical tokens in `compactIndices`
+without modifying the public 15-tensor ACLNN interface.
 
 RoPE Update writes negative misses into the separate `planSlots`, and attention
 `indices` are decoded separately. Every shared layer reads the plan only and
