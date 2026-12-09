@@ -27,13 +27,14 @@ extern "C" __global__ __aicore__ void dsa_kv_offloading_plan_nope(
     GM_ADDR out_lengths,
     GM_ADDR out_table,
     GM_ADDR out_compact_indices,
+    GM_ADDR out_plan_slots,
     GM_ADDR workspace,
     GM_ADDR tiling) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   if (g_coreType == AIC) return;
   GET_TILING_DATA(data, tiling);
   AscendC::TPipe pipe;
-  SparseKvPlan<false, true, true> op(
+  SparseKvPlan<true, true, true, false> op(
       &pipe, data.workerCount, data.rows, data.heads, data.topk);
   op.init(in_descriptor,
           in_topk,
@@ -44,7 +45,7 @@ extern "C" __global__ __aicore__ void dsa_kv_offloading_plan_nope(
           out_resident_slots,
           out_resident_count,
           nullptr,
-          nullptr,
+          out_plan_slots,
           out_compact_indices);
   op.process();
 }
