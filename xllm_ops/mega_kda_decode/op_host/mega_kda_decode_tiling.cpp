@@ -147,12 +147,111 @@ static ge::graphStatus mega_kda_decode_tiling(gert::TilingContext* context) {
     return ge::GRAPH_FAILED;
   }
   platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
-  if (platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950 &&
+  const bool is_a5 =
+      platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950;
+  if (is_a5 &&
       *attrs->GetInt(static_cast<uint32_t>(Attr::MODE)) == 3) {
     return ge::GRAPH_FAILED;
   }
   const uint32_t cores = platform.GetCoreNumAiv();
-  const uint32_t blocks = std::min<int64_t>(cores, t.batch * t.heads * 8);
+  uint64_t final_key = key;
+  uint32_t blocks = std::min<int64_t>(cores, t.batch * t.heads * 8);
+  if (is_a5 && cores > 0) {
+    const int64_t total_heads = t.batch * t.heads;
+    const auto ceil_div = [](int64_t a, int64_t b) { return (a + b - 1) / b; };
+    const int64_t rows128 = ceil_div(total_heads, cores) * 128;
+    const int64_t rows64 = ceil_div(total_heads * 2, cores) * 64;
+    const int64_t rows32 = ceil_div(total_heads * 4, cores) * 32;
+    int64_t v_rows = 128;
+    if (key == kMtpKey && t.max_query_tokens >= 2) {
+      constexpr int64_t kA5MtpFrontendEquivRows = 32;
+      const int64_t cost128 = ceil_div(total_heads, cores) * (128 + kA5MtpFrontendEquivRows);
+      const int64_t cost64 = ceil_div(total_heads * 2, cores) * (64 + kA5MtpFrontendEquivRows);
+      const int64_t cost32 = ceil_div(total_heads * 4, cores) * (32 + kA5MtpFrontendEquivRows);
+      if (cost32 < cost64 && cost32 < cost128) {
+        v_rows = 32;
+      } else if (cost64 < cost128) {
+        v_rows = 64;
+      } else {
+        v_rows = 128;
+      }
+    } else {
+      if (total_heads * 3 >= static_cast<int64_t>(cores) * 2) {
+        v_rows = 128;
+      } else if (rows32 < rows64) {
+        v_rows = 32;
+      } else if (rows64 < rows128) {
+        v_rows = 64;
+      } else {
+        v_rows = 128;
+      }
+    }
+    const int64_t v_shards = kHeadDim / v_rows;
+    const int64_t total_tasks = total_heads * v_shards;
+    const int64_t max_tasks = ceil_div(total_tasks, cores);
+    if (total_tasks <= static_cast<int64_t>(cores)) {
+      blocks = static_cast<uint32_t>(total_tasks);
+    } else if (total_tasks % max_tasks == 0) {
+      blocks = static_cast<uint32_t>(total_tasks / max_tasks);
+    } else {
+      blocks = cores;
+    }
+    const uint64_t key_offset =
+        (v_rows == 128) ? kOptV128Offset
+                        : ((v_rows == 64) ? kOptV64Offset : kOptV32Offset);
+    final_key = key + key_offset;
+  } else if (!is_a5 && cores > 0) {
+    const int64_t total_heads = t.batch * t.heads;
+    const auto ceil_div = [](int64_t a, int64_t b) { return (a + b - 1) / b; };
+    const int64_t rows128 = ceil_div(total_heads, cores) * 128;
+    const int64_t rows64 = ceil_div(total_heads * 2, cores) * 64;
+    const int64_t rows32 = ceil_div(total_heads * 4, cores) * 32;
+    int64_t v_rows = 128;
+    if (key == kMtpKey && t.max_query_tokens >= 2) {
+      // MTP executes per-task frontend (Conv1d + SiLU + L2Norm + Gate) once
+      // per shard per token (~64 equivalent state rows). Minimize worst-core
+      // total work = max_tasks * (VRows + 64), preferring larger VRows on tie.
+      constexpr int64_t kMtpFrontendEquivRows = 64;
+      const int64_t cost128 = ceil_div(total_heads, cores) * (128 + kMtpFrontendEquivRows);
+      const int64_t cost64 = ceil_div(total_heads * 2, cores) * (64 + kMtpFrontendEquivRows);
+      const int64_t cost32 = ceil_div(total_heads * 4, cores) * (32 + kMtpFrontendEquivRows);
+      if (cost32 < cost64 && cost32 < cost128) {
+        v_rows = 32;
+      } else if (cost64 < cost128) {
+        v_rows = 64;
+      } else {
+        v_rows = 128;
+      }
+    } else {
+      // Plain S=1 decode is HBM-bound at medium/large B*H; prefer full-head
+      // VRows=128 whenever >= 2/3 cores are filled to eliminate duplicate
+      // conv/gate work and maximize 64 KB contiguous bursts.
+      if (total_heads * 3 >= static_cast<int64_t>(cores) * 2) {
+        v_rows = 128;
+      } else if (rows32 < rows64) {
+        v_rows = 32;
+      } else if (rows64 < rows128) {
+        v_rows = 64;
+      } else {
+        v_rows = 128;
+      }
+    }
+    const int64_t v_shards = kHeadDim / v_rows;
+    const int64_t total_tasks = total_heads * v_shards;
+    const int64_t max_tasks = ceil_div(total_tasks, cores);
+    if (total_tasks <= static_cast<int64_t>(cores)) {
+      blocks = static_cast<uint32_t>(total_tasks);
+    } else if (total_tasks % max_tasks == 0) {
+      // Tightened balanced core count (e.g., 64 tasks on 48c -> 32c x 2 tasks).
+      blocks = static_cast<uint32_t>(total_tasks / max_tasks);
+    } else {
+      blocks = cores;
+    }
+    const uint64_t key_offset =
+        (v_rows == 128) ? kOptV128Offset
+                        : ((v_rows == 64) ? kOptV64Offset : kOptV32Offset);
+    final_key = key + key_offset;
+  }
   auto* raw = context->GetRawTilingData();
   auto* workspace = context->GetWorkspaceSizes(1);
   if (!blocks || !raw || !raw->GetData() || raw->GetCapacity() < sizeof(t) ||
@@ -162,7 +261,7 @@ static ge::graphStatus mega_kda_decode_tiling(gert::TilingContext* context) {
   std::memcpy(raw->GetData(), &t, sizeof(t));
   raw->SetDataSize(sizeof(t));
   workspace[0] = 0;
-  context->SetTilingKey(key);
+  context->SetTilingKey(final_key);
   context->SetBlockDim(blocks);
   return ge::GRAPH_SUCCESS;
 }
