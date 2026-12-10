@@ -62,7 +62,11 @@ public:
                                 __gm__ uint8_t* final_out = nullptr);
     bool packedValue_=false;
     __aicore__ inline void SetPackedValue(bool v){ packedValue_=v; }
-    __aicore__ inline void SetBsndOutput(int32_t validRows) { bsndOutputRows_ = validRows; }
+    __aicore__ inline void SetBsndOutput(int32_t validRows, int32_t paddingRows)
+    {
+        bsndOutputRows_ = validRows;
+        bsndBatchRows_ = validRows + paddingRows;
+    }
     template<typename T>
     __aicore__ inline void linearTile(__cbuf__ T* dst,__gm__ T* src) {
         AscendC::GlobalTensor<T> gm;
@@ -92,7 +96,7 @@ private:
         const Address::PhyAddrForwardCube1Online<T_LEFT, T_RIGHT, T_OUTPUT> *src, int64_t src_len);
 
     __aicore__ __inline__ bool UseQueryStripes(int32_t ky) const {
-        return MIXED_QK && !IF_BF16 && compact_diagonal_ && B == 1 &&
+        return MIXED_QK && !IF_BF16 && compact_diagonal_ &&
                N == 3 && G == 1 && D == 128 && !qk_triangle && !sparseMode && ky == 2;
     }
 
@@ -141,6 +145,7 @@ private:
     __gm__ float *__restrict__ gm_O;
     __gm__ bfloat16_t *__restrict__ gm_final;
     int32_t bsndOutputRows_ = 0;
+    int32_t bsndBatchRows_ = 0;
     __aicore__ inline int32_t OutputSequenceRow(Addr_Matmul_Fp32 addr, int32_t rowOffset)
     {
         return (addr.out - gm_O) / 128 % S1 + rowOffset;
@@ -162,8 +167,10 @@ private:
                                  128, rows, 128, rows, flag, F322BF16, 0, false, true);
             return;
         }
-        const auto head = offset / (S1 * 128);
-        const auto row = offset / 128 - head * S1 + rowOffset;
+        const auto flatHead = offset / (S1 * 128);
+        const auto batch = flatHead < N ? 0 : flatHead / N;
+        const auto head = flatHead - batch * N;
+        const auto row = offset / 128 - flatHead * S1 + rowOffset;
         const auto available = bsndOutputRows_ - row;
         if (available > 0) {
             const int32_t valid = available < rows ? available : rows;
@@ -171,7 +178,7 @@ private:
                 set_flag(PIPE_M, PIPE_FIX, EVENT_ID7);
                 wait_flag(PIPE_M, PIPE_FIX, EVENT_ID7);
             }
-            copy_matrix_cc_to_gm(gm_final + (row * N + head) * 128, tile, 0,
+            copy_matrix_cc_to_gm(gm_final + ((batch * bsndBatchRows_ + row) * N + head) * 128, tile, 0,
                                  128, valid, N * 128, rows, flag, F322BF16, 0, false, true);
             if (flag == 0) {
                 set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
@@ -941,7 +948,7 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
     if constexpr (MIXED_QK) {
         // JoyAI SP16 uses one KV head per rank and 128-wide physical heads.
         // The dense mapper emits at most two sections of paired query tiles.
-        if (compact_diagonal_ && B == 1 && N == 3 && G == 1 && D == 128 &&
+        if (compact_diagonal_ && N == 3 && G == 1 && D == 128 &&
             !qk_triangle && !sparseMode && (count == 1 || count == 2) &&
             src[0].ky == 2 && (count == 1 || src[1].ky == 2)) {
             cube2_matmul_op<true>(src, count, 1, round);
@@ -961,7 +968,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
     uint64_t sync_config;
     is_syn = true;
     auto Z = address.get_total_rounds();
-    const int sampleAt = QueryBalance::SampleRound(paired_scores_, S1, S2, Z);
+    const int sampleAt = QueryBalance::SampleRound(paired_scores_, S1, S2, Z, B);
     const int decideAt=sampleAt+sampleAt/6;
     uint64_t startTime=AscendC::GetSystemCycle();
     if (compact_diagonal_) {
@@ -1029,7 +1036,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
             }
             if(roundId==decideAt){
               AscendC::CrossCoreWaitFlag(8);
-              QueryBalance::Distribute(table_, S1, address);
+              QueryBalance::Distribute(table_, S1, address, B);
               Z=address.get_total_rounds();
             }
 

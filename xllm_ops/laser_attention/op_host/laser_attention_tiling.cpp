@@ -315,7 +315,7 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
                       << " D=" << headDim << " excluded=" << tailMask << std::endl;
             return ge::GRAPH_FAILED;
         }
-        if (prepacked && (batchSize != 1 || headNum != 3 || kShape.GetDim(1) != 1 || qRows != kvRows)) {
+        if (prepacked && (headNum != 3 || kShape.GetDim(1) != 1 || qRows != kvRows)) {
             return ge::GRAPH_FAILED;
         }
         if (bsndOutput) {
@@ -325,9 +325,10 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
                 return ge::GRAPH_FAILED;
             }
             const auto &shape = output->GetStorageShape();
-            const auto validRows = qRows - tailMask + *padding;
-            const bool flat = shape.GetDimNum() == 1 && shape.GetDim(0) == validRows * headNum * headDim;
-            const bool bsnd = shape.GetDimNum() == 4 && shape.GetDim(0) == 1 &&
+            const int64_t validRows = qRows - tailMask + *padding;
+            const bool flat = shape.GetDimNum() == 1 &&
+                shape.GetDim(0) == qShape.GetDim(0) * validRows * qShape.GetDim(1) * headDim;
+            const bool bsnd = shape.GetDimNum() == 4 && shape.GetDim(0) == qShape.GetDim(0) &&
                 shape.GetDim(1) == validRows && shape.GetDim(2) == headNum && shape.GetDim(3) == headDim;
             if (!flat && !bsnd) {
                 std::cerr << "LaserAttention: invalid prepared BSND output descriptor; dims="

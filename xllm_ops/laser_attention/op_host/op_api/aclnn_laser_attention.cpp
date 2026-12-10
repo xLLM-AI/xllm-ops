@@ -34,9 +34,9 @@ bool CanPackValue(const aclTensor* q, const aclTensor* k, const aclTensor* v, in
     const auto& value = v->GetViewShape();
     return q->GetDataType() == op::DataType::DT_BF16 && k->GetDataType() == op::DataType::DT_BF16 &&
         v->GetDataType() == op::DataType::DT_FLOAT16 && heads == 3 &&
-        value.GetDimNum() == 4 && value.GetDim(0) == 1 && value.GetDim(1) == 1 &&
+        value.GetDimNum() == 4 && value.GetDim(0) > 0 && value.GetDim(1) == 1 &&
         value.GetDim(2) > 0 && value.GetDim(2) % kTileRows == 0 && value.GetDim(3) == kTileWidth &&
-        k->GetViewShape() == value && query.GetDimNum() == 4 && query.GetDim(0) == 1 &&
+        k->GetViewShape() == value && query.GetDimNum() == 4 && query.GetDim(0) == value.GetDim(0) &&
         query.GetDim(1) == heads && query.GetDim(2) == value.GetDim(2) && query.GetDim(3) == kTileWidth;
 }
 
@@ -100,10 +100,11 @@ aclnnStatus LaunchLaserAttention(const aclTensor* q, const aclTensor* k, const a
     auto internalLayout = layout;
     if (layout == "BNSD" && CanPackValue(q, k, v, heads) &&
         v->GetViewShape().GetDim(2) >= kAutoPackMinRows) {
+        const int64_t batch = v->GetViewShape().GetDim(0);
         const int64_t rows = v->GetViewShape().GetDim(2);
-        const int64_t from[] = {rows / 16, 16, 8, 16};
+        const int64_t from[] = {batch * (rows / 16), 16, 8, 16};
         const int64_t order[] = {0, 2, 1, 3};
-        const int64_t to[] = {1, 1, rows, kTileWidth};
+        const int64_t to[] = {batch, 1, rows, kTileWidth};
         const auto* lanes = Reshape(v, executor->AllocIntArray(from, 4), executor);
         if (lanes == nullptr) {
             return ACLNN_ERR_INNER_NULLPTR;

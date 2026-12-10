@@ -813,11 +813,13 @@ __aicore__ inline void VectorForward<INPUT_T,
 
     // 大循环
     const int total=address.get_total_round();
-    const int sampleAt = QueryBalance::SampleRound(paired_scores_, q_seq_len, k_seq_len, total);
+    const int sampleAt = QueryBalance::SampleRound(paired_scores_, q_seq_len, k_seq_len, total, batch_num);
     const int decideAt=sampleAt+sampleAt/6;
     for (int64_t times_sync_cube = 0; times_sync_cube < address.get_total_round(); times_sync_cube++) {
         wait_flag_dev(AIC2AIVFLAGID);
-        if(times_sync_cube+1==decideAt) QueryBalance::Distribute(table_, q_seq_len, address);
+        if (times_sync_cube + 1 == decideAt) {
+            QueryBalance::Distribute(table_, q_seq_len, address, batch_num);
+        }
         // 开始计算
         int32_t sectionLoopTimes = qk_triangle == 0 ? 1 : 2;
         __ubuf__ float *fp32_test = reinterpret_cast<__ubuf__ float *>((uintptr_t)192 * 1024 - 128 * 4);

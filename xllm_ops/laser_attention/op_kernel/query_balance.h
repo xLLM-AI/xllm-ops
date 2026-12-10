@@ -13,9 +13,14 @@ constexpr int cores = 24;
 constexpr int maxTransfer = 8;
 constexpr int lineWords = 32;
 
-__aicore__ inline int SampleRound(bool paired, int qRows, int kvRows, int rounds)
+__aicore__ inline int GroupCount(int batch, int qRows)
 {
-    const int minGroups = qRows / 256 * 3 / cores;
+    return qRows / 256 * 3 * batch;
+}
+
+__aicore__ inline int SampleRound(bool paired, int qRows, int kvRows, int rounds, int batch = 1)
+{
+    const int minGroups = GroupCount(batch, qRows) / cores;
     const bool square = qRows == kvRows;
     if (!paired || get_block_num() != cores || minGroups < (square ? 8 : 32) ||
         rounds < (square ? 32 : 1024) || rounds > 16000) {
@@ -40,9 +45,9 @@ __aicore__ inline void Flush(AscendC::GlobalTensor<uint32_t>& line)
 }
 
 template <typename Mapping>
-__aicore__ inline void Distribute(__gm__ uint32_t* table, int rows, Mapping& mapping)
+__aicore__ inline void Distribute(__gm__ uint32_t* table, int rows, Mapping& mapping, int batch = 1)
 {
-    const int groups = rows / 256 * 3;
+    const int groups = GroupCount(batch, rows);
     const int minGroups = groups / cores;
     // At the early sampling point, leave at least three quarters of each
     // original quota in place so all prefetched work keeps its owner.
