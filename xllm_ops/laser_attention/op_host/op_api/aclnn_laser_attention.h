@@ -10,7 +10,8 @@
 extern "C" {
 // BNSD_V16 takes FP16 V with each [16, 8, 16] block permuted to [8, 16, 16]
 // inside a BNSD-shaped buffer. Both packed layouts require aligned dense
-// B=1, Q heads=3, KV heads=1, D=128 and equal Q/KV storage lengths >= 32768.
+// B=1, Q heads=3, KV heads=1, D=128 and equal positive Q/KV storage
+// lengths aligned to 256 rows.
 // BNSD_V16_TO_BSND restores the scale of V prepared with a 1/256 factor. It writes a
 // contiguous [1, valid rows + nextTokens, 3, 128] result and zeros the final
 // nextTokens rows (0 to 15). preTokens specifies the input padding as in BNSD.

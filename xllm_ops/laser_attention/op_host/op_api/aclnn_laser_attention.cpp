@@ -24,7 +24,8 @@
 namespace {
 constexpr int64_t kTileRows = 256;
 constexpr int64_t kTileWidth = 128;
-constexpr int64_t kMinPackedRows = 32768;
+// Short BNSD inputs are cheaper to consume directly than to transpose first.
+constexpr int64_t kAutoPackMinRows = 8192;
 constexpr int64_t kNoTailMask = std::numeric_limits<int32_t>::max();
 
 bool CanPackValue(const aclTensor* q, const aclTensor* k, const aclTensor* v, int64_t heads)
@@ -34,7 +35,7 @@ bool CanPackValue(const aclTensor* q, const aclTensor* k, const aclTensor* v, in
     return q->GetDataType() == op::DataType::DT_BF16 && k->GetDataType() == op::DataType::DT_BF16 &&
         v->GetDataType() == op::DataType::DT_FLOAT16 && heads == 3 &&
         value.GetDimNum() == 4 && value.GetDim(0) == 1 && value.GetDim(1) == 1 &&
-        value.GetDim(2) >= kMinPackedRows && value.GetDim(2) % kTileRows == 0 && value.GetDim(3) == kTileWidth &&
+        value.GetDim(2) > 0 && value.GetDim(2) % kTileRows == 0 && value.GetDim(3) == kTileWidth &&
         k->GetViewShape() == value && query.GetDimNum() == 4 && query.GetDim(0) == 1 &&
         query.GetDim(1) == heads && query.GetDim(2) == value.GetDim(2) && query.GetDim(3) == kTileWidth;
 }
@@ -97,7 +98,8 @@ aclnnStatus LaunchLaserAttention(const aclTensor* q, const aclTensor* k, const a
     bool highPrecision, const aclTensor* stats, const aclTensor* result, aclOpExecutor* executor)
 {
     auto internalLayout = layout;
-    if (layout == "BNSD" && CanPackValue(q, k, v, heads)) {
+    if (layout == "BNSD" && CanPackValue(q, k, v, heads) &&
+        v->GetViewShape().GetDim(2) >= kAutoPackMinRows) {
         const int64_t rows = v->GetViewShape().GetDim(2);
         const int64_t from[] = {rows / 16, 16, 8, 16};
         const int64_t order[] = {0, 2, 1, 3};

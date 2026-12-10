@@ -315,11 +315,7 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
                       << " D=" << headDim << " excluded=" << tailMask << std::endl;
             return ge::GRAPH_FAILED;
         }
-        constexpr int32_t minCompactRows = 32768;
-        // The mixed kernels address query and key tiles independently. Long
-        // dense MHA and rectangular GQA can use the same packed diagonals.
-        const bool compact = qRows >= minCompactRows && kvRows >= minCompactRows;
-        if (prepacked && (!compact || batchSize != 1 || headNum != 3 || kShape.GetDim(1) != 1 || qRows != kvRows)) {
+        if (prepacked && (batchSize != 1 || headNum != 3 || kShape.GetDim(1) != 1 || qRows != kvRows)) {
             return ge::GRAPH_FAILED;
         }
         if (bsndOutput) {
@@ -342,7 +338,7 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
             tiling.tilingData.set_sendPaddingRows(*padding);
             tiling.tilingData.set_compactMode(3);
         } else {
-            tiling.tilingData.set_compactMode(prepacked ? 2 : compact);
+            tiling.tilingData.set_compactMode(prepacked ? 2 : 1);
         }
         // The mixed kernel stores PV accumulation in FP32 outside of its BF16 output.
         workspaces[0] += batchSize * headNum * qRows * headDim * sizeof(float);

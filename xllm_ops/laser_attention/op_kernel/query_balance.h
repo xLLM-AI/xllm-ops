@@ -13,11 +13,12 @@ constexpr int cores = 24;
 constexpr int maxTransfer = 8;
 constexpr int lineWords = 32;
 
-__aicore__ inline int SampleRound(bool paired, int rows, int rounds)
+__aicore__ inline int SampleRound(bool paired, int qRows, int kvRows, int rounds)
 {
-    const int minGroups = rows / 256 * 3 / cores;
-    if (!paired || get_block_num() != cores || minGroups < 32 ||
-        rounds < 1024 || rounds > 16000) {
+    const int minGroups = qRows / 256 * 3 / cores;
+    const bool square = qRows == kvRows;
+    if (!paired || get_block_num() != cores || minGroups < (square ? 8 : 32) ||
+        rounds < (square ? 32 : 1024) || rounds > 16000) {
         return 0;
     }
     // Sample later when there are enough unstarted groups to transfer.
@@ -42,6 +43,10 @@ template <typename Mapping>
 __aicore__ inline void Distribute(__gm__ uint32_t* table, int rows, Mapping& mapping)
 {
     const int groups = rows / 256 * 3;
+    const int minGroups = groups / cores;
+    // At the early sampling point, leave at least three quarters of each
+    // original quota in place so all prefetched work keeps its owner.
+    const int transferLimit = minGroups < 4 * maxTransfer ? minGroups / 4 : maxTransfer;
     uint64_t cost[cores];
     int assigned[cores], quota[cores];
     for (int i = 0; i < cores; ++i) {
@@ -56,11 +61,11 @@ __aicore__ inline void Distribute(__gm__ uint32_t* table, int rows, Mapping& map
         uint64_t latest = 0, earliest = ~0ULL;
         for (int i = 0; i < cores; ++i) {
             uint64_t finish = cost[i] * quota[i];
-            if (assigned[i] - quota[i] < maxTransfer && finish > latest) {
+            if (assigned[i] - quota[i] < transferLimit && finish > latest) {
                 latest = finish;
                 donor = i;
             }
-            if (quota[i] - assigned[i] < maxTransfer && finish + cost[i] < earliest) {
+            if (quota[i] - assigned[i] < transferLimit && finish + cost[i] < earliest) {
                 earliest = finish + cost[i];
                 receiver = i;
             }

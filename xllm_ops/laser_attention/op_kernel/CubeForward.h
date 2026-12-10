@@ -961,7 +961,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
     uint64_t sync_config;
     is_syn = true;
     auto Z = address.get_total_rounds();
-    const int sampleAt = QueryBalance::SampleRound(paired_scores_, S1, Z);
+    const int sampleAt = QueryBalance::SampleRound(paired_scores_, S1, S2, Z);
     const int decideAt=sampleAt+sampleAt/6;
     uint64_t startTime=AscendC::GetSystemCycle();
     if (compact_diagonal_) {

@@ -158,7 +158,7 @@ namespace Address {
         uint32_t groups_=0,firstStop_=0,rounds_=0,extra_=0;
         uint32_t starts_[8],limits_[8],partners_[8],startRounds_[8];
         __aicore__ inline int Rebalance(int id,int* assigned,int* quota) {
-            if (!IsEnabled() || rowStride_!=48 || groups_<768) return 0;
+            if (!IsEnabled() || rowStride_!=48 || groups_<192) return 0;
             int gap=quota[id]-assigned[id];
             if (gap<0) columnLimit_=quota[id]*keyTiles_;
             firstStop_=(columnLimit_+columnsPerRound_-1)/columnsPerRound_;
