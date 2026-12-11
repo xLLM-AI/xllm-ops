@@ -132,7 +132,7 @@ static ge::graphStatus mega_kda_prefill_tiling(gert::TilingContext* context) {
   std::memcpy(raw->GetData(), &t, sizeof(t));
   raw->SetDataSize(sizeof(t));
   const int64_t chunk_size = chunk_size_for_soc(is_a5);
-  workspace[0] = Workspace(t, chunk_size).bytes + platform.GetLibApiWorkSpaceSize();
+  workspace[0] = Workspace(t, chunk_size, is_a5).bytes + platform.GetLibApiWorkSpaceSize();
   context->SetTilingKey(is_a5 ? 1 : 2);
   context->SetBlockDim(t.blocks);
   return ge::GRAPH_SUCCESS;
