@@ -1,0 +1,84 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#pragma once
+#include "kernel_operator.h"
+
+// Compact dense attention assigns 256-query groups cyclically. Estimate each
+// core's cost per group from equal initial work, then redistribute whole tail
+// groups without changing the per-query order of reductions.
+namespace QueryBalance {
+constexpr int cores = 24;
+constexpr int maxTransfer = 8;
+constexpr int lineWords = 32;
+
+__aicore__ inline int GroupCount(int batch, int qRows)
+{
+    return qRows / 256 * 3 * batch;
+}
+
+__aicore__ inline int SampleRound(bool paired, int qRows, int kvRows, int rounds, int batch = 1)
+{
+    const int minGroups = GroupCount(batch, qRows) / cores;
+    const bool square = qRows == kvRows;
+    if (!paired || get_block_num() != cores || minGroups < (square ? 8 : 32) ||
+        rounds < (square ? 32 : 1024) || rounds > 16000) {
+        return 0;
+    }
+    // Sample later when there are enough unstarted groups to transfer.
+    return minGroups >= 50 ? rounds * 7 / 10 : rounds / 2;
+}
+
+__aicore__ inline __gm__ uint32_t* Mailbox(__gm__ float* sums)
+{
+    // Per-core scratch has two banks of eight 256x128 sections. Compact
+    // dense mapping uses at most two sections per bank. Reserve 3 KiB
+    // in the last unused section of core zero for one cache line per core.
+    return reinterpret_cast<__gm__ uint32_t*>(sums) + 15 * 256 * 128;
+}
+
+__aicore__ inline void Flush(AscendC::GlobalTensor<uint32_t>& line)
+{
+    AscendC::DataCacheCleanAndInvalid<uint32_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
+        AscendC::DcciDst::CACHELINE_OUT>(line);
+}
+
+template <typename Mapping>
+__aicore__ inline void Distribute(__gm__ uint32_t* table, int rows, Mapping& mapping, int batch = 1)
+{
+    const int groups = GroupCount(batch, rows);
+    const int minGroups = groups / cores;
+    // At the early sampling point, leave at least three quarters of each
+    // original quota in place so all prefetched work keeps its owner.
+    const int transferLimit = minGroups < 4 * maxTransfer ? minGroups / 4 : maxTransfer;
+    uint64_t cost[cores];
+    int assigned[cores], quota[cores];
+    for (int i = 0; i < cores; ++i) {
+        AscendC::GlobalTensor<uint32_t> line;
+        line.SetGlobalBuffer(table + lineWords * i, lineWords);
+        Flush(line);
+        cost[i] = line.GetValue(0);
+        assigned[i] = quota[i] = groups / cores + (i < groups % cores);
+    }
+    for (int step = 0; step < cores * maxTransfer; ++step) {
+        int donor = -1, receiver = -1;
+        uint64_t latest = 0, earliest = ~0ULL;
+        for (int i = 0; i < cores; ++i) {
+            uint64_t finish = cost[i] * quota[i];
+            if (assigned[i] - quota[i] < transferLimit && finish > latest) {
+                latest = finish;
+                donor = i;
+            }
+            if (quota[i] - assigned[i] < transferLimit && finish + cost[i] < earliest) {
+                earliest = finish + cost[i];
+                receiver = i;
+            }
+        }
+        if (latest <= earliest || donor < 0 || receiver < 0) break;
+        --quota[donor];
+        ++quota[receiver];
+    }
+    mapping.Rebalance(get_block_idx(), assigned, quota);
+}
+}

@@ -46,6 +46,7 @@ TILING_DATA_FIELD_DEF(int32_t, maskSeqLength);   // 预留
 TILING_DATA_FIELD_DEF(float, scale);             // 预留
 TILING_DATA_FIELD_DEF(float, keep_prob);         // 预留
 TILING_DATA_FIELD_DEF(int32_t, pre_tokens);      // 预留
+TILING_DATA_FIELD_DEF(int32_t, sendPaddingRows);
 TILING_DATA_FIELD_DEF(int32_t, compactMode);     // Reuse the reserved tiling slot.
 
 TILING_DATA_FIELD_DEF(bool, isTriangle);        // 是否倒三角

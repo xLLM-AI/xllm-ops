@@ -17,6 +17,7 @@
 #include "laser_attention_tiling.h"
 
 #include <cstring>
+#include <limits>
 
 #include <string>
 #include <cinttypes>
@@ -162,12 +163,14 @@ ge::graphStatus LaserAttentionTiling::Tiling4LaserAttention(gert::TilingContext*
     const auto pre_tokens = context->GetAttrs()->GetAttrPointer<int32_t>(4);
     const auto isHighPrecision = context->GetAttrs()->GetAttrPointer<bool>(6);
     if (pScale == nullptr || pHeadNum == nullptr || pre_tokens == nullptr || isHighPrecision == nullptr) {
+        std::cerr << "LaserAttention: missing required tiling attributes" << std::endl;
         return ge::GRAPH_FAILED;
     }
 
     const auto qkvShape = queryShape->GetStorageShape(); // [batchSize, headNum, seqSize, headDim]
     if (qkvShape.GetDimNum() != 4 || keyShape->GetStorageShape().GetDimNum() != 4 ||
         valueShape->GetStorageShape().GetDimNum() != 4) {
+        std::cerr << "LaserAttention: Q, K and V storage must be BNSD" << std::endl;
         return ge::GRAPH_FAILED;
     }
     int32_t batchSize = qkvShape.GetDim(0);
@@ -238,11 +241,8 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
     }
     const auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfo);
     const auto aicNum = ascendcPlatform.GetCoreNumAic();
-    if (aicNum == 25) {    // 25 is aicNum
-        context->SetBlockDim(24);    // 24 is blockdim
-    } else {
-        context->SetBlockDim(aicNum);
-    }
+    const auto launchCoreCount = aicNum == 25 ? 24 : aicNum;
+    context->SetBlockDim(launchCoreCount);
     auto workspaces = context->GetWorkspaceSizes(1);
     if (workspaces == nullptr) {
         return ge::GRAPH_FAILED;
@@ -276,6 +276,7 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
                     rowSumSize + workspaceSize;
 
     tiling.tilingData.set_compactMode(0);
+    tiling.tilingData.set_sendPaddingRows(0);
     if (mixed) {
         const auto &qShape = context->GetInputShape(0)->GetStorageShape();
         const auto &kShape = context->GetInputShape(1)->GetStorageShape();
@@ -285,31 +286,61 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
         const int32_t kvRows = tiling.tilingData.get_kSeqLength();
         const int32_t headDim = tiling.tilingData.get_headDim();
         const int32_t tailMask = tiling.tilingData.get_windowLen();
+        const bool bsndOutput = layout != nullptr && !std::strcmp(layout, "BNSD_V16_TO_BSND");
+        const bool prepacked = bsndOutput || (layout != nullptr && !std::strcmp(layout, "BNSD_V16"));
         const auto keepProb = context->GetAttrs()->GetAttrPointer<float>(3);
         constexpr int32_t rowAlignment = 256;
-        constexpr int32_t maxMixedRows = 147456;
-        // Only the ascend910_93 op configuration registers mixed inputs.
-        // ACLNN can report a compatibility enum for 910_9382 in CANN 9.1.
-        if (groupNum != 24 || key->GetDataType() != ge::DT_BF16 || layout == nullptr ||
-            std::strcmp(layout, "BNSD") != 0 ||
+        constexpr auto maxTilingDim = std::numeric_limits<int32_t>::max();
+        // The A3 op registration selects the mixed signature. The workspace
+        // and both kernels must agree on the number of launched cores.
+        if (groupNum == 0 || groupNum != launchCoreCount ||
+            key->GetDataType() != ge::DT_BF16 || layout == nullptr ||
+            (std::strcmp(layout, "BNSD") != 0 && !prepacked) ||
             keepProb == nullptr || *keepProb != 1.0f ||
             context->GetOptionalInputShape(3) != nullptr ||
             context->GetOptionalInputShape(4) != nullptr ||
             context->GetOptionalInputShape(5) != nullptr ||
-            batchSize != 1 || kShape.GetDim(0) != 1 || vShape.GetDim(0) != 1 ||
+            qShape.GetDim(0) <= 0 || qShape.GetDim(0) > maxTilingDim ||
+            kShape.GetDim(0) != qShape.GetDim(0) || vShape.GetDim(0) != qShape.GetDim(0) ||
             qShape.GetDim(1) != headNum || kShape.GetDim(1) != vShape.GetDim(1) ||
-            headDim != 128 || kShape.GetDim(3) != headDim || vShape.GetDim(3) != headDim ||
-            qShape.GetDim(2) <= 0 || qShape.GetDim(2) > maxMixedRows ||
-            kShape.GetDim(2) <= 0 || kShape.GetDim(2) > maxMixedRows ||
+            qShape.GetDim(3) != 128 || kShape.GetDim(3) != headDim || vShape.GetDim(3) != headDim ||
+            qShape.GetDim(2) <= 0 || qShape.GetDim(2) > maxTilingDim ||
+            kShape.GetDim(2) <= 0 || kShape.GetDim(2) > maxTilingDim ||
             vShape.GetDim(2) != kShape.GetDim(2) ||
             qRows % rowAlignment != 0 || kvRows % rowAlignment != 0 ||
+            headNum > maxTilingDim / batchSize / qRows ||
             tailMask < 0 || tailMask >= rowAlignment) {
+            std::cerr << "LaserAttention: invalid mixed BNSD tiling, batch=" << batchSize
+                      << " heads=" << headNum << " Q=" << qRows << " KV=" << kvRows
+                      << " D=" << headDim << " excluded=" << tailMask << std::endl;
             return ge::GRAPH_FAILED;
         }
-        constexpr int32_t minCompactRows = 32768;
-        const bool compact = headNum == 3 && kShape.GetDim(1) == 1 &&
-            qRows == kvRows && qRows >= minCompactRows;
-        tiling.tilingData.set_compactMode(compact);
+        if (prepacked && (headNum != 3 || kShape.GetDim(1) != 1 || qRows != kvRows)) {
+            return ge::GRAPH_FAILED;
+        }
+        if (bsndOutput) {
+            const auto padding = context->GetAttrs()->GetAttrPointer<int32_t>(5);
+            const auto output = context->GetOutputShape(1);
+            if (output == nullptr || padding == nullptr || *padding < 0 || *padding > 15) {
+                return ge::GRAPH_FAILED;
+            }
+            const auto &shape = output->GetStorageShape();
+            const int64_t validRows = qRows - tailMask + *padding;
+            const bool flat = shape.GetDimNum() == 1 &&
+                shape.GetDim(0) == qShape.GetDim(0) * validRows * qShape.GetDim(1) * headDim;
+            const bool bsnd = shape.GetDimNum() == 4 && shape.GetDim(0) == qShape.GetDim(0) &&
+                shape.GetDim(1) == validRows && shape.GetDim(2) == headNum && shape.GetDim(3) == headDim;
+            if (!flat && !bsnd) {
+                std::cerr << "LaserAttention: invalid prepared BSND output descriptor; dims="
+                          << shape.GetDimNum() << ", Q=" << qRows << ", tail=" << tailMask
+                          << ", padding=" << *padding << std::endl;
+                return ge::GRAPH_FAILED;
+            }
+            tiling.tilingData.set_sendPaddingRows(*padding);
+            tiling.tilingData.set_compactMode(3);
+        } else {
+            tiling.tilingData.set_compactMode(prepacked ? 2 : 1);
+        }
         // The mixed kernel stores PV accumulation in FP32 outside of its BF16 output.
         workspaces[0] += batchSize * headNum * qRows * headDim * sizeof(float);
         context->SetTilingKey(2);
