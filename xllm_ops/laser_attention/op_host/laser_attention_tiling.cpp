@@ -52,6 +52,10 @@ inline __attribute__((always_inline)) int32_t Align(int32_t num, int32_t alignNu
 }
 
 namespace optiling {
+// Defined in arch35/laser_attention_tiling_arch35.cpp (Ascend950 native CV
+// tiling), routed to from LaserAttentionTilingFunc by the runtime SoC.
+ge::graphStatus TilingLaserAttentionAscend950(gert::TilingContext* context);
+
 class LaserAttentionTiling {
 public:
     LaserAttentionTilingData tilingData;
@@ -224,6 +228,15 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
 {
     if (context == nullptr) {
         return ge::GRAPH_FAILED;
+    }
+    // Runtime SoC routing: Ascend950 goes to the arch35 native CV tiling;
+    // every other SoC keeps the A2/A3 path byte-identical.
+    const auto platformInfoForSoc = context->GetPlatformInfo();
+    if (platformInfoForSoc != nullptr) {
+        const auto socPlatform = platform_ascendc::PlatformAscendC(platformInfoForSoc);
+        if (socPlatform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950) {
+            return TilingLaserAttentionAscend950(context);
+        }
     }
     LaserAttentionTiling tiling;
     if (tiling.Tiling4LaserAttention(context) != ge::GRAPH_SUCCESS ||
