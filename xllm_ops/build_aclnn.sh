@@ -265,6 +265,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "dequant_situ_quant"
         "replace_token"
         "mtp_prepare_next_draft"
+        "rejection_sample"
         "dsa_kv_offloading_plan_nope"
         "dsa_kv_offloading_plan_rope"
         "dsa_kv_offloading_serve_nope"
