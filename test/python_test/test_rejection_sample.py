@@ -14,6 +14,8 @@
 # limitations under the License.
 # ==============================================================================
 
+import math
+
 import pytest
 import torch
 
@@ -33,6 +35,46 @@ def _sample_from_probabilities(probabilities, uniform):
     threshold = float(uniform) * float(cumulative[-1])
     token = torch.searchsorted(cumulative, threshold, right=False)
     return min(int(token), probabilities.numel() - 1)
+
+
+def _make_cdf_logits(vocab, distribution):
+    indices = torch.arange(vocab, dtype=torch.float32)
+    dense = (-0.01 * indices + 2.0 * torch.sin(0.31 * indices)
+             + 0.7 * torch.cos(0.07 * indices))
+    if distribution == "dense":
+        return dense, vocab
+    if distribution == "truncated64":
+        return dense.masked_fill(indices >= 64, -math.inf), 64
+    raise ValueError(f"unsupported distribution: {distribution}")
+
+
+def _collect_first_tokens(logits, dtype, width, trials, chunk_size, seed):
+    torch.npu.manual_seed(seed)
+    single = logits.to(dtype).npu()
+    vocab = single.numel()
+    tokens = []
+    for start in range(0, trials, chunk_size):
+        count = min(chunk_size, trials - start)
+        target = single.view(1, 1, vocab).expand(count, width, vocab)
+        draft_ids = torch.zeros(
+            (count, width - 1), dtype=torch.int64, device="npu")
+        uniforms = torch.rand(
+            (count, width), dtype=torch.float32, device="npu")
+        output = custom_ops.rejection_sample_npu(
+            target, draft_ids, None, uniforms, None)
+        torch.npu.synchronize()
+        tokens.append(output[:, 0].cpu())
+    return torch.cat(tokens)
+
+
+def _compute_cdf_error(tokens, logits, dtype, support):
+    expected = torch.softmax(
+        logits.to(dtype).to(torch.float64), dim=0)[:support]
+    counts = torch.bincount(
+        tokens.to(torch.int64), minlength=support)[:support].to(torch.float64)
+    empirical_cdf = counts.cumsum(0) / tokens.numel()
+    expected_cdf = expected.cumsum(0)
+    return float((empirical_cdf - expected_cdf).abs().max())
 
 
 def _rejection_sample_reference(target_logits,
@@ -180,3 +222,46 @@ def test_rejection_sample_probabilistic_residual(dtype):
         draft_logits=draft_logits,
         uniforms=uniforms,
     )
+
+
+CDF_CASES = [
+    (torch.bfloat16, "dense", 1, 257, 262144, 8192, 0.0065),
+    (torch.bfloat16, "dense", 3, 257, 262144, 8192, 0.0065),
+    (torch.bfloat16, "dense", 15, 257, 262144, 8192, 0.0065),
+    (torch.bfloat16, "truncated64", 1, 257, 262144, 8192, 0.0065),
+    (torch.bfloat16, "truncated64", 3, 257, 262144, 8192, 0.0065),
+    (torch.bfloat16, "truncated64", 15, 257, 262144, 8192, 0.0065),
+    (torch.float16, "dense", 1, 257, 262144, 8192, 0.0065),
+    (torch.float16, "dense", 3, 257, 262144, 8192, 0.0065),
+    (torch.float16, "dense", 15, 257, 262144, 8192, 0.0065),
+    (torch.float16, "truncated64", 1, 257, 262144, 8192, 0.0065),
+    (torch.float16, "truncated64", 3, 257, 262144, 8192, 0.0065),
+    (torch.float16, "truncated64", 15, 257, 262144, 8192, 0.0065),
+    (torch.bfloat16, "truncated64", 3, 248320, 32768, 512, 0.02),
+    (torch.float16, "truncated64", 3, 248320, 32768, 512, 0.02),
+]
+
+
+@pytest.mark.parametrize(
+    "dtype,distribution,k,vocab,trials,chunk_size,threshold",
+    CDF_CASES,
+)
+def test_rejection_sample_matches_cpu_fp64_cdf(
+        dtype, distribution, k, vocab, trials, chunk_size, threshold):
+    logits, support = _make_cdf_logits(vocab, distribution)
+    tokens = _collect_first_tokens(
+        logits,
+        dtype,
+        width=k + 1,
+        trials=trials,
+        chunk_size=chunk_size,
+        seed=20261214,
+    )
+    max_error = _compute_cdf_error(tokens, logits, dtype, support)
+
+    assert bool(tokens.lt(support).all()), (
+        f"out-of-support token for {distribution=}, {dtype=}")
+    assert max_error <= threshold, (
+        f"{distribution=} {dtype=} {k=} {vocab=} {trials=}: "
+        f"max CDF error {max_error} > {threshold}")
+    torch.npu.empty_cache()

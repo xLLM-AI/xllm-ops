@@ -69,7 +69,8 @@ bash build.sh --pkg --ops=rejection_sample --soc=ascend910_93 -j8
 
 The Python test checks greedy verification, mixed random/greedy masks,
 point-mass proposals and probabilistic residual sampling against a CPU
-reference.
+reference. It also compares the random sampling marginal distribution with a
+CPU FP64 CDF across BF16/FP16, `K = 1/3/15`, and `V = 257/248320`.
 
 ```bash
 cd test/python_test
