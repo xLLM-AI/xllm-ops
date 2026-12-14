@@ -61,6 +61,7 @@ class EcrRoutingNormalizeCompact : public OpDef {
         .ExtendCfgInfo("coreType.value", "AiCore")
         .ExtendCfgInfo("opFile.value", "ecr_routing_normalize_compact");
     this->AICore().AddConfig("ascend950", aicoreConfig);
+    this->AICore().AddConfig("ascend910_93", aicoreConfig);
   }
 };
 OP_ADD(EcrRoutingNormalizeCompact);

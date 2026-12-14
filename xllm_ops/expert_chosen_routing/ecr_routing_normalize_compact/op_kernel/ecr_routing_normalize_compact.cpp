@@ -1,5 +1,8 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
 
+// A5/950 (arch35) keeps the RegBase implementation; A2/A3 (arch22) uses the
+// classic AscendC vector API implementation.
+#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
 #include "ecr_routing_normalize_compact_vf.h"
 
 namespace {
@@ -72,3 +75,7 @@ extern "C" __global__ __aicore__ void ecr_routing_normalize_compact(
   (void)workspace;
   OutputCompact(prob, tau_val, tau_idx, sums, cnts, ids, weights, t);
 }
+
+#else
+#include "ecr_routing_normalize_compact_arch22_impl.h"
+#endif

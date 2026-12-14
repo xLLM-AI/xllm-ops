@@ -1,5 +1,8 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
 
+// A5/950 (arch35) keeps the RegBase implementation; A2/A3 (arch22) uses the
+// classic AscendC vector API implementation.
+#if defined(__CCE_AICORE__) && __CCE_AICORE__ == 310
 #include "ecr_expert_selection_threshold_vf.h"
 
 namespace {
@@ -306,3 +309,7 @@ extern "C" __global__ __aicore__ void ecr_expert_selection_threshold(
   (void)workspace;
   ThresholdImpl(prob, tau_val, tau_idx, n_gt, t);
 }
+
+#else
+#include "ecr_expert_selection_threshold_arch22_impl.h"
+#endif
