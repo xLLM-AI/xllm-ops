@@ -13,14 +13,14 @@ constexpr int cores = 24;
 constexpr int maxTransfer = 8;
 constexpr int lineWords = 32;
 
-__aicore__ inline int GroupCount(int batch, int qRows)
+__aicore__ inline int GroupCount(int batch, int queryHeads, int qRows)
 {
-    return qRows / 256 * 3 * batch;
+    return qRows / 256 * queryHeads * batch;
 }
 
-__aicore__ inline int SampleRound(bool paired, int qRows, int kvRows, int rounds, int batch = 1)
+__aicore__ inline int SampleRound(bool paired, int qRows, int kvRows, int rounds, int batch, int queryHeads)
 {
-    const int minGroups = GroupCount(batch, qRows) / cores;
+    const int minGroups = GroupCount(batch, queryHeads, qRows) / cores;
     const bool square = qRows == kvRows;
     if (!paired || get_block_num() != cores || minGroups < (square ? 8 : 32) ||
         rounds < (square ? 32 : 1024) || rounds > 16000) {
@@ -45,9 +45,9 @@ __aicore__ inline void Flush(AscendC::GlobalTensor<uint32_t>& line)
 }
 
 template <typename Mapping>
-__aicore__ inline void Distribute(__gm__ uint32_t* table, int rows, Mapping& mapping, int batch = 1)
+__aicore__ inline void Distribute(__gm__ uint32_t* table, int rows, Mapping& mapping, int batch, int queryHeads)
 {
-    const int groups = GroupCount(batch, rows);
+    const int groups = GroupCount(batch, queryHeads, rows);
     const int minGroups = groups / cores;
     // At the early sampling point, leave at least three quarters of each
     // original quota in place so all prefetched work keeps its owner.

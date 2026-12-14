@@ -70,6 +70,7 @@ extern "C" __global__ __aicore__ void laser_attention(
         return;
     }
     auto compact = tiling_data->compactMode != 0;
+    const bool pairedScores = g == 3 && d == 128 && s1 % 256 == 0 && !qkTriangle && !sparseMode;
     gm_attention_out = reinterpret_cast<__gm__ float *>(
         score_gm + static_cast<int64_t>(aicNum) * 128 * 128 * 32 * 2 * sizeof(float));
 
@@ -78,8 +79,7 @@ extern "C" __global__ __aicore__ void laser_attention(
     op.Init(q_gm, k_gm, v_gm, score_gm, score_gm, gm_attention_out, gm_rowsum_diag, gm_rowmax_diag, softmax_log_max_sum,
         y, f, b, n, s1, s2, d, g, qkTriangle, sparseMode, windowLen, attention_out_gm);
     if (compact) {
-        op.EnableCompactDiagonal(n == 3 && g == 3 && d == 128 &&
-                                 s1 % 256 == 0 && !qkTriangle && !sparseMode);
+        op.EnableCompactDiagonal(pairedScores);
     }
     op.SetPackedValue(tiling_data->compactMode >= 2);
     if (tiling_data->compactMode == 3) {
@@ -92,8 +92,7 @@ extern "C" __global__ __aicore__ void laser_attention(
         gm_rowmax_diag, s1, s2, n, b, y, qkTriangle, 0, maskSeqLength, scale, windowLen, true);
     op.SetHighPrecision(true);
     if (compact) {
-        op.EnableCompactDiagonal(n == 3 && g == 3 && d == 128 &&
-                                 s1 % 256 == 0 && !qkTriangle && !sparseMode);
+        op.EnableCompactDiagonal(pairedScores);
     }
     if (tiling_data->compactMode == 3) {
         op.SetBsndOutput();

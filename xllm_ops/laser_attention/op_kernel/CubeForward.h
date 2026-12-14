@@ -946,9 +946,8 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
     int64_t count = 0;
     address.addrMapping_cube2(gm_P, gm_V, gm_O, src, count, round);
     if constexpr (MIXED_QK) {
-        // JoyAI SP16 uses one KV head per rank and 128-wide physical heads.
         // The dense mapper emits at most two sections of paired query tiles.
-        if (compact_diagonal_ && N == 3 && G == 1 && D == 128 &&
+        if (compact_diagonal_ && (paired_scores_ || (N == 3 && G == 1)) && D == 128 &&
             !qk_triangle && !sparseMode && (count == 1 || count == 2) &&
             src[0].ky == 2 && (count == 1 || src[1].ky == 2)) {
             cube2_matmul_op<true>(src, count, 1, round);
@@ -968,7 +967,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
     uint64_t sync_config;
     is_syn = true;
     auto Z = address.get_total_rounds();
-    const int sampleAt = QueryBalance::SampleRound(paired_scores_, S1, S2, Z, B);
+    const int sampleAt = QueryBalance::SampleRound(paired_scores_, S1, S2, Z, B, N);
     const int decideAt=sampleAt+sampleAt/6;
     uint64_t startTime=AscendC::GetSystemCycle();
     if (compact_diagonal_) {
@@ -1036,7 +1035,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
             }
             if(roundId==decideAt){
               AscendC::CrossCoreWaitFlag(8);
-              QueryBalance::Distribute(table_, S1, address, B);
+              QueryBalance::Distribute(table_, S1, address, B, N);
               Z=address.get_total_rounds();
             }
 
