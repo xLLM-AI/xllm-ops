@@ -174,6 +174,22 @@ def test_rejection_sample_greedy():
     _run_and_check(target_logits, draft_ids, expected)
 
 
+def test_rejection_sample_greedy_mask_without_uniforms():
+    target_logits = torch.tensor(
+        [
+            [[0.0, 5.0, 0.0], [0.0, 0.0, 5.0], [0.0, 5.0, 0.0]],
+            [[0.0, 0.0, 5.0], [0.0, 5.0, 0.0], [5.0, 0.0, 0.0]],
+        ],
+        dtype=torch.float32,
+    )
+    draft_ids = torch.tensor([[1, 0], [0, 1]], dtype=torch.int64)
+    do_sample = torch.zeros((2,), dtype=torch.bool)
+    expected = _rejection_sample_reference(
+        target_logits, draft_ids, do_sample=do_sample)
+    _run_and_check(
+        target_logits, draft_ids, expected, do_sample=do_sample)
+
+
 def test_rejection_sample_random_point_mass_and_mixed_mask():
     target_logits = torch.tensor(
         [

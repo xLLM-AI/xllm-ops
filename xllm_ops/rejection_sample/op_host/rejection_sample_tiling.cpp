@@ -37,7 +37,7 @@ ge::graphStatus tile(gert::TilingContext* context) {
                  context->GetOptionalInputDesc(2)->GetDataType() !=
                      context->GetRequiredInputDesc(0)->GetDataType())) ||
       (uniforms && !matches(uniforms, {batch, width})) ||
-      (mask && (!uniforms || !matches(mask, {batch})))) {
+      (mask && !matches(mask, {batch}))) {
     return ge::GRAPH_FAILED;
   }
   const uint32_t cores =

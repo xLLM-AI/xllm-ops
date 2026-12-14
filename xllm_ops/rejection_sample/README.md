@@ -34,6 +34,8 @@ rejection_sample/
 
 - Greedy verification is used when `uniforms` is absent or the corresponding
   `do_sample` entry is false.
+- `do_sample` may be supplied without `uniforms`; all rows then use greedy
+  verification.
 - For a point-mass draft, the kernel samples from the target distribution and
   accepts when the sampled token equals the proposed token.
 - For a probabilistic draft, the kernel accepts with probability
