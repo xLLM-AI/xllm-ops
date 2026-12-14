@@ -4,7 +4,7 @@
 
 #include "kernel_operator.h"
 
-namespace {
+namespace ecr_expert_selection_threshold_impl {
 
 constexpr uint32_t kVlF32 = 64;
 constexpr uint32_t kCountChunk = 4096;
@@ -332,17 +332,4 @@ __aicore__ inline void ThresholdImpl(GM_ADDR prob,
   }
 }
 
-}  // namespace
-
-extern "C" __global__ __aicore__ void ecr_expert_selection_threshold(
-    GM_ADDR prob,
-    GM_ADDR tau_val,
-    GM_ADDR tau_idx,
-    GM_ADDR n_gt,
-    GM_ADDR workspace,
-    GM_ADDR tiling) {
-  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-  GET_TILING_DATA(t, tiling);
-  (void)workspace;
-  ThresholdImpl(prob, tau_val, tau_idx, n_gt, t);
-}
+}  // namespace ecr_expert_selection_threshold_impl

@@ -4,7 +4,7 @@
 
 #include "kernel_operator.h"
 
-namespace {
+namespace ecr_routing_normalize_compact_impl {
 
 constexpr uint32_t kVlF32 = 64;
 constexpr uint32_t kChunk = 2048;
@@ -225,20 +225,4 @@ __aicore__ inline void OutputCompact(GM_ADDR prob_gm,
   }
 }
 
-}  // namespace
-
-extern "C" __global__ __aicore__ void ecr_routing_normalize_compact(
-    GM_ADDR prob,
-    GM_ADDR tau_val,
-    GM_ADDR tau_idx,
-    GM_ADDR sums,
-    GM_ADDR cnts,
-    GM_ADDR ids,
-    GM_ADDR weights,
-    GM_ADDR workspace,
-    GM_ADDR tiling) {
-  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-  GET_TILING_DATA(t, tiling);
-  (void)workspace;
-  OutputCompact(prob, tau_val, tau_idx, sums, cnts, ids, weights, t);
-}
+}  // namespace ecr_routing_normalize_compact_impl

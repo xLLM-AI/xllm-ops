@@ -4,7 +4,7 @@
 
 #include "kernel_operator.h"
 
-namespace {
+namespace ecr_token_routing_statistics_impl {
 
 constexpr uint32_t kVlF32 = 64;
 constexpr uint32_t kMaxExperts = 64;
@@ -225,18 +225,4 @@ __aicore__ inline void StatisticsImpl(GM_ADDR prob,
   }
 }
 
-}  // namespace
-
-extern "C" __global__ __aicore__ void ecr_token_routing_statistics(
-    GM_ADDR prob,
-    GM_ADDR tau_val,
-    GM_ADDR tau_idx,
-    GM_ADDR sums,
-    GM_ADDR cnts,
-    GM_ADDR workspace,
-    GM_ADDR tiling) {
-  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
-  GET_TILING_DATA(t, tiling);
-  (void)workspace;
-  StatisticsImpl(prob, tau_val, tau_idx, sums, cnts, t);
-}
+}  // namespace ecr_token_routing_statistics_impl
