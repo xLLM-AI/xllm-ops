@@ -226,6 +226,12 @@ def replace_token_npu(forked_token_ids, last_step_output_token_ids):
     return custom_ops_lib.replace_token(forked_token_ids,
                                         last_step_output_token_ids)
 
+# rejection_sample (greedy or random speculative verification)
+def rejection_sample_npu(target_logits, draft_ids, draft_logits=None,
+                         uniforms=None, do_sample=None):
+    return custom_ops_lib.rejection_sample(
+        target_logits, draft_ids, draft_logits, uniforms, do_sample)
+
 
 def mtp_prepare_next_draft_npu(accepted_tokens, accepted_embeddings,
                                embedding_placeholder, base_positions,

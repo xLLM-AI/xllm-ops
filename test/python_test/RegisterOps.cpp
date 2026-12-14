@@ -975,6 +975,24 @@ at::Tensor replace_token_impl_npu(const at::Tensor& forked_token_ids,
   return output;
 }
 
+at::Tensor rejection_sample_impl_npu(
+    const at::Tensor& target_logits,
+    const at::Tensor& draft_ids,
+    const c10::optional<at::Tensor>& draft_logits,
+    const c10::optional<at::Tensor>& uniforms,
+    const c10::optional<at::Tensor>& do_sample) {
+  at::Tensor tokens = at::empty({target_logits.size(0), target_logits.size(1)},
+                                target_logits.options().dtype(at::kLong));
+  EXEC_NPU_CMD(aclnnRejectionSample,
+               target_logits,
+               draft_ids,
+               draft_logits,
+               uniforms,
+               do_sample,
+               tokens);
+  return tokens;
+}
+
 std::tuple<at::Tensor,
            at::Tensor,
            at::Tensor,
@@ -3066,6 +3084,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("moe_fused_add_topk", &moe_fused_add_topk_impl_npu, "moe_fused_add_topk");
   m.def("moe_fused_reducesum_div", &moe_fused_reducesum_div_impl_npu, "moe_fused_reducesum_div");
   m.def("replace_token", &replace_token_impl_npu, "replace_token");
+  m.def("rejection_sample",
+        &rejection_sample_impl_npu,
+        "rejection_sample",
+        pybind11::arg("target_logits"),
+        pybind11::arg("draft_ids"),
+        pybind11::arg("draft_logits") = pybind11::none(),
+        pybind11::arg("uniforms") = pybind11::none(),
+        pybind11::arg("do_sample") = pybind11::none());
   m.def("mtp_prepare_next_draft",
         &mtp_prepare_next_draft_impl_npu,
         "mtp_prepare_next_draft");
