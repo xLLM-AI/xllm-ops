@@ -438,6 +438,16 @@ def laser_attention_npu(query, key, value, scale_value, head_num,
     )
 
 
+# ring_attention_merge: one-shot merge of the partial attention outputs of ring
+# attention. partial_out [blocks, heads, padded_rows, cols] bf16 holds one
+# exp-sum-normalised output per K/V block, row_max and row_sum
+# [blocks, heads, padded_rows] fp32 their softmax statistics. Returns the merged
+# output [heads, padded_rows, cols] bf16; rows whose blocks are all empty
+# (row_max=-inf, row_sum=0) come out as zeros.
+def ring_attention_merge_npu(partial_out, row_max, row_sum):
+    return custom_ops_lib.ring_attention_merge(partial_out, row_max, row_sum)
+
+
 # x_flash_attention_infer: paged-KV flash-decoding attention (TND layout, causal mask).
 # extra_tiling encodes per-core KV-split task assignment (SplitKvExtraInfo).
 # The host tiling does NOT fill this; we build a single-core layout: core 0 handles

@@ -233,6 +233,23 @@ std::tuple<at::Tensor, at::Tensor> laser_attention_impl_npu(
   return std::make_tuple(softmax_log_max_sum, attention_out);
 }
 
+// ring_attention_merge: one-shot merge of the partial attention outputs of ring
+// attention. partial_out [blocks, heads, padded_rows, cols] bf16, row_max and
+// row_sum [blocks, heads, padded_rows] fp32; out [heads, padded_rows, cols] bf16.
+at::Tensor ring_attention_merge_impl_npu(
+    const at::Tensor& partial_out,
+    const at::Tensor& row_max,
+    const at::Tensor& row_sum) {
+  const auto sizes = partial_out.sizes().vec();
+  at::Tensor out = at::empty({sizes[1], sizes[2], sizes[3]}, partial_out.options());
+  EXEC_NPU_CMD(aclnnRingAttentionMerge,
+               partial_out,
+               row_max,
+               row_sum,
+               out);
+  return out;
+}
+
 at::Tensor x_flash_attention_infer_impl_npu(
     const at::Tensor& query,
     const at::Tensor& key_cache,
@@ -3131,6 +3148,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("moe_gating_top_k_hash", &moe_gating_top_k_hash_impl_npu, "moe_gating_top_k_hash");
   m.def("hc_pre_inv_rms", &hc_pre_inv_rms_impl_npu, "hc_pre_inv_rms");
   m.def("laser_attention", &laser_attention_impl_npu, "laser_attention");
+  m.def("ring_attention_merge", &ring_attention_merge_impl_npu, "ring_attention_merge");
   m.def("x_flash_attention_infer", &x_flash_attention_infer_impl_npu, "x_flash_attention_infer");
   m.def("multi_latent_attention", &multi_latent_attention_impl_npu, "multi_latent_attention");
   m.def("kv_quant_sparse_flash_attention_va",
