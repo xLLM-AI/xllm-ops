@@ -64,8 +64,8 @@ lists. To build only this operator package:
 
 ```bash
 cd xllm_ops
-bash build.sh --op-name rejection_sample --compute-unit=ascend910b
-bash build.sh --op-name rejection_sample --compute-unit=ascend910_93
+bash build.sh --pkg --ops=rejection_sample --soc=ascend910b -j8
+bash build.sh --pkg --ops=rejection_sample --soc=ascend910_93 -j8
 ```
 
 
