@@ -3003,6 +3003,39 @@ std::tuple<at::Tensor, at::Tensor> smla_va(
     return std::tuple<at::Tensor, at::Tensor>(attenOut, softmaxLse);
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+fused_gdn_conv_qkv_gate_impl_npu(
+    const at::Tensor& qkv,
+    const at::Tensor& conv_weight,
+    at::Tensor& conv_cache,
+    const at::Tensor& cu_seqlens,
+    const at::Tensor& conv_read_indices,
+    const at::Tensor& conv_write_indices,
+    const at::Tensor& initial_state,
+    const at::Tensor& a,
+    const at::Tensor& b,
+    const at::Tensor& a_log,
+    const at::Tensor& dt_bias,
+    int64_t key_dim,
+    int64_t value_dim,
+    bool compute_gate,
+    int64_t cache_col_offset) {
+  const int64_t num_tokens = qkv.size(0);
+  const int64_t num_value_heads = a.size(1);
+  at::Tensor q_out = at::empty({num_tokens, key_dim}, qkv.options());
+  at::Tensor k_out = at::empty({num_tokens, key_dim}, qkv.options());
+  at::Tensor v_out = at::empty({num_tokens, value_dim}, qkv.options());
+  at::Tensor g_out = at::empty({num_tokens, num_value_heads}, qkv.options());
+  at::Tensor beta_out = at::empty({num_tokens, num_value_heads}, qkv.options());
+  EXEC_NPU_CMD(aclnnFusedGdnConvQkvGate,
+               qkv, conv_weight, conv_cache, cu_seqlens,
+               conv_read_indices, conv_write_indices, initial_state,
+               a, b, a_log, dt_bias,
+               key_dim, value_dim, compute_gate, cache_col_offset,
+               q_out, k_out, v_out, g_out, beta_out, conv_cache);
+  return std::make_tuple(q_out, k_out, v_out, g_out, beta_out, conv_cache);
+}
+
 } // namespace xllm_ops
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -3145,6 +3178,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("dispatch_gmm_combine_decode", &dispatch_gmm_combine_decode_impl_npu, "dispatch_gmm_combine_decode");
   m.def("sparse_attn_sharedkv_metadata", &sparse_attn_sharedkv_metadata_impl_npu, "sparse_attn_sharedkv_metadata");
   m.def("quant_lightning_indexer_metadata", &quant_lightning_indexer_metadata_impl_npu, "quant_lightning_indexer_metadata");
+  m.def("fused_gdn_conv_qkv_gate",
+        &xllm_ops::fused_gdn_conv_qkv_gate_impl_npu,
+        "fused_gdn_conv_qkv_gate");
   m.def("lightning_indexer_quant_metadata", &lightning_indexer_quant_metadata_impl_npu, "lightning_indexer_quant_metadata");
 }
 

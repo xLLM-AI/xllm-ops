@@ -241,6 +241,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "cache_unshared_kv"
         "causal_conv1d"
         "causal_conv1d_qkv"
+        "fused_gdn_conv_qkv_gate"
         "mega_gdn_draft_decode"
         "mega_gdn_decode"
         "mega_gdn_mtp_decode"
