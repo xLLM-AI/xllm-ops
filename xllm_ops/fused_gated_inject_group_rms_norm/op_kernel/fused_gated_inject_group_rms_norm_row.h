@@ -28,7 +28,7 @@
  *   gateQueue_     TQue<VECIN, 1>     S * sizeof(T)
  *   weightQueue_   TQue<VECIN, 1>     W * sizeof(T)        only when resident
  *   combinedBuf_   VECCALC            SC * G * 4
- *   sqBuf_         VECCALC            min(G, 2048) * 4
+ *   sqBuf_         VECCALC            G * 4 (square/gate*out/gamma scratch)
  *   outRowFp32Buf_ VECCALC            G * 4
  *   gateFp32Buf_   VECCALC            S * 4
  *   sumsBuf_       VECCALC            SC * 8 * 4 (32 B aligned sum slot)
@@ -136,7 +136,7 @@ class KernelFusedGatedInjectGroupRmsNormRow {
     pipe_->InitBuffer(combinedBuf_,
                       AlignUp32(static_cast<uint64_t>(wcMax) * sizeof(float)));
     pipe_->InitBuffer(
-        sqBuf_, AlignUp32(static_cast<uint64_t>(sqChunk_) * sizeof(float)));
+        sqBuf_, AlignUp32(static_cast<uint64_t>(groupSize_) * sizeof(float)));
     pipe_->InitBuffer(
         outRowFp32Buf_,
         AlignUp32(static_cast<uint64_t>(groupSize_) * sizeof(float)));

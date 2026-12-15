@@ -360,6 +360,9 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     //   4) larger batch on remaining ties.
     // For each batch size the best feasible (resident, double) combination is
     // used; stream_chunk == 0 means SPLIT_D must be used.
+    // Double buffering needs a wider safety margin: the two extra batch
+    // buffers sit close to the physical UB limit on the resident shapes.
+    const uint64_t doubleBudget = ubBudget > 16384 ? ubBudget - 16384 : 0;
     uint64_t streamChunk = 0;
     uint32_t streamChunkDouble = 0;
     uint32_t streamChunkResident = 0;
@@ -371,11 +374,11 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
         bool resident = false;
         uint32_t bufCount = 1;
         if (CalcRowUbBytes(shapes.groupSize, shapes.numStreams, sc, elemBytes, 2, true, bytes) &&
-            bytes <= ubBudget) {
+            bytes <= doubleBudget) {
             resident = true;
             bufCount = 2;
         } else if (CalcRowUbBytes(shapes.groupSize, shapes.numStreams, sc, elemBytes, 2, false, bytes) &&
-                   bytes <= ubBudget) {
+                   bytes <= doubleBudget) {
             bufCount = 2;
         } else if (CalcRowUbBytes(shapes.groupSize, shapes.numStreams, sc, elemBytes, 1, true, bytes) &&
                    bytes <= ubBudget) {
@@ -450,7 +453,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     tiling.set_epsilon(epsilon);
     tiling.set_add_gamma_offset(addGammaOffset);
     tiling.set_stream_chunk(static_cast<uint32_t>(streamChunk));
-    tiling.set_double_buffer(mode == MODE_ROW_FULL ? streamChunkDouble : 0U);
+    tiling.set_double_buffer(0U);  // BISECT: force single buffer
 
     context->SetBlockDim(blockDim);
     const uint64_t tilingKey = static_cast<uint64_t>(dtypeKey) * TILING_KEY_STEP + mode;
