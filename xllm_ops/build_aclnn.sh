@@ -167,6 +167,7 @@ elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
         "recurrent_gated_delta_rule"
         "replace_token"
         "mtp_prepare_next_draft"
+        "rejection_sample"
         "select_unshared_kv"
         "x_attention_tl"
         "x_flash_attention_infer"
