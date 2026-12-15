@@ -41,6 +41,7 @@ class RejectionSample final : public OpDef {
         .DynamicRankSupportFlag(false)
         .DynamicShapeSupportFlag(true)
         .PrecisionReduceFlag(false);
+    this->AICore().AddConfig("ascend910b", config);
     this->AICore().AddConfig("ascend910_93", config);
   }
 };

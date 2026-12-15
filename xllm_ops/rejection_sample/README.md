@@ -49,6 +49,7 @@ Supported ranges:
 - `1 <= K <= 127`
 - `1 <= V <= 1048576`
 - contiguous ND tensors
+- Ascend 910B
 - Ascend 910_93
 
 The AIV processes one sequence at a time and stops at the first rejection.
@@ -58,12 +59,13 @@ allocate vocabulary-sized noise or residual tensors.
 
 ## Build
 
-The operator is included in the default Ascend 910_93 build list. To build
-only this operator package:
+The operator is included in the default Ascend 910B and Ascend 910_93 build
+lists. To build only this operator package:
 
 ```bash
 cd xllm_ops
-bash build.sh --pkg --ops=rejection_sample --soc=ascend910_93 -j8
+bash build.sh --op-name rejection_sample --compute-unit=ascend910b
+bash build.sh --op-name rejection_sample --compute-unit=ascend910_93
 ```
 
 
