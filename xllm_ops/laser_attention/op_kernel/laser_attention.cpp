@@ -66,10 +66,11 @@ extern "C" __global__ __aicore__ void laser_attention(
         (__gm__ uint8_t *__restrict__)(gm_rowsum_diag + 256 * 128 * 2 * MAX_SWITCH_TIME* aicNum);
 
 #ifdef LASER_ATTENTION_MIXED_QK
-    if (!TILING_KEY_IS(2)) {
+    if (!TILING_KEY_IS(2) && !TILING_KEY_IS(3)) {
         return;
     }
     auto compact = tiling_data->compactMode != 0;
+    const bool pairedScores = g == 3 && d == 128 && s1 % 256 == 0 && !qkTriangle && !sparseMode;
     gm_attention_out = reinterpret_cast<__gm__ float *>(
         score_gm + static_cast<int64_t>(aicNum) * 128 * 128 * 32 * 2 * sizeof(float));
 
@@ -78,23 +79,45 @@ extern "C" __global__ __aicore__ void laser_attention(
     op.Init(q_gm, k_gm, v_gm, score_gm, score_gm, gm_attention_out, gm_rowsum_diag, gm_rowmax_diag, softmax_log_max_sum,
         y, f, b, n, s1, s2, d, g, qkTriangle, sparseMode, windowLen, attention_out_gm);
     if (compact) {
-        op.EnableCompactDiagonal();
+        op.EnableCompactDiagonal(pairedScores);
+    }
+    op.SetPackedValue(tiling_data->compactMode >= 2);
+    if (tiling_data->compactMode == 3) {
+        op.SetBsndOutput(s1 - windowLen, tiling_data->sendPaddingRows);
     }
     op.Run();
 #elif __DAV_C220_VEC__
     VectorForward<half, false, half> op;
     op.Init(q_gm, k_gm, v_gm, atten_mask_gm, score_gm, score_gm, gm_attention_out, softmax_log_max_sum, gm_rowsum_diag,
-        gm_rowmax_diag, s1, s2, n, b, y, qkTriangle, windowLen / BASE_BLOCK_SIDE_LEN, maskSeqLength, scale, windowLen);
+        gm_rowmax_diag, s1, s2, n, b, y, qkTriangle, 0, maskSeqLength, scale, windowLen, true);
     op.SetHighPrecision(true);
     if (compact) {
-        op.EnableCompactDiagonal();
-        // The wider Vector store was validated on this padded dense tiling.
-        if (s1 == 125440 && s2 == 125440 && windowLen == 210) {
-            op.Run<32>();
-            return;
-        }
+        op.EnableCompactDiagonal(pairedScores);
     }
-    op.Run<16>();
+    if (tiling_data->compactMode == 3) {
+        op.SetBsndOutput();
+    }
+    op.Run();
+    if (tiling_data->compactMode == 3 && tiling_data->sendPaddingRows > 0 &&
+        get_block_idx() < b && get_subblockid() == 0) {
+        // Empty peers have one zero transport row each. They follow the
+        // valid prefix and are disjoint from every Cube writeback.
+        const uint32_t count = tiling_data->sendPaddingRows * n * d;
+        const int64_t validRows = s1 - windowLen;
+        const int64_t batchRows = validRows + tiling_data->sendPaddingRows;
+        AscendC::LocalTensor<half> zeros(AscendC::TPosition::VECCALC, 512, count);
+        AscendC::GlobalTensor<half> padding;
+        AscendC::Duplicate(zeros, static_cast<half>(0), count);
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        for (int64_t batch = get_block_idx(); batch < b; batch += aicNum) {
+            padding.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(attention_out_gm) +
+                (batch * batchRows + validRows) * n * d, count);
+            AscendC::DataCopy(padding, zeros, count);
+        }
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    }
 #endif
 #else
     // Keep scores and probabilities separate: QK is FP32; PV keeps the input
