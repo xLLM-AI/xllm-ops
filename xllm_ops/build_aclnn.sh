@@ -279,6 +279,9 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "laser_attention"
         "qkv_projection_rmsnorm_rope_gate"
         "layer_norm_fwd"
+        "ecr_routing_normalize_compact"
+        "ecr_expert_selection_threshold"
+        "ecr_token_routing_statistics"
         "sigmoid_mul"
     )
     CANN_TOOLKIT_VERSION="$(get_cann_toolkit_version || true)"
