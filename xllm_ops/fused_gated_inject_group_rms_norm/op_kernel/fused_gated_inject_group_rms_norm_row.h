@@ -30,7 +30,6 @@
  *   combinedBuf_   VECCALC            SC * G * 4
  *   sqBuf_         VECCALC            min(G, 2048) * 4
  *   outRowFp32Buf_ VECCALC            G * 4
- *   gammaBuf_      VECCALC            G * 4   (also the gate*output scratch)
  *   gateFp32Buf_   VECCALC            S * 4
  *   sumsBuf_       VECCALC            SC * 8 * 4 (32 B aligned sum slot)
  *   reduceAccBuf_  VECCALC            64 * 4
@@ -142,9 +141,6 @@ class KernelFusedGatedInjectGroupRmsNormRow {
         outRowFp32Buf_,
         AlignUp32(static_cast<uint64_t>(groupSize_) * sizeof(float)));
     pipe_->InitBuffer(
-        gammaBuf_,
-        AlignUp32(static_cast<uint64_t>(groupSize_) * sizeof(float)));
-    pipe_->InitBuffer(
         gateFp32Buf_,
         AlignUp32(static_cast<uint64_t>(numStreams_) * sizeof(float)));
     pipe_->InitBuffer(sumsBuf_,
@@ -181,7 +177,7 @@ class KernelFusedGatedInjectGroupRmsNormRow {
   }
 
  private:
-  // gamma = weight[stream * G .. +G) (+1 in FP32) into gammaBuf_. When the
+  // gamma = weight[stream * G .. +G) (+1 in FP32) into the sq scratch. When the
   // weight is not resident, outRowQueue_ is idle and stages the G weight
   // elements (L2 resident across tokens).
   __aicore__ inline void LoadGammaForStream(const LocalTensor<float>& gamma,
@@ -233,7 +229,6 @@ class KernelFusedGatedInjectGroupRmsNormRow {
 
     LocalTensor<float> combined = combinedBuf_.Get<float>();
     LocalTensor<float> sq = sqBuf_.Get<float>();
-    LocalTensor<float> gamma = gammaBuf_.Get<float>();
     LocalTensor<float> sums = sumsBuf_.Get<float>();
     LocalTensor<float> acc = reduceAccBuf_.Get<float>();
 
@@ -300,12 +295,12 @@ class KernelFusedGatedInjectGroupRmsNormRow {
         // ---- combined[i * G] = residual + gate_i * output ----
         for (uint32_t i = 0; i < curSC; ++i) {
           const uint32_t gi = allGatesRead_ ? (chunkStart + i) : i;
-          Muls(gamma, outRowF, gateVals[gi], static_cast<int32_t>(groupSize));
+          Muls(sq, outRowF, gateVals[gi], static_cast<int32_t>(groupSize));
           PipeBarrier<PIPE_V>();
           const int32_t base = static_cast<int32_t>(i * groupSize);
           Add(combined[base],
               combined[base],
-              gamma,
+              sq,
               static_cast<int32_t>(groupSize));
           PipeBarrier<PIPE_V>();
         }
@@ -336,9 +331,9 @@ class KernelFusedGatedInjectGroupRmsNormRow {
           ToFp32(combined, res, groupSize);
           inResQueue_.FreeTensor(res);
 
-          Muls(gamma, outRowF, gateVals[gi], static_cast<int32_t>(groupSize));
+          Muls(sq, outRowF, gateVals[gi], static_cast<int32_t>(groupSize));
           PipeBarrier<PIPE_V>();
-          Add(combined, combined, gamma, static_cast<int32_t>(groupSize));
+          Add(combined, combined, sq, static_cast<int32_t>(groupSize));
           PipeBarrier<PIPE_V>();
 
           ZeroReduceAcc(acc);
@@ -381,11 +376,11 @@ class KernelFusedGatedInjectGroupRmsNormRow {
 
         // ---- normed: gamma and inv applied in place, then one transfer ----
         for (uint32_t i = 0; i < curSC; ++i) {
-          LoadGammaForStream(gamma, chunkStart + i);
+          LoadGammaForStream(sq, chunkStart + i);
           const int32_t base = static_cast<int32_t>(i * groupSize);
           Mul(combined[base],
               combined[base],
-              gamma,
+              sq,
               static_cast<int32_t>(groupSize));
           PipeBarrier<PIPE_V>();
           Muls(combined[base],
@@ -414,13 +409,13 @@ class KernelFusedGatedInjectGroupRmsNormRow {
           ToFp32(combined, res, groupSize);
           inResQueue_.FreeTensor(res);
 
-          Muls(gamma, outRowF, gateVals[gi], static_cast<int32_t>(groupSize));
+          Muls(sq, outRowF, gateVals[gi], static_cast<int32_t>(groupSize));
           PipeBarrier<PIPE_V>();
-          Add(combined, combined, gamma, static_cast<int32_t>(groupSize));
+          Add(combined, combined, sq, static_cast<int32_t>(groupSize));
           PipeBarrier<PIPE_V>();
 
-          LoadGammaForStream(gamma, chunkStart + i);
-          Mul(combined, combined, gamma, static_cast<int32_t>(groupSize));
+          LoadGammaForStream(sq, chunkStart + i);
+          Mul(combined, combined, sq, static_cast<int32_t>(groupSize));
           PipeBarrier<PIPE_V>();
           Muls(combined, combined, invVals[i], static_cast<int32_t>(groupSize));
           PipeBarrier<PIPE_V>();
@@ -445,7 +440,6 @@ class KernelFusedGatedInjectGroupRmsNormRow {
   TBuf<TPosition::VECCALC> combinedBuf_;
   TBuf<TPosition::VECCALC> sqBuf_;
   TBuf<TPosition::VECCALC> outRowFp32Buf_;
-  TBuf<TPosition::VECCALC> gammaBuf_;
   TBuf<TPosition::VECCALC> gateFp32Buf_;
   TBuf<TPosition::VECCALC> sumsBuf_;
   TBuf<TPosition::VECCALC> reduceAccBuf_;

@@ -26,8 +26,8 @@ constexpr uint32_t DTYPE_KEY_FP16 = 1;
 constexpr uint32_t DTYPE_KEY_FP32 = 2;
 constexpr uint32_t DTYPE_KEY_BF16 = 3;
 constexpr uint32_t TILING_KEY_STEP = 10;
-constexpr uint64_t UB_RESERVE_BYTES = 16384;
-constexpr uint64_t MISC_UB_BYTES = 8192;
+constexpr uint64_t UB_RESERVE_BYTES = 8192;
+constexpr uint64_t MISC_UB_BYTES = 4096;
 constexpr uint64_t CHUNK_SIZE_ALIGN = 64;
 constexpr uint64_t MAX_CHUNK_SIZE = 2048;
 constexpr uint64_t BYTES_PER_FLOAT = 4;
@@ -92,7 +92,6 @@ bool CalcRowUbBytes(uint64_t groupSize, uint64_t numStreams, uint64_t streamChun
     ok = ok && MulU64(groupSize, elemBytes, outRowT);
     ok = ok && MulU64(wc, BYTES_PER_FLOAT, combined);
     ok = ok && MulU64(groupSize, BYTES_PER_FLOAT, outRowF);
-    gamma = outRowF;
     const uint64_t sqChunk = std::min<uint64_t>(groupSize, MAX_CHUNK_SIZE);
     ok = ok && MulU64(sqChunk, BYTES_PER_FLOAT, sqBytes);
     ok = ok && MulU64(numStreams, elemBytes, gate) &&
@@ -103,7 +102,7 @@ bool CalcRowUbBytes(uint64_t groupSize, uint64_t numStreams, uint64_t streamChun
     if (!ok) {
         return false;
     }
-    const uint64_t terms[] = {inRes, outQ, outRowT, combined, outRowF, gamma,
+    const uint64_t terms[] = {inRes, outQ, outRowT, combined, outRowF,
                               sqBytes, gate, reduce};
     total = 0;
     for (uint64_t term : terms) {
