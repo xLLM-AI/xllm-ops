@@ -26,20 +26,19 @@ extern "C" __global__ __aicore__ void dsa_kv_offloading_serve_nope(
     GM_ADDR in_selection,
     GM_ADDR out_host_latent,
     GM_ADDR out_selection,
-    GM_ADDR out_encoded_slots,
     GM_ADDR workspace,
     GM_ADDR tiling) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
   if (g_coreType == AIC) return;
   GET_TILING_DATA(data, tiling);
   AscendC::TPipe pipe;
-  SparseKvServe<bfloat16_t, 0, false> op(&pipe,
-                                         data.workerCount,
-                                         data.rows,
-                                         data.heads,
-                                         data.topk,
-                                         data.mapStride,
-                                         data.tableStride);
+  SparseKvServe<bfloat16_t, 0, true, true> op(&pipe,
+                                              data.workerCount,
+                                              data.rows,
+                                              data.heads,
+                                              data.topk,
+                                              data.mapStride,
+                                              data.tableStride);
   op.init(out_host_latent,
           in_block_table,
           in_descriptor,
@@ -48,6 +47,6 @@ extern "C" __global__ __aicore__ void dsa_kv_offloading_serve_nope(
           in_append_slots,
           in_current_latent,
           out_selection,
-          out_encoded_slots);
+          in_encoded_slots);
   op.process();
 }

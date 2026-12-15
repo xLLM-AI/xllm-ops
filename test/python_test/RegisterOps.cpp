@@ -975,6 +975,24 @@ at::Tensor replace_token_impl_npu(const at::Tensor& forked_token_ids,
   return output;
 }
 
+at::Tensor rejection_sample_impl_npu(
+    const at::Tensor& target_logits,
+    const at::Tensor& draft_ids,
+    const c10::optional<at::Tensor>& draft_logits,
+    const c10::optional<at::Tensor>& uniforms,
+    const c10::optional<at::Tensor>& do_sample) {
+  at::Tensor tokens = at::empty({target_logits.size(0), target_logits.size(1)},
+                                target_logits.options().dtype(at::kLong));
+  EXEC_NPU_CMD(aclnnRejectionSample,
+               target_logits,
+               draft_ids,
+               draft_logits,
+               uniforms,
+               do_sample,
+               tokens);
+  return tokens;
+}
+
 std::tuple<at::Tensor,
            at::Tensor,
            at::Tensor,
@@ -1264,6 +1282,41 @@ gamma_add_rms_norm_impl_npu(const at::Tensor& x1,
   EXEC_NPU_CMD(aclnnGammaAddRmsNorm,
                x1,
                x2,
+               gamma,
+               epsilon,
+               add_gamma_offset,
+               y,
+               rstd,
+               x);
+  return std::make_tuple(y, rstd, x);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+add_gamma_add_rms_norm_impl_npu(const at::Tensor& x1,
+                                const at::Tensor& x2,
+                                const at::Tensor& x3,
+                                const at::Tensor& gamma,
+                                double epsilon,
+                                bool add_gamma_offset) {
+  // x = x1 + x2 + x3; rstd = 1/sqrt(mean(x^2, gamma dims) + eps);
+  // y = x*rstd*(gamma + add_gamma_offset).
+  auto sizes = x1.sizes().vec();
+  const int64_t dim_x = static_cast<int64_t>(sizes.size());
+  const int64_t dim_gamma = gamma.dim();
+  std::vector<int64_t> rstd_shape(sizes.begin(), sizes.end());
+  for (int64_t i = dim_x - dim_gamma; i < dim_x && i >= 0; ++i) {
+    rstd_shape[i] = 1;
+  }
+
+  at::Tensor y = at::empty(sizes, x1.options());
+  at::Tensor rstd =
+      at::empty(rstd_shape, x1.options().dtype(at::ScalarType::Float));
+  at::Tensor x = at::empty(sizes, x1.options());
+
+  EXEC_NPU_CMD(aclnnAddGammaAddRmsNorm,
+               x1,
+               x2,
+               x3,
                gamma,
                epsilon,
                add_gamma_offset,
@@ -3031,6 +3084,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("moe_fused_add_topk", &moe_fused_add_topk_impl_npu, "moe_fused_add_topk");
   m.def("moe_fused_reducesum_div", &moe_fused_reducesum_div_impl_npu, "moe_fused_reducesum_div");
   m.def("replace_token", &replace_token_impl_npu, "replace_token");
+  m.def("rejection_sample",
+        &rejection_sample_impl_npu,
+        "rejection_sample",
+        pybind11::arg("target_logits"),
+        pybind11::arg("draft_ids"),
+        pybind11::arg("draft_logits") = pybind11::none(),
+        pybind11::arg("uniforms") = pybind11::none(),
+        pybind11::arg("do_sample") = pybind11::none());
   m.def("mtp_prepare_next_draft",
         &mtp_prepare_next_draft_impl_npu,
         "mtp_prepare_next_draft");
@@ -3050,6 +3111,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("gamma_add_rms_norm",
         &gamma_add_rms_norm_impl_npu,
         "gamma_add_rms_norm");
+  m.def("add_gamma_add_rms_norm",
+        &add_gamma_add_rms_norm_impl_npu,
+        "add_gamma_add_rms_norm");
   m.def("split_qkv_norm_rope",
         &split_qkv_norm_rope_impl_npu,
         "split_qkv_norm_rope");

@@ -7,6 +7,13 @@ namespace mega_kda {
 constexpr uint64_t kPlainKey = 1;
 constexpr uint64_t kMtpKey = 2;
 constexpr uint64_t kPublicCompatPlainKey = 3;
+// Shared tiling key offsets for V-sharded optimized kernels (A2/A3 and A5):
+//   +100 -> VRows = 128 (1 shard/head)
+//   +200 -> VRows =  64 (2 shards/head)
+//   +300 -> VRows =  32 (4 shards/head)
+constexpr uint64_t kOptV128Offset = 100;
+constexpr uint64_t kOptV64Offset = 200;
+constexpr uint64_t kOptV32Offset = 300;
 constexpr int64_t kHeadDim = 128;
 constexpr int64_t kValueTile = 16;
 constexpr int64_t kQkvParts = 3;

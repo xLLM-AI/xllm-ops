@@ -34,6 +34,7 @@ aclnnStatus LaunchNopePlan(const aclTensor* descriptor,
                            aclTensor* lengths,
                            aclTensor* table,
                            aclTensor* compactIndices,
+                           aclTensor* planSlots,
                            aclOpExecutor* executor) {
   return ADD_TO_LAUNCHER_LIST_AICORE(
       DsaKvOffloadingPlanNope,
@@ -44,7 +45,8 @@ aclnnStatus LaunchNopePlan(const aclTensor* descriptor,
                 indices,
                 lengths,
                 table,
-                compactIndices),
+                compactIndices,
+                planSlots),
       OP_ATTR());
 }
 aclnnStatus LaunchRopePlan(const aclTensor* descriptor,
@@ -80,25 +82,23 @@ aclnnStatus LaunchServe(aclTensor* hostLatent,
                         const aclTensor* currentLatent,
                         const aclTensor* encodedSlots,
                         aclTensor* selection,
-                        aclTensor* mutableIndices,
                         aclTensor* hostRope,
                         const aclTensor* currentRope,
                         aclTensor* selectionRope,
                         aclOpExecutor* executor) {
   if (hostRope == nullptr) {
-    return ADD_TO_LAUNCHER_LIST_AICORE(
-        DsaKvOffloadingServeNope,
-        OP_INPUT(hostLatent,
-                 blockTable,
-                 descriptor,
-                 currentMap,
-                 tokens,
-                 appendSlots,
-                 currentLatent,
-                 encodedSlots,
-                 selection),
-        OP_OUTPUT(hostLatent, selection, mutableIndices),
-        OP_ATTR());
+    return ADD_TO_LAUNCHER_LIST_AICORE(DsaKvOffloadingServeNope,
+                                       OP_INPUT(hostLatent,
+                                                blockTable,
+                                                descriptor,
+                                                currentMap,
+                                                tokens,
+                                                appendSlots,
+                                                currentLatent,
+                                                encodedSlots,
+                                                selection),
+                                       OP_OUTPUT(hostLatent, selection),
+                                       OP_ATTR());
   }
   return ADD_TO_LAUNCHER_LIST_AICORE(
       DsaKvOffloadingServeRope,

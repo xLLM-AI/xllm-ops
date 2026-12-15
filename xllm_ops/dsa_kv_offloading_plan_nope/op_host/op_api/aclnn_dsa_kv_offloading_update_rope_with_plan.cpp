@@ -146,7 +146,6 @@ extern "C" aclnnStatus aclnnDsaKvOffloadingUpdateRopeWithPlanGetWorkspaceSize(
                        currentLatent,
                        planSlots,
                        selection,
-                       nullptr,
                        hostRope,
                        currentRope,
                        selectionRope,

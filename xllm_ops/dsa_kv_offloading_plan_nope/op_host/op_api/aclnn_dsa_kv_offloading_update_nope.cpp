@@ -102,6 +102,10 @@ extern "C" aclnnStatus aclnnDsaKvOffloadingUpdateNopeGetWorkspaceSize(
                          compactIndices));
   auto uniqueExecutor = CREATE_EXECUTOR();
   if (uniqueExecutor.get() == nullptr) return ACLNN_ERR_INNER_CREATE_EXECUTOR;
+  aclTensor* planSlots = uniqueExecutor->AllocTensor(indices->GetViewShape(),
+                                                     indices->GetDataType(),
+                                                     indices->GetViewFormat());
+  if (planSlots == nullptr) return ACLNN_ERR_INNER_NULLPTR;
   auto status = LaunchNopePlan(descriptor,
                                topk,
                                residentTokens,
@@ -111,6 +115,7 @@ extern "C" aclnnStatus aclnnDsaKvOffloadingUpdateNopeGetWorkspaceSize(
                                lengths,
                                selectionTable,
                                compactIndices,
+                               planSlots,
                                uniqueExecutor.get());
   if (status != ACLNN_SUCCESS) return status;
   status = LaunchServe(hostLatent,
@@ -120,9 +125,8 @@ extern "C" aclnnStatus aclnnDsaKvOffloadingUpdateNopeGetWorkspaceSize(
                        topk,
                        appendSlots,
                        currentLatent,
-                       indices,
+                       planSlots,
                        selection,
-                       indices,
                        nullptr,
                        nullptr,
                        nullptr,

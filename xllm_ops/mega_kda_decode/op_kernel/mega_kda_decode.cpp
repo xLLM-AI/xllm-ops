@@ -46,18 +46,48 @@ extern "C" __global__ __aicore__ void mega_kda_decode(
                       reinterpret_cast<__gm__ bfloat16_t*>(conv_state_out),
                       reinterpret_cast<__gm__ float*>(ssm_state_out)};
 #if __CCE_AICORE__ == 310
-  if constexpr (TILING_KEY_IS(1)) {
+  if constexpr (TILING_KEY_IS(101)) {
+    mega_kda::RunOptA5<false, 128>(args, t);
+  } else if constexpr (TILING_KEY_IS(201)) {
+    mega_kda::RunOptA5<false, 64>(args, t);
+  } else if constexpr (TILING_KEY_IS(301)) {
+    mega_kda::RunOptA5<false, 32>(args, t);
+  } else if constexpr (TILING_KEY_IS(102)) {
+    mega_kda::RunOptA5<true, 128>(args, t);
+  } else if constexpr (TILING_KEY_IS(202)) {
+    mega_kda::RunOptA5<true, 64>(args, t);
+  } else if constexpr (TILING_KEY_IS(302)) {
+    mega_kda::RunOptA5<true, 32>(args, t);
+  } else if constexpr (TILING_KEY_IS(1)) {
     mega_kda::Run<false>(args, t);
   } else if constexpr (TILING_KEY_IS(2)) {
     mega_kda::Run<true>(args, t);
   }
-#else
-  if constexpr (TILING_KEY_IS(1)) {
-    mega_kda::run<false>(args, t);
+#elif defined(__DAV_C220_VEC__)
+  if constexpr (TILING_KEY_IS(101)) {
+    mega_kda::RunPlainOpt<false, 128>(args, t);
+  } else if constexpr (TILING_KEY_IS(201)) {
+    mega_kda::RunPlainOpt<false, 64>(args, t);
+  } else if constexpr (TILING_KEY_IS(301)) {
+    mega_kda::RunPlainOpt<false, 32>(args, t);
+  } else if constexpr (TILING_KEY_IS(102)) {
+    mega_kda::RunMtpOpt<128>(args, t);
+  } else if constexpr (TILING_KEY_IS(202)) {
+    mega_kda::RunMtpOpt<64>(args, t);
+  } else if constexpr (TILING_KEY_IS(302)) {
+    mega_kda::RunMtpOpt<32>(args, t);
+  } else if constexpr (TILING_KEY_IS(103)) {
+    mega_kda::RunPlainOpt<true, 128>(args, t);
+  } else if constexpr (TILING_KEY_IS(203)) {
+    mega_kda::RunPlainOpt<true, 64>(args, t);
+  } else if constexpr (TILING_KEY_IS(303)) {
+    mega_kda::RunPlainOpt<true, 32>(args, t);
+  } else if constexpr (TILING_KEY_IS(1)) {
+    mega_kda::RunPlainOpt<false, 64>(args, t);
   } else if constexpr (TILING_KEY_IS(2)) {
-    mega_kda::run<true>(args, t);
+    mega_kda::RunMtpOpt<64>(args, t);
   } else if constexpr (TILING_KEY_IS(3)) {
-    mega_kda::run<false, true>(args, t);
+    mega_kda::RunPlainOpt<true, 64>(args, t);
   }
 #endif
 }

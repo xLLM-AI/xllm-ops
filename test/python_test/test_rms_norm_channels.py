@@ -6,8 +6,8 @@ import torch
 torch_npu = pytest.importorskip("torch_npu")
 custom_ops = pytest.importorskip("custom_ops")
 
-# The 25 shapes of the source cann_bench task set, which route through every
-# tiling key (SMALL_C / SPLIT_C / STREAM / SINGLE_CHANNEL / SIMT_WARP).
+# The 25 shapes of the source cann_bench task set. A5 routes through every
+# tiling key; A3 uses SMALL_C / STREAM instead of SPLIT_C / SIMT_WARP.
 CASES = [
     ([1, 5120, 414, 1, 1], torch.bfloat16),
     ([1, 128, 3312, 1, 1], torch.bfloat16),
@@ -92,12 +92,12 @@ def test_dtype_matrix(dtype):
 
 @pytest.mark.parametrize("shape", [
     [1, 128, 2048, 1, 1],    # SMALL_C
-    [1, 5120, 414, 1, 1],    # SPLIT_C
+    [1, 5120, 414, 1, 1],    # SPLIT_C on A5; STREAM on A3
     [1, 6144, 12915, 1, 1],  # STREAM
     [1, 1, 16, 1, 1],        # SINGLE_CHANNEL
-    [1, 128, 16, 1, 1],      # SIMT_WARP
+    [1, 128, 16, 1, 1],      # SIMT_WARP on A5; SMALL_C on A3
     [1, 256, 129, 1, 1],     # SMALL_C / SPLIT_C boundary
-    [1, 512, 160, 1, 1],     # SPLIT_C small-C branch
+    [1, 512, 160, 1, 1],     # SPLIT_C on A5; SMALL_C on A3
 ])
 def test_tiling_key_families(shape):
     run_case(shape, torch.bfloat16)

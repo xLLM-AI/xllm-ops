@@ -22,4 +22,4 @@ TILING_DATA_FIELD_DEF(uint32_t, tilingKey);
 TILING_DATA_FIELD_DEF(float, epsilon);
 END_TILING_DATA_DEF;
 REGISTER_TILING_DATA_CLASS(RmsNormChannels, RmsNormChannelsTilingData)
-} // namespace optiling
+}  // namespace optiling

@@ -226,6 +226,12 @@ def replace_token_npu(forked_token_ids, last_step_output_token_ids):
     return custom_ops_lib.replace_token(forked_token_ids,
                                         last_step_output_token_ids)
 
+# rejection_sample (greedy or random speculative verification)
+def rejection_sample_npu(target_logits, draft_ids, draft_logits=None,
+                         uniforms=None, do_sample=None):
+    return custom_ops_lib.rejection_sample(
+        target_logits, draft_ids, draft_logits, uniforms, do_sample)
+
 
 def mtp_prepare_next_draft_npu(accepted_tokens, accepted_embeddings,
                                embedding_placeholder, base_positions,
@@ -305,6 +311,12 @@ def gamma_add_rms_norm_npu(x1, x2, gamma, eps=1e-6,
                            add_gamma_offset=False):
     return custom_ops_lib.gamma_add_rms_norm(
         x1, x2, gamma, eps, add_gamma_offset)
+
+
+def add_gamma_add_rms_norm_npu(x1, x2, x3, gamma, eps=1e-6,
+                               add_gamma_offset=False):
+    return custom_ops_lib.add_gamma_add_rms_norm(
+        x1, x2, x3, gamma, eps, add_gamma_offset)
 
 
 # split_qkv_norm_rope: fused SplitQKV + QK-RMSNorm + RoPE (NeoX half-split).

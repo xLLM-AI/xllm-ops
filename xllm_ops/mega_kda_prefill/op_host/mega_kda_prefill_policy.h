@@ -6,7 +6,7 @@
 
 namespace kda_prefill {
 constexpr int64_t chunk_size_for_soc(bool is_a5) {
-  return is_a5 ? kChunkSize : kAscend910bSmallChunkSize;
+  return is_a5 ? kA5ChunkSize : kAscend910bSmallChunkSize;
 }
 
 inline bool valid_tiling(const TilingData& t, bool is_a5 = false) {
@@ -24,6 +24,6 @@ inline bool valid_tiling(const TilingData& t, bool is_a5 = false) {
       return false;
     }
   }
-  return Workspace(t, chunk_size_for_soc(is_a5)).bytes <= (uint64_t{32} << 30);
+  return Workspace(t, chunk_size_for_soc(is_a5), is_a5).bytes <= (uint64_t{32} << 30);
 }
 }  // namespace kda_prefill

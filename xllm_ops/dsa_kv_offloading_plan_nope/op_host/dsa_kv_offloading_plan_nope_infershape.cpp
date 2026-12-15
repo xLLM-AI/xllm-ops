@@ -30,8 +30,11 @@ static graphStatus InferShape(gert::InferShapeContext* context) {
   if (context->GetOutputShape(4) == nullptr ||
       context->GetOutputShape(5) == nullptr)
     return GRAPH_FAILED;
-  if (context->GetOutputShape(6) == nullptr) return GRAPH_FAILED;
+  if (context->GetOutputShape(6) == nullptr ||
+      context->GetOutputShape(7) == nullptr)
+    return GRAPH_FAILED;
   *context->GetOutputShape(6) = *tokens;
+  *context->GetOutputShape(7) = *tokens;
   const int64_t rows = tokens->GetDim(0);
   *context->GetOutputShape(0) = *context->GetInputShape(2);
   *context->GetOutputShape(1) = *context->GetInputShape(3);
@@ -54,6 +57,7 @@ static graphStatus InferType(gert::InferDataTypeContext* context) {
   context->SetOutputDataType(4, ge::DT_INT32);
   context->SetOutputDataType(5, ge::DT_INT32);
   context->SetOutputDataType(6, ge::DT_INT32);
+  context->SetOutputDataType(7, ge::DT_INT32);
   return GRAPH_SUCCESS;
 }
 IMPL_OP_INFERSHAPE(DsaKvOffloadingPlanNope)

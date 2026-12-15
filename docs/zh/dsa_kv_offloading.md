@@ -27,8 +27,8 @@ DSA KV offloading 系列算子把一批 query 的逻辑 top-k token 规划到 se
 
 | Kernel | 职责 |
 | --- | --- |
-| `DsaKvOffloadingPlanNope` | NoPE 规划：逻辑 token 映射到 selection 槽 |
-| `DsaKvOffloadingServeNope` | NoPE 搬运：历史读取、当前 append、miss 填充、发布 attention 索引 |
+| `DsaKvOffloadingPlanNope` | NoPE 规划：输出解码后的 `indices` / `compactIndices` 与内部 `planSlots` |
+| `DsaKvOffloadingServeNope` | NoPE 搬运：分组读取历史/当前 KV、追加当前 KV、回填 miss |
 | `DsaKvOffloadingPlanRope` | RoPE 规划，并导出本步只读 plan |
 | `DsaKvOffloadingServeRope` | RoPE 搬运，可复用首层 plan |
 
@@ -105,9 +105,11 @@ aclnnDsaKvOffloadingServeRopePlanned(workspace, workspaceSize, executor, stream)
 - `planSlots ≥ 0`：历史命中，无需重搬。
 - `planSlots ≤ -2`：miss，目标槽为 `-value-2`。
 
-NoPE 是单消费者：Plan 将负 miss 写入 `indices`，Serve 搬完后原地发布非负槽。
-`compactIndices` 在规划时直接解码为非负槽，不与 positional `indices` alias；
-holes 后的有效项及重复逻辑 token 的顺序、出现次数均保留，不去重。
+NoPE 在 `aclnnDsaKvOffloadingUpdateNopeGetWorkspaceSize` 内部通过 executor
+workspace 分配 `planSlots`（公开 15-tensor ACLNN ABI 保持不变）：Plan 将负 miss
+写入只读 `planSlots`，并直接把 `indices` 与互不 alias 的 `compactIndices` 解码为
+非负槽；`DsaKvOffloadingServeNope` 只读 `planSlots` 并启用多 query 物理页分组去重
+搬运。holes 后的有效项及重复逻辑 token 的顺序、出现次数均保留，不去重。
 
 RoPE Update 将负 miss 写入独立 `planSlots`，attention 的 `indices` 单独解码。
 所有 shared 层只读 plan，不清除 miss 标记，确保每层加载自己的 KV 内容。

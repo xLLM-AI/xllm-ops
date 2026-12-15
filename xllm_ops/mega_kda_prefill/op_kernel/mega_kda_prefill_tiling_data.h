@@ -10,7 +10,33 @@
 namespace kda_prefill {
 constexpr int64_t kHeadDim = 128;
 constexpr int64_t kChunkSize = 128;
+constexpr int64_t kA5ChunkSize = 64;
 constexpr int64_t kAscend910bSmallChunkSize = 64;
+constexpr int64_t kStreamWindowTokens = 8192;
+
+KDA_HOST_DEVICE inline int64_t a5_stream_window_tokens(int64_t heads) {
+  // Target 32,768 token-heads (~100 MiB window tensors) while staying a
+  // multiple of kA5ChunkSize (64) and within [512, kStreamWindowTokens].
+  // Note: for H > 64 (up to H=128), the 512-token floor yields up to 65,536
+  // token-heads (~200.25 MiB window tensors, excluding state and per-core WS).
+  constexpr int64_t kTargetTokHeads = 32768;
+  int64_t w = (heads > 0) ? (kTargetTokHeads / heads) : kStreamWindowTokens;
+  w = (w / kA5ChunkSize) * kA5ChunkSize;
+  if (w < 512) w = 512;
+  if (w > kStreamWindowTokens) w = kStreamWindowTokens;
+  return w;
+}
+
+KDA_HOST_DEVICE inline int64_t a2a3_stream_window_tokens(int64_t heads) {
+  // Keep per-window A2/A3 workspace <= ~128 MiB (inside 910B3 192 MiB L2)
+  // while keeping H <= 8 at full kStreamWindowTokens (8192).
+  constexpr int64_t kTargetTokHeads = 65536;
+  int64_t w = (heads > 0) ? (kTargetTokHeads / heads) : kStreamWindowTokens;
+  w = (w / kAscend910bSmallChunkSize) * kAscend910bSmallChunkSize;
+  if (w < 512) w = 512;
+  if (w > kStreamWindowTokens) w = kStreamWindowTokens;
+  return w;
+}
 constexpr int64_t kQkvParts = 3;
 constexpr int64_t kConvTaps = 4;
 constexpr int64_t kConvHistory = kConvTaps - 1;
@@ -24,7 +50,10 @@ constexpr uint64_t kChunkValueElements = kChunkSize * kHeadDim;
 // ChunkH: WS_WS[C,V], WS_K[C,K], WS_V[C,V], WS_S/WS_KV[K,V].
 constexpr uint64_t kChunkHWorkspaceElements =
     2 * kChunkValueElements + kChunkKeyElements + 2 * kStateElements;
-// ChunkO: WS_Q/WS_K[C,K], WS_V/WS_QS/WS_QKV[C,V], WS_S[K,V], WS_QK[C,C].
+// Shared A5 C=64 per-core scratch holds max(KktInv=2*57344=114688, WY=32768, ChunkH=49152) FP32 elements/core.
+constexpr uint64_t kA5StageWsElementsPerCore = 7ULL * kStateElements;
+// Shared A2/A3 C=64 per-core scratch holds max(KKT=2*88KiB=176KiB, WY=64KiB, ChunkHO=160KiB).
+constexpr uint64_t kA2A3OptStageWsPerCoreBytes = 176ULL * 1024ULL;
 constexpr uint64_t kChunkOWorkspaceElements =
     2 * kChunkKeyElements + 3 * kChunkValueElements + kStateElements +
     kChunkMatrixElements;
@@ -82,6 +111,8 @@ class Workspace final {
   uint64_t wy_k;
   uint64_t h_ws;
   uint64_t o_ws;
+  uint64_t k_rest;
+  uint64_t q_eff;
   uint64_t masks;
   uint64_t eye;
   uint64_t bytes;
@@ -90,34 +121,116 @@ class Workspace final {
            kWorkspaceAlignment;
   }
   KDA_HOST_DEVICE explicit inline Workspace(const TilingData& t,
-                                           int64_t chunk_size = kChunkSize)
+                                           int64_t chunk_size = kAscend910bSmallChunkSize,
+                                           bool is_a5 = false)
       : bytes(0) {
-    const uint64_t n = static_cast<uint64_t>(t.tokens) * t.heads;
-    const uint64_t state =
-        static_cast<uint64_t>(t.batch) * t.heads * kStateElements * kFloatBytes;
-    const uint64_t chunks =
-        (t.tokens + chunk_size - 1) / chunk_size + t.batch - 1;
-    q = take(n * kHeadDim * kBf16Bytes);
-    k = take(n * kHeadDim * kBf16Bytes);
+    if (!is_a5) {
+      // Compact BF16 + stage-aliased + L2-fit dynamic streaming window for A2/A3.
+      const int64_t a2a3_win = a2a3_stream_window_tokens(t.heads);
+      const int64_t win_tokens =
+          (t.batch == 1 && t.tokens > a2a3_win) ? a2a3_win : t.tokens;
+      const uint64_t n =
+          static_cast<uint64_t>(win_tokens) * static_cast<uint64_t>(t.heads);
+      const uint64_t chunks = static_cast<uint64_t>(
+          (win_tokens + chunk_size - 1) / chunk_size + t.batch - 1);
+      const uint64_t ch = chunks * static_cast<uint64_t>(t.heads);
+      const uint64_t state = static_cast<uint64_t>(t.batch) *
+                             static_cast<uint64_t>(t.heads) * kStateElements *
+                             kFloatBytes;
+      const uint64_t chunk_mat_f32 =
+          ch * static_cast<uint64_t>(kAscend910bSmallChunkSize) *
+          static_cast<uint64_t>(kAscend910bSmallChunkSize) * kFloatBytes;
+      const uint64_t chunk_mat_bf16 =
+          ch * static_cast<uint64_t>(kAscend910bSmallChunkSize) *
+          static_cast<uint64_t>(kAscend910bSmallChunkSize) * kBf16Bytes;
+      const uint64_t chunk_kv_bf16 =
+          ch * static_cast<uint64_t>(kAscend910bSmallChunkSize) * kHeadDim *
+          kBf16Bytes;
+
+      q = take(n * kHeadDim * kBf16Bytes);
+      k = take(chunk_kv_bf16);
+      beta = take(n * kFloatBytes);
+      g = take(n * kHeadDim * kFloatBytes);
+      aqk = take(chunk_mat_bf16);
+      initial = take(state);
+      final = take(state);
+
+      // Arena 1: value (Prepare..WY) <-> q_eff (WY..Fused ChunkH+O)
+      value = take(chunk_kv_bf16);
+      corrected = value;
+      // Arena 2: lower (KKT..Inverse) <-> w (WY..Fused ChunkH+O)
+      const uint64_t arena2 =
+          chunk_mat_f32 > chunk_kv_bf16 ? chunk_mat_f32 : chunk_kv_bf16;
+      lower = take(arena2);
+      w = lower;
+      // Arena 3: inverse (Inverse..WY; no ChunkO S snapshots!)
+      inverse = take(chunk_mat_bf16);
+      snapshots = inverse;
+      // Arena 4: u (WY..Fused ChunkH+O)
+      u = take(chunk_kv_bf16);
+
+      h_ws = take(t.blocks * kA2A3OptStageWsPerCoreBytes);
+      wy_a = h_ws;
+      wy_k = h_ws;
+      o_ws = h_ws;
+      k_rest = 0;
+      q_eff = 0;
+      output = 0;
+      masks = 0;
+      eye = 0;
+      return;
+    }
+    // A5 (chunk_size == 64): Fused KKT+Inverse (zero lower GM), Fused ChunkH+ChunkO
+    // (zero S/V snapshot GM), exact FP16/BF16 sizing + dynamic L2-resident streaming window.
+    const int64_t a5_c = kA5ChunkSize;
+    const int64_t a5_win = a5_stream_window_tokens(t.heads);
+    const int64_t win_tokens =
+        (t.batch == 1 && t.tokens > a5_win) ? a5_win : t.tokens;
+    const uint64_t n =
+        static_cast<uint64_t>(win_tokens) * static_cast<uint64_t>(t.heads);
+    const uint64_t state = static_cast<uint64_t>(t.batch) *
+                           static_cast<uint64_t>(t.heads) * kStateElements *
+                           kFloatBytes;
+    const uint64_t tok_bf16 = n * kHeadDim * kBf16Bytes;
+    const uint64_t tok_f32 = n * kHeadDim * kFloatBytes;
+    const uint64_t mat_fp16 = n * static_cast<uint64_t>(a5_c) * kBf16Bytes;
+    const uint64_t mat_f32 = n * static_cast<uint64_t>(a5_c) * kFloatBytes;
+
+    // Persistent across the window
+    q = take(tok_bf16);
+    k = take(tok_bf16);
     beta = take(n * kFloatBytes);
-    g = take(n * kHeadDim * kFloatBytes);
-    value = take(n * kHeadDim * kFloatBytes);
-    lower = take(n * chunk_size * kFloatBytes);
-    inverse = take(n * chunk_size * kFloatBytes);
-    aqk = take(n * chunk_size * kFloatBytes);
-    u = take(n * kHeadDim * kFloatBytes);
-    w = take(n * kHeadDim * kFloatBytes);
-    corrected = take(n * kHeadDim * kFloatBytes);
-    output = take(n * kHeadDim * kFloatBytes);
-    snapshots = take(chunks * t.heads * kStateElements * kFloatBytes);
+    g = take(tok_f32);
+    aqk = take(mat_fp16);
     initial = take(state);
     final = take(state);
-    wy_a = take(t.blocks * kChunkMatrixElements * kFloatBytes);
-    wy_k = take(t.blocks * kChunkKeyElements * kFloatBytes);
-    h_ws = take(t.blocks * kChunkHWorkspaceElements * kFloatBytes);
-    o_ws = take(t.blocks * kChunkOWorkspaceElements * kFloatBytes);
-    masks = take(kMaskMatrices * kChunkMatrixElements * kFloatBytes);
-    eye = take(kChunkMatrixElements * kFloatBytes);
+
+    // Arena 1: value (BF16 in Prepare..WY)
+    value = take(tok_bf16);
+    corrected = value;
+    // Arena 2: w (FP16 in WY..ChunkH+O)
+    w = take(tok_bf16);
+    lower = w;
+    // Arena 3: inverse/A2 (FP32 in KktInv..WY; no ChunkO S snapshots!)
+    inverse = take(mat_f32);
+    snapshots = inverse;
+    // Arena 4: u (FP32 in WY..ChunkH+O)
+    u = take(tok_f32);
+    // Arena 5: k_rest (2-plane FP16 hi+lo in WY..ChunkH+O = tok_f32 bytes)
+    k_rest = take(tok_f32);
+    // Arena 6: q_eff_scaled (FP16 in WY..ChunkH+O)
+    q_eff = take(tok_bf16);
+
+    // Arena 7: shared per-core stage scratch (disjoint across Rendezvous barriers).
+    const uint64_t stage_ws =
+        t.blocks * kA5StageWsElementsPerCore * kFloatBytes;
+    h_ws = take(stage_ws);
+    o_ws = h_ws;
+    wy_a = h_ws;
+    wy_k = h_ws + t.blocks * 2ULL * static_cast<uint64_t>(a5_c) * kHeadDim * kFloatBytes;
+    output = 0;
+    masks = 0;
+    eye = 0;
   }
 
  private:
