@@ -66,7 +66,7 @@ extern "C" __global__ __aicore__ void laser_attention(
         (__gm__ uint8_t *__restrict__)(gm_rowsum_diag + 256 * 128 * 2 * MAX_SWITCH_TIME* aicNum);
 
 #ifdef LASER_ATTENTION_MIXED_QK
-    if (!TILING_KEY_IS(2)) {
+    if (!TILING_KEY_IS(2) && !TILING_KEY_IS(3)) {
         return;
     }
     auto compact = tiling_data->compactMode != 0;

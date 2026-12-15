@@ -343,7 +343,8 @@ static ge::graphStatus LaserAttentionTilingFunc(gert::TilingContext* context)
         }
         // The mixed kernel stores PV accumulation in FP32 outside of its BF16 output.
         workspaces[0] += batchSize * headNum * qRows * headDim * sizeof(float);
-        context->SetTilingKey(2);
+        // Keep the compiled 24-core FAIRQUERY path and its fixed-size scratch.
+        context->SetTilingKey(launchCoreCount == 24 ? 2 : 3);
     } else {
         context->SetTilingKey(dtype == ge::DT_BF16 ? 1 : 0);
     }
