@@ -68,7 +68,7 @@ struct ShapeParams {
 // ROW_BATCH mode UB budget: one token processes up to streamChunk streams at a
 // time; residual/combined/out buffers are sized by Wc = streamChunk * G.
 bool CalcRowUbBytes(uint64_t groupSize, uint64_t numStreams, uint64_t streamChunk,
-    uint64_t elemBytes, bool includeResidentWeight, uint64_t& total)
+    uint64_t elemBytes, uint32_t bufCount, bool includeResidentWeight, uint64_t& total)
 {
     uint64_t width = 0;
     uint64_t wc = 0;
@@ -87,7 +87,7 @@ bool CalcRowUbBytes(uint64_t groupSize, uint64_t numStreams, uint64_t streamChun
     uint64_t weightBytes = 0;
     uint64_t tmp = 0;
 
-    bool ok = MulU64(wc, elemBytes, inRes);
+    bool ok = MulU64(wc, elemBytes, inRes) && MulU64(inRes, bufCount, inRes);
     outQ = inRes;
     ok = ok && MulU64(groupSize, elemBytes, outRowT);
     ok = ok && MulU64(wc, BYTES_PER_FLOAT, combined);
@@ -356,31 +356,48 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
 
     // Pick the stream batch by lexicographic score:
     //   1) fewer stream chunks (residual/output traffic is per chunk),
-    //   2) resident weight preferred on ties,
-    //   3) larger batch on remaining ties.
-    // Only configurations whose non-resident buffers fit are candidates;
-    // stream_chunk == 0 means SPLIT_D must be used.
+    //   2) resident weight preferred (saves W bytes per token),
+    //   3) double-buffered input/output queues preferred (overlap),
+    //   4) larger batch on remaining ties.
+    // For each batch size the best feasible (resident, double) combination is
+    // used; stream_chunk == 0 means SPLIT_D must be used.
     uint64_t streamChunk = 0;
+    uint32_t streamChunkDouble = 0;
+    uint32_t streamChunkResident = 0;
     uint64_t bestChunks = std::numeric_limits<uint64_t>::max();
     bool bestResident = false;
+    bool bestDouble = false;
     for (uint64_t sc = 1; sc <= shapes.numStreams; ++sc) {
         uint64_t bytes = 0;
-        if (!CalcRowUbBytes(shapes.groupSize, shapes.numStreams, sc, elemBytes, false, bytes) ||
-            bytes > ubBudget) {
+        bool resident = false;
+        uint32_t bufCount = 1;
+        if (CalcRowUbBytes(shapes.groupSize, shapes.numStreams, sc, elemBytes, 2, true, bytes) &&
+            bytes <= ubBudget) {
+            resident = true;
+            bufCount = 2;
+        } else if (CalcRowUbBytes(shapes.groupSize, shapes.numStreams, sc, elemBytes, 2, false, bytes) &&
+                   bytes <= ubBudget) {
+            bufCount = 2;
+        } else if (CalcRowUbBytes(shapes.groupSize, shapes.numStreams, sc, elemBytes, 1, true, bytes) &&
+                   bytes <= ubBudget) {
+            resident = true;
+        } else if (!CalcRowUbBytes(shapes.groupSize, shapes.numStreams, sc, elemBytes, 1, false, bytes) ||
+                   bytes > ubBudget) {
             continue;
         }
-        uint64_t residentBytes = 0;
-        const bool resident =
-            CalcRowUbBytes(shapes.groupSize, shapes.numStreams, sc, elemBytes, true, residentBytes) &&
-            residentBytes <= ubBudget;
+        const bool dbl = bufCount == 2;
         const uint64_t nChunks = (shapes.numStreams + sc - 1) / sc;
         const bool better = nChunks < bestChunks ||
             (nChunks == bestChunks && resident && !bestResident) ||
-            (nChunks == bestChunks && resident == bestResident && sc > streamChunk);
+            (nChunks == bestChunks && resident == bestResident && dbl && !bestDouble) ||
+            (nChunks == bestChunks && resident == bestResident && dbl == bestDouble && sc > streamChunk);
         if (better) {
             streamChunk = sc;
+            streamChunkResident = resident ? 1U : 0U;
+            streamChunkDouble = dbl ? 1U : 0U;
             bestChunks = nChunks;
             bestResident = resident;
+            bestDouble = dbl;
         }
     }
     const uint32_t mode = streamChunk != 0 ? MODE_ROW_FULL : MODE_SPLIT_D;
@@ -417,11 +434,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
 
     uint32_t weightResident = 0;
     if (mode == MODE_ROW_FULL && tokensPerCore >= 2) {
-        uint64_t withWeight = 0;
-        if (CalcRowUbBytes(shapes.groupSize, shapes.numStreams, streamChunk, elemBytes, true, withWeight) &&
-            withWeight <= ubBudget) {
-            weightResident = 1;
-        }
+        weightResident = streamChunkResident;
     }
 
     FusedGatedInjectGroupRmsNormTilingData tiling;
@@ -438,6 +451,7 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     tiling.set_epsilon(epsilon);
     tiling.set_add_gamma_offset(addGammaOffset);
     tiling.set_stream_chunk(static_cast<uint32_t>(streamChunk));
+    tiling.set_double_buffer(mode == MODE_ROW_FULL ? streamChunkDouble : 0U);
 
     context->SetBlockDim(blockDim);
     const uint64_t tilingKey = static_cast<uint64_t>(dtypeKey) * TILING_KEY_STEP + mode;

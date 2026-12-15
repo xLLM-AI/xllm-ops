@@ -74,6 +74,7 @@ class KernelFusedGatedInjectGroupRmsNormRow {
     width_ = tiling.width;
     tokensPerCore_ = tiling.tokensPerCore;
     weightResident_ = tiling.weightResident;
+    doubleBuffer_ = tiling.doubleBuffer != 0U;
     // Resident slices are addressed as weightLocal_[s * G]; keep them on a
     // 32 B boundary. For a group size whose byte size is not 32 B aligned
     // (e.g. 195 fp16) fall back to the per-stream GM (L2) path.
@@ -119,10 +120,13 @@ class KernelFusedGatedInjectGroupRmsNormRow {
     normedGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(normed));
     residualOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(residualOut));
 
+    const uint32_t qBuffers = doubleBuffer_ ? 2U : 1U;
     pipe_->InitBuffer(
-        inResQueue_, 1, AlignUp32(static_cast<uint64_t>(wcMax) * sizeof(T)));
+        inResQueue_, qBuffers,
+        AlignUp32(static_cast<uint64_t>(wcMax) * sizeof(T)));
     pipe_->InitBuffer(
-        outQueue_, 1, AlignUp32(static_cast<uint64_t>(wcMax) * sizeof(T)));
+        outQueue_, qBuffers,
+        AlignUp32(static_cast<uint64_t>(wcMax) * sizeof(T)));
     pipe_->InitBuffer(outRowQueue_,
                       1,
                       AlignUp32(static_cast<uint64_t>(groupSize_) * sizeof(T)));
@@ -245,6 +249,15 @@ class KernelFusedGatedInjectGroupRmsNormRow {
       SyncScalarToVector();
     }
 
+    if (groupAligned_) {
+      // Prime the first batch so every later iteration can overlap the next
+      // residual transfer with the current batch compute.
+      const uint32_t firstSC = MinU32(sc_, numStreams);
+      LocalTensor<T> prime = inResQueue_.AllocTensor<T>();
+      CopyInPad(prime, residualGm_, resTokenBase, firstSC * groupSize);
+      inResQueue_.EnQue(prime);
+    }
+
     for (uint32_t chunkStart = 0; chunkStart < numStreams; chunkStart += sc_) {
       const uint32_t curSC = MinU32(sc_, numStreams - chunkStart);
       const uint32_t wc = curSC * groupSize;
@@ -262,12 +275,27 @@ class KernelFusedGatedInjectGroupRmsNormRow {
 
       if (groupAligned_) {
         // ---- one residual transfer for the whole stream batch ----
-        LocalTensor<T> resT = inResQueue_.AllocTensor<T>();
-        CopyInPad(resT, residualGm_, unitBase, wc);
-        inResQueue_.EnQue(resT);
         LocalTensor<T> res = inResQueue_.DeQue<T>();
+        const uint32_t nextStart = chunkStart + sc_;
+        const bool hasNext = nextStart < numStreams;
+        if (doubleBuffer_ && hasNext) {
+          const uint32_t nextSC = MinU32(sc_, numStreams - nextStart);
+          LocalTensor<T> nextRes = inResQueue_.AllocTensor<T>();
+          CopyInPad(nextRes, residualGm_,
+                    resTokenBase + static_cast<uint64_t>(nextStart) * groupSize,
+                    nextSC * groupSize);
+          inResQueue_.EnQue(nextRes);
+        }
         ToFp32(combined, res, wc);
         inResQueue_.FreeTensor(res);
+        if (!doubleBuffer_ && hasNext) {
+          const uint32_t nextSC = MinU32(sc_, numStreams - nextStart);
+          LocalTensor<T> nextRes = inResQueue_.AllocTensor<T>();
+          CopyInPad(nextRes, residualGm_,
+                    resTokenBase + static_cast<uint64_t>(nextStart) * groupSize,
+                    nextSC * groupSize);
+          inResQueue_.EnQue(nextRes);
+        }
 
         // ---- combined[i * G] = residual + gate_i * output ----
         for (uint32_t i = 0; i < curSC; ++i) {
@@ -409,8 +437,8 @@ class KernelFusedGatedInjectGroupRmsNormRow {
   }
 
   TPipe* pipe_ = nullptr;
-  TQue<TPosition::VECIN, 1> inResQueue_;
-  TQue<TPosition::VECOUT, 1> outQueue_;
+  TQue<TPosition::VECIN, 2> inResQueue_;
+  TQue<TPosition::VECOUT, 2> outQueue_;
   TQue<TPosition::VECIN, 1> outRowQueue_;
   TQue<TPosition::VECIN, 1> gateQueue_;
   TQue<TPosition::VECIN, 1> weightQueue_;
@@ -438,6 +466,7 @@ class KernelFusedGatedInjectGroupRmsNormRow {
   uint32_t numStreams_ = 0;
   uint32_t groupSize_ = 0;
   uint32_t weightResident_ = 0;
+  bool doubleBuffer_ = false;
   uint32_t addGammaOffset_ = 0;
   uint32_t sc_ = 1;
   uint32_t sqChunk_ = 1;

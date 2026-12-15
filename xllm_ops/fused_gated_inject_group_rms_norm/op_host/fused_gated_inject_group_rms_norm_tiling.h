@@ -19,6 +19,7 @@ TILING_DATA_FIELD_DEF(uint32_t, chunk_size);        // SPLIT_D 每段元素数
 TILING_DATA_FIELD_DEF(float, epsilon);
 TILING_DATA_FIELD_DEF(uint32_t, add_gamma_offset);  // 0/1
 TILING_DATA_FIELD_DEF(uint32_t, stream_chunk);  // ROW 模式每轮处理的 stream 数
+TILING_DATA_FIELD_DEF(uint32_t, double_buffer);  // ROW 模式输入/输出队列是否双缓冲
 END_TILING_DATA_DEF;
 
 struct FusedGatedInjectGroupRmsNormCompileInfo {

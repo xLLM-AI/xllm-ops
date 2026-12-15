@@ -64,6 +64,7 @@ struct TilingView {
   float epsilon;
   uint32_t addGammaOffset;
   uint32_t streamChunk;
+  uint32_t doubleBuffer;
 };
 
 __aicore__ inline uint32_t AlignUp32(uint64_t bytes) {
