@@ -97,6 +97,22 @@ public:
             {ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT}).Format(nd);
         a3.Output("attention_out").ParamType(REQUIRED).DataType(out).Format(nd);
         this->AICore().AddConfig("ascend910_93", a3);
+        // Ascend950 (arch35) native CV kernel: same three-column signature as
+        // A3 (fp16 dense, bf16 dense, bf16 QK + fp16 V mixed -> bf16 out).
+        // The A5 tiling (key 3510) rejects any shape outside the supported
+        // envelope, so no misconfig can reach the kernel.
+        OpAICoreConfig a5;
+        a5.Input("query").ParamType(REQUIRED).DataType(qk).Format(nd);
+        a5.Input("key").ParamType(REQUIRED).DataType(qk).Format(nd);
+        a5.Input("value").ParamType(REQUIRED).DataType(v).Format(nd);
+        a5.Input("atten_mask").ParamType(OPTIONAL).DataType(qk).Format(nd);
+        a5.Input("alibi_mask").ParamType(OPTIONAL).DataType(qk).Format(nd);
+        a5.Input("drop_mask").ParamType(OPTIONAL).DataType(
+            {ge::DT_UINT8, ge::DT_UINT8, ge::DT_UINT8}).Format(nd);
+        a5.Output("softmax_log_max_sum").ParamType(REQUIRED).DataType(
+            {ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT}).Format(nd);
+        a5.Output("attention_out").ParamType(REQUIRED).DataType(out).Format(nd);
+        this->AICore().AddConfig("ascend950", a5);
     }
 };
 
