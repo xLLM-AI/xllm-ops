@@ -65,6 +65,7 @@ struct TilingView {
   uint32_t addGammaOffset;
   uint32_t streamChunk;
   uint32_t doubleBuffer;
+  uint32_t rowPrefetch;
 };
 
 __aicore__ inline uint32_t AlignUp32(uint64_t bytes) {
@@ -91,8 +92,17 @@ __aicore__ inline void CopyInPad(const LocalTensor<T>& dst,
                                  const GlobalTensor<T>& src,
                                  uint64_t offset,
                                  uint32_t count) {
+  const uint32_t bytes = static_cast<uint32_t>(count * sizeof(T));
+  if ((bytes % UB_ALIGN_BYTES) == 0U &&
+      ((offset * sizeof(T)) % UB_ALIGN_BYTES) == 0U) {
+    // Whole 32 B blocks: the plain DMA path is cheaper than the padding path
+    // (no per-lane tail handling) and hits the same alignment guarantees.
+    DataCopyParams params{1, static_cast<uint16_t>(bytes / UB_ALIGN_BYTES), 0, 0};
+    DataCopy(dst, src[offset], params);
+    return;
+  }
   DataCopyExtParams copyParams{
-      1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0};
+      1, bytes, 0, 0, 0};
   DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
   DataCopyPad(dst, src[offset], copyParams, padParams);
 }
@@ -103,8 +113,15 @@ __aicore__ inline void CopyOutPad(const GlobalTensor<T>& dst,
                                   uint64_t offset,
                                   const LocalTensor<T>& src,
                                   uint32_t count) {
+  const uint32_t bytes = static_cast<uint32_t>(count * sizeof(T));
+  if ((bytes % UB_ALIGN_BYTES) == 0U &&
+      ((offset * sizeof(T)) % UB_ALIGN_BYTES) == 0U) {
+    DataCopyParams params{1, static_cast<uint16_t>(bytes / UB_ALIGN_BYTES), 0, 0};
+    DataCopy(dst[offset], src, params);
+    return;
+  }
   DataCopyExtParams copyParams{
-      1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0};
+      1, bytes, 0, 0, 0};
   DataCopyPad(dst[offset], src, copyParams);
 }
 

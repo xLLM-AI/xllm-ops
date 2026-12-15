@@ -23,12 +23,13 @@
  *   inResQueue_    TQue<VECIN, 1>    SC * G * sizeof(T)
  *   outQueue_      TQue<VECOUT, 1>   SC * G * sizeof(T)   reused for
  *                                                         residual_out/normed
- *   outRowQueue_   TQue<VECIN, 1>     G * sizeof(T)        output row, later
+ *   outRowQueue_   TQue<VECIN, 2>     G * sizeof(T)        output row, later
  *                                                         weight staging
- *   gateQueue_     TQue<VECIN, 1>     S * sizeof(T)
+ *   gateQueue_     TQue<VECIN, 2>     S * sizeof(T)
  *   weightQueue_   TQue<VECIN, 1>     W * sizeof(T)        only when resident
  *   combinedBuf_   VECCALC            SC * G * 4
- *   sqBuf_         VECCALC            G * 4 (square/gate*out/gamma scratch)
+ *   sqBuf_         VECCALC            min(G, 4096) * 4 (square/gate*out/gamma
+ *                                     tile scratch)
  *   outRowFp32Buf_ VECCALC            G * 4
  *   gateFp32Buf_   VECCALC            S * 4
  *   sumsBuf_       VECCALC            SC * 8 * 4 (32 B aligned sum slot)
@@ -119,24 +120,32 @@ class KernelFusedGatedInjectGroupRmsNormRow {
     normedGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(normed));
     residualOutGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(residualOut));
 
+    rowPrefetch_ = tiling.rowPrefetch != 0U;
     const uint32_t qBuffers = doubleBuffer_ ? 2U : 1U;
+    const uint32_t rowBuffers = rowPrefetch_ ? 2U : 1U;
     pipe_->InitBuffer(
         inResQueue_, qBuffers,
         AlignUp32(static_cast<uint64_t>(wcMax) * sizeof(T)));
     pipe_->InitBuffer(
         outQueue_, qBuffers,
         AlignUp32(static_cast<uint64_t>(wcMax) * sizeof(T)));
+    // The gate and output rows of the next token are prefetched while the
+    // current token is still computing, so both rows need one spare slot.
     pipe_->InitBuffer(outRowQueue_,
-                      1,
+                      rowBuffers,
                       AlignUp32(static_cast<uint64_t>(groupSize_) * sizeof(T)));
     pipe_->InitBuffer(
         gateQueue_,
-        1,
+        rowBuffers,
         AlignUp32(static_cast<uint64_t>(numStreams_) * sizeof(T)));
     pipe_->InitBuffer(combinedBuf_,
                       AlignUp32(static_cast<uint64_t>(wcMax) * sizeof(float)));
+    // sq is only ever consumed a tile at a time (gate * output, square, gamma),
+    // so it must match the host UB estimate of min(G, ROW_SQ_CHUNK) and not
+    // reserve a full G-sized row. A full-G sq buffer overflows UB for
+    // G = 8192 FP32 (6 x 32 KB rows + extras > 192 KB).
     pipe_->InitBuffer(
-        sqBuf_, AlignUp32(static_cast<uint64_t>(groupSize_) * sizeof(float)));
+        sqBuf_, AlignUp32(static_cast<uint64_t>(sqChunk_) * sizeof(float)));
     pipe_->InitBuffer(
         outRowFp32Buf_,
         AlignUp32(static_cast<uint64_t>(groupSize_) * sizeof(float)));
@@ -149,6 +158,9 @@ class KernelFusedGatedInjectGroupRmsNormRow {
     pipe_->InitBuffer(reduceAccBuf_, REDUCE_ACC_FLOATS * sizeof(float));
     if (weightResident_ != 0U) {
       pipe_->InitBuffer(weightQueue_, 1, AlignUp32(width_ * sizeof(T)));
+    } else if (rowPrefetch_) {
+      pipe_->InitBuffer(gammaQueue_, 1,
+                        AlignUp32(static_cast<uint64_t>(groupSize_) * sizeof(T)));
     }
 
     firstToken_ = static_cast<uint64_t>(GetBlockIdx()) * tokensPerCore_;
@@ -161,6 +173,14 @@ class KernelFusedGatedInjectGroupRmsNormRow {
       CopyInPad(weightLocal_, weightGm_, 0, static_cast<uint32_t>(width_));
       weightQueue_.EnQue(weightLocal_);
       weightLocal_ = weightQueue_.DeQue<T>();
+    }
+    if (tokenCount_ > 0U && numStreams_ != 0U && groupSize_ != 0U) {
+      if (rowPrefetch_) {
+        PrefetchGateAndOutRow(firstToken_);
+      }
+      if (groupAligned_) {
+        PrefetchResidual(firstToken_, 0U, MinU32(sc_, numStreams_));
+      }
     }
   }
 
@@ -177,30 +197,6 @@ class KernelFusedGatedInjectGroupRmsNormRow {
   }
 
  private:
-  // gamma = weight[stream * G .. +G) (+1 in FP32) into the sq scratch. When the
-  // weight is not resident, outRowQueue_ is idle and stages the G weight
-  // elements (L2 resident across tokens).
-  __aicore__ inline void LoadGammaForStream(const LocalTensor<float>& gamma,
-                                            uint32_t stream) {
-    if (weightResident_ != 0U) {
-      LoadGammaFp32(gamma,
-                    weightLocal_[static_cast<int32_t>(
-                        static_cast<uint64_t>(stream) * groupSize_)],
-                    groupSize_,
-                    addGammaOffset_);
-    } else {
-      LocalTensor<T> weightT = outRowQueue_.AllocTensor<T>();
-      CopyInPad(weightT,
-                weightGm_,
-                static_cast<uint64_t>(stream) * groupSize_,
-                groupSize_);
-      outRowQueue_.EnQue(weightT);
-      LocalTensor<T> weightIn = outRowQueue_.DeQue<T>();
-      LoadGammaFp32(gamma, weightIn, groupSize_, addGammaOffset_);
-      outRowQueue_.FreeTensor(weightIn);
-    }
-  }
-
   // combined[base .. base+G) += gate * output row, tiled by sqTile_.
   __aicore__ inline void CombineStream(const LocalTensor<float>& combined,
                                        int32_t base,
@@ -219,6 +215,21 @@ class KernelFusedGatedInjectGroupRmsNormRow {
     }
   }
 
+  // Copy one weight tile from GM and expand it into the FP32 gamma scratch.
+  template <typename Queue>
+  __aicore__ inline void StageGammaFromGm(Queue& queue,
+                                          const LocalTensor<float>& gamma,
+                                          uint32_t stream, uint32_t off,
+                                          uint32_t n) {
+    LocalTensor<T> weightT = queue.template AllocTensor<T>();
+    CopyInPad(weightT, weightGm_,
+              static_cast<uint64_t>(stream) * groupSize_ + off, n);
+    queue.EnQue(weightT);
+    LocalTensor<T> weightIn = queue.template DeQue<T>();
+    LoadGammaFp32(gamma, weightIn, n, addGammaOffset_);
+    queue.FreeTensor(weightIn);
+  }
+
   // combined[base .. base+G) *= gamma(stream) then by inv, tiled by sqTile_.
   __aicore__ inline void ScaleStream(const LocalTensor<float>& combined,
                                      int32_t base, uint32_t stream,
@@ -231,14 +242,12 @@ class KernelFusedGatedInjectGroupRmsNormRow {
                       weightLocal_[static_cast<int32_t>(
                           static_cast<uint64_t>(stream) * groupSize_ + off)],
                       n, addGammaOffset_);
+      } else if (rowPrefetch_) {
+        // outRowQueue_ already holds the next token's output row; staging the
+        // weight there would make DeQue hand back the wrong tensor.
+        StageGammaFromGm(gammaQueue_, sq, stream, off, n);
       } else {
-        LocalTensor<T> weightT = outRowQueue_.AllocTensor<T>();
-        CopyInPad(weightT, weightGm_,
-                  static_cast<uint64_t>(stream) * groupSize_ + off, n);
-        outRowQueue_.EnQue(weightT);
-        LocalTensor<T> weightIn = outRowQueue_.DeQue<T>();
-        LoadGammaFp32(sq, weightIn, n, addGammaOffset_);
-        outRowQueue_.FreeTensor(weightIn);
+        StageGammaFromGm(outRowQueue_, sq, stream, off, n);
       }
       Mul(combined[base + static_cast<int32_t>(off)],
           combined[base + static_cast<int32_t>(off)], sq,
@@ -250,25 +259,56 @@ class KernelFusedGatedInjectGroupRmsNormRow {
     PipeBarrier<PIPE_V>();
   }
 
+  // Stage one token's gate row and output row in the FIFO so their MTE2 copies
+  // overlap the previous token's vector work.
+  __aicore__ inline void PrefetchGateAndOutRow(uint64_t token) {
+    LocalTensor<T> gateT = gateQueue_.AllocTensor<T>();
+    CopyInPad(gateT, gateGm_,
+              token * static_cast<uint64_t>(numStreams_), numStreams_);
+    gateQueue_.EnQue(gateT);
+    LocalTensor<T> outT = outRowQueue_.AllocTensor<T>();
+    CopyInPad(outT, outputGm_,
+              token * static_cast<uint64_t>(groupSize_), groupSize_);
+    outRowQueue_.EnQue(outT);
+  }
+
+  __aicore__ inline void PrefetchResidual(uint64_t token, uint32_t chunkStart,
+                                          uint32_t count) {
+    LocalTensor<T> res = inResQueue_.AllocTensor<T>();
+    CopyInPad(res, residualGm_,
+              (token * static_cast<uint64_t>(numStreams_) + chunkStart) *
+                  static_cast<uint64_t>(groupSize_),
+              count * groupSize_);
+    inResQueue_.EnQue(res);
+  }
+
   __aicore__ inline void ProcessToken(uint64_t token) {
     const uint32_t numStreams = numStreams_;
     const uint32_t groupSize = groupSize_;
     const uint64_t resTokenBase =
         token * static_cast<uint64_t>(numStreams) * groupSize;
-    const uint64_t outTokenBase = token * static_cast<uint64_t>(groupSize);
-    const uint64_t gateBase = token * static_cast<uint64_t>(numStreams);
+    const uint64_t lastToken = firstToken_ + tokenCount_ - 1U;
+    const bool hasNextToken = token < lastToken;
 
-    // Gate row and output row: one transfer each per token. Both copies are
-    // issued before the first DeQue so the MTE2 transfers overlap.
-    LocalTensor<T> gateT = gateQueue_.AllocTensor<T>();
-    CopyInPad(gateT, gateGm_, gateBase, numStreams);
-    gateQueue_.EnQue(gateT);
-    LocalTensor<T> outT = outRowQueue_.AllocTensor<T>();
-    CopyInPad(outT, outputGm_, outTokenBase, groupSize);
-    outRowQueue_.EnQue(outT);
-
+    // With double buffering the gate/output rows of this token were staged by
+    // the previous iteration (or by Init); issue the next token's copies
+    // before draining the current slot so the MTE2 transfers run under this
+    // token's compute. Single buffering still pays the copy latency inline.
+    if (!rowPrefetch_) {
+      LocalTensor<T> gateT = gateQueue_.AllocTensor<T>();
+      CopyInPad(gateT, gateGm_, token * static_cast<uint64_t>(numStreams),
+                numStreams);
+      gateQueue_.EnQue(gateT);
+      LocalTensor<T> outT = outRowQueue_.AllocTensor<T>();
+      CopyInPad(outT, outputGm_, token * static_cast<uint64_t>(groupSize),
+                groupSize);
+      outRowQueue_.EnQue(outT);
+    }
     LocalTensor<T> gateIn = gateQueue_.DeQue<T>();
     LocalTensor<T> outIn = outRowQueue_.DeQue<T>();
+    if (rowPrefetch_ && hasNextToken) {
+      PrefetchGateAndOutRow(token + 1U);
+    }
     LocalTensor<float> gateFp32 = gateFp32Buf_.Get<float>();
     LocalTensor<float> outRowF = outRowFp32Buf_.Get<float>();
     ToFp32(gateFp32, gateIn, numStreams);
@@ -293,15 +333,6 @@ class KernelFusedGatedInjectGroupRmsNormRow {
       SyncScalarToVector();
     }
 
-    if (groupAligned_) {
-      // Prime the first batch so every later iteration can overlap the next
-      // residual transfer with the current batch compute.
-      const uint32_t firstSC = MinU32(sc_, numStreams);
-      LocalTensor<T> prime = inResQueue_.AllocTensor<T>();
-      CopyInPad(prime, residualGm_, resTokenBase, firstSC * groupSize);
-      inResQueue_.EnQue(prime);
-    }
-
     for (uint32_t chunkStart = 0; chunkStart < numStreams; chunkStart += sc_) {
       const uint32_t curSC = MinU32(sc_, numStreams - chunkStart);
       const uint32_t wc = curSC * groupSize;
@@ -320,24 +351,33 @@ class KernelFusedGatedInjectGroupRmsNormRow {
       if (groupAligned_) {
         // ---- one residual transfer for the whole stream batch ----
         LocalTensor<T> res = inResQueue_.DeQue<T>();
+        // The next batch is the next stream chunk of this token, or the first
+        // chunk of the next token: keeping the queue fed across the token
+        // boundary removes the bubble at the end of every token.
         const uint32_t nextStart = chunkStart + sc_;
-        const bool hasNext = nextStart < numStreams;
-        if (doubleBuffer_ && hasNext) {
-          const uint32_t nextSC = MinU32(sc_, numStreams - nextStart);
+        bool hasNextRes = nextStart < numStreams;
+        uint64_t nextResBase =
+            resTokenBase + static_cast<uint64_t>(nextStart) * groupSize;
+        uint32_t nextResCount =
+            hasNextRes ? MinU32(sc_, numStreams - nextStart) : 0U;
+        if (!hasNextRes && hasNextToken) {
+          hasNextRes = true;
+          nextResBase = (token + 1U) * static_cast<uint64_t>(numStreams) *
+                        groupSize;
+          nextResCount = MinU32(sc_, numStreams);
+        }
+        if (doubleBuffer_ && hasNextRes) {
           LocalTensor<T> nextRes = inResQueue_.AllocTensor<T>();
-          CopyInPad(nextRes, residualGm_,
-                    resTokenBase + static_cast<uint64_t>(nextStart) * groupSize,
-                    nextSC * groupSize);
+          CopyInPad(nextRes, residualGm_, nextResBase,
+                    nextResCount * groupSize);
           inResQueue_.EnQue(nextRes);
         }
         ToFp32(combined, res, wc);
         inResQueue_.FreeTensor(res);
-        if (!doubleBuffer_ && hasNext) {
-          const uint32_t nextSC = MinU32(sc_, numStreams - nextStart);
+        if (!doubleBuffer_ && hasNextRes) {
           LocalTensor<T> nextRes = inResQueue_.AllocTensor<T>();
-          CopyInPad(nextRes, residualGm_,
-                    resTokenBase + static_cast<uint64_t>(nextStart) * groupSize,
-                    nextSC * groupSize);
+          CopyInPad(nextRes, residualGm_, nextResBase,
+                    nextResCount * groupSize);
           inResQueue_.EnQue(nextRes);
         }
 
@@ -457,9 +497,10 @@ class KernelFusedGatedInjectGroupRmsNormRow {
   TPipe* pipe_ = nullptr;
   TQue<TPosition::VECIN, 2> inResQueue_;
   TQue<TPosition::VECOUT, 2> outQueue_;
-  TQue<TPosition::VECIN, 1> outRowQueue_;
-  TQue<TPosition::VECIN, 1> gateQueue_;
+  TQue<TPosition::VECIN, 2> outRowQueue_;
+  TQue<TPosition::VECIN, 2> gateQueue_;
   TQue<TPosition::VECIN, 1> weightQueue_;
+  TQue<TPosition::VECIN, 1> gammaQueue_;
   TBuf<TPosition::VECCALC> combinedBuf_;
   TBuf<TPosition::VECCALC> sqBuf_;
   TBuf<TPosition::VECCALC> outRowFp32Buf_;
@@ -491,6 +532,7 @@ class KernelFusedGatedInjectGroupRmsNormRow {
   float invGroupSize_ = 0.0f;
   bool allGatesRead_ = true;
   bool groupAligned_ = false;
+  bool rowPrefetch_ = false;
 };
 
 }  // namespace Fgigr

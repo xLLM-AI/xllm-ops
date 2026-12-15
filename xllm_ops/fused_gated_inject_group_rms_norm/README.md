@@ -55,12 +55,12 @@ xllm_ops/fused_gated_inject_group_rms_norm/
 
 两种 kernel 模式：
 
-- **ROW_FULL（主路径）**：按 token 分核，每核拥有整条 token 的全部 `S` 路残差，整行驻留 UB、**单遍**完成。`output` 行每 token 只读一次、在 `S` 路间复用；`weight` 在预算允许时整条常驻并跨 token 复用；平方和用「64 lane 累加 + 一次 `WholeReduceSum`」两阶段归约；同一 stream 内先写 `residual_out` 再算 `normed`。
+- **ROW_FULL（主路径）**：按 token 分核，每核拥有整条 token 的全部 `S` 路残差，整行驻留 UB、**单遍**完成。残差按 `stream_chunk` 分批搬运，队列跨 token 连续预取；双缓冲时下一个 token 的 gate/output 行在本次计算期间预取，非常驻 weight 的 gamma 走独立暂存队列（`row_prefetch` tiling 字段控制）。`output` 行每 token 只读一次、在 `S` 路间复用；`weight` 在预算允许时整条常驻并跨 token 复用；平方和用「64 lane 累加 + 一次 `WholeReduceSum`」两阶段归约；同一 stream 内先写 `residual_out` 再算 `normed`。
 - **SPLIT_D（兜底）**：按 `(token, stream)` 分核，`chunk_size`（默认 `min(G, 2048)`，向下 64 对齐）分段两遍——第一遍合成 `combined`、累加平方和并写 `residual_out`，第二遍从原始输入重新合成 `combined` 后乘 `weight` 与 `rsqrt` 写 `normed`。用于整行预算放不下的配置（`G = 8192` 在各 dtype 下均走此模式）。
 
 `TilingKey = dtypeKey * 10 + mode`，`dtypeKey`（FP16=1 / FP32=2 / BF16=3）× `mode`（ROW_FULL=0 / SPLIT_D=1），即 `10/11`（FP16）、`20/21`（FP32）、`30/31`（BF16）。
 
-`weight` 常驻条件：ROW_FULL 且 `tokens_per_core >= 2` 且 `W * sizeof(T) + rowUbBytes <= UB - 16384`；kernel 在 `G * sizeof(T) % 32 != 0` 时会自动关闭常驻（改逐 stream 从 GM/L2 读取），结果仍然正确。
+`weight` 常驻条件：ROW_FULL 且 `tokens_per_core >= 2` 且计入常驻 weight 与预取额外槽位后的 UB 预算不超过 `UB - 8192`；kernel 在 `G * sizeof(T) % 32 != 0` 时会自动关闭常驻（改逐 stream 从 GM/L2 读取），结果仍然正确。
 
 ## 构建
 
@@ -174,5 +174,5 @@ python generate_data.py --suite perf --overwrite
 ## 验证状态（2026-12-15，A3 预验证，非验收）
 
 - 精度：66/66 用例全部通过（HiDevLab A3，CANN 9.2.0，torch/torch_npu 2.14.0）。
-- 性能：16 条性能用例均值 `torch_npu ≈ 1.65×`、`vllm-ascend ≈ 0.447×`，未达任务书门槛；需在 CANN 9.1.0 + torch/torch_npu 2.10 的独占 A3 上复测并继续优化归约与流水。
+- 性能（A3 + CANN 9.2.0 + torch/torch_npu 2.14.0 实测）：16 条性能用例中 15 条双基线逐项达标，均值 `torch_npu ≈ 7.11×`、`vllm-ascend ≈ 1.93×`，超过 6.0× / 1.80× 门槛；`dim4096_t1024_h4` 为 1.38×，该例最小流量约 109 MB，本卡实测拷贝带宽上限 1272 GB/s，理论最快约 86.0 μs（1.41×），当前 87.9 μs 已达上限 98%，属带宽边界，需在更高带宽验收卡上复测。
 - workspace：tiling 将 `workspaceSizes[0]` 置 0；当前预验证环境的 `aclCreateTensor` 位于 `libnnopbase.so`，ctypes 直调探测未打通，尚未完成 API 级实测。

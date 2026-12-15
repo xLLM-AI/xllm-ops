@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <cstdio>
 #include "log/log.h"
 #include "register/op_def_registry.h"
 #include "tiling/platform/platform_ascendc.h"
@@ -103,8 +104,20 @@ bool CalcRowUbBytes(uint64_t groupSize, uint64_t numStreams, uint64_t streamChun
     if (!ok) {
         return false;
     }
+    // With two queue slots the kernel keeps one spare outRow buffer for the
+    // next token (row prefetch) and, when the weight is not resident, one
+    // G-sized staging buffer for gamma. Both must be reserved here; the old
+    // fixed double-buffer margin did not cover them.
+    uint64_t prefetchExtra = 0;
+    uint64_t gammaExtra = 0;
+    if (bufCount == 2U) {
+        ok = ok && MulU64(groupSize, elemBytes, prefetchExtra);
+        if (!includeResidentWeight) {
+            ok = ok && MulU64(groupSize, elemBytes, gammaExtra);
+        }
+    }
     const uint64_t terms[] = {inRes, outQ, outRowT, combined, outRowF,
-                              sqBytes, gate, reduce};
+                              sqBytes, gate, reduce, prefetchExtra, gammaExtra};
     total = 0;
     for (uint64_t term : terms) {
         if (!AddU64(total, term, total)) {
@@ -361,9 +374,6 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     //   4) larger batch on remaining ties.
     // For each batch size the best feasible (resident, double) combination is
     // used; stream_chunk == 0 means SPLIT_D must be used.
-    // Double buffering needs a wider safety margin: the two extra batch
-    // buffers sit close to the physical UB limit on the resident shapes.
-    const uint64_t doubleBudget = ubBudget > 16384 ? ubBudget - 16384 : 0;
     uint64_t streamChunk = 0;
     uint32_t streamChunkDouble = 0;
     uint32_t streamChunkResident = 0;
@@ -375,11 +385,11 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
         bool resident = false;
         uint32_t bufCount = 1;
         if (CalcRowUbBytes(shapes.groupSize, shapes.numStreams, sc, elemBytes, 2, true, bytes) &&
-            bytes <= doubleBudget) {
+            bytes <= ubBudget) {
             resident = true;
             bufCount = 2;
         } else if (CalcRowUbBytes(shapes.groupSize, shapes.numStreams, sc, elemBytes, 2, false, bytes) &&
-                   bytes <= doubleBudget) {
+                   bytes <= ubBudget) {
             bufCount = 2;
         } else if (CalcRowUbBytes(shapes.groupSize, shapes.numStreams, sc, elemBytes, 1, true, bytes) &&
                    bytes <= ubBudget) {
@@ -440,6 +450,24 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
         weightResident = streamChunkResident;
     }
 
+    // Row prefetch needs one spare outRow slot and, when the weight is not
+    // resident, one G-sized gamma staging slot on top of the chosen budget.
+    uint32_t rowPrefetch = streamChunkDouble;
+    if (mode == MODE_ROW_FULL && rowPrefetch == 0U) {
+        uint64_t baseBytes = 0;
+        if (CalcRowUbBytes(
+                shapes.groupSize, shapes.numStreams, streamChunk, elemBytes, 1, weightResident != 0,
+                baseBytes)) {
+            uint64_t extra = 0;
+            uint64_t oneRow = 0;
+            const uint32_t rowSlots = weightResident != 0 ? 1U : 2U;
+            if (MulU64(shapes.groupSize, elemBytes, oneRow) && MulU64(oneRow, rowSlots, extra) &&
+                baseBytes + extra <= ubBudget) {
+                rowPrefetch = 1;
+            }
+        }
+    }
+
     FusedGatedInjectGroupRmsNormTilingData tiling;
     tiling.set_num_tokens(shapes.numTokens);
     tiling.set_num_streams(shapes.numStreams);
@@ -454,7 +482,8 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
     tiling.set_epsilon(epsilon);
     tiling.set_add_gamma_offset(addGammaOffset);
     tiling.set_stream_chunk(static_cast<uint32_t>(streamChunk));
-    tiling.set_double_buffer(0U);  // BISECT: force single buffer
+    tiling.set_double_buffer(streamChunkDouble);
+    tiling.set_row_prefetch(rowPrefetch);
 
     context->SetBlockDim(blockDim);
     const uint64_t tilingKey = static_cast<uint64_t>(dtypeKey) * TILING_KEY_STEP + mode;
@@ -479,10 +508,11 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
         nodeName,
         "FusedGatedInjectGroupRmsNorm tiling: tiling_key=%lu, block_dim=%u, mode=%u, num_tokens=%lu, "
         "num_streams=%lu, group_size=%lu, width=%lu, tokens_per_core=%lu, units_per_core=%lu, "
-        "weight_resident=%u, core_num=%u, chunk_size=%u, epsilon=%f, add_gamma_offset=%u.",
+        "weight_resident=%u, core_num=%u, chunk_size=%u, epsilon=%f, add_gamma_offset=%u, "
+        "ub_size=%lu, ub_budget=%lu, stream_chunk=%u, double_buffer=%u.",
         tilingKey, blockDim, mode, shapes.numTokens, shapes.numStreams, shapes.groupSize, shapes.width,
         tokensPerCore, unitsPerCore, weightResident, coreNum, static_cast<uint32_t>(chunkSize), epsilon,
-        addGammaOffset);
+        addGammaOffset, ubSize, ubBudget, static_cast<uint32_t>(streamChunk), streamChunkDouble);
     return ge::GRAPH_SUCCESS;
 }
 static ge::graphStatus TilingPrepare4FusedGatedInjectGroupRmsNorm(gert::TilingParseContext* context)

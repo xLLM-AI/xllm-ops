@@ -70,6 +70,7 @@ extern "C" __global__ __aicore__ void fused_gated_inject_group_rms_norm(
   params.addGammaOffset = tilingData.add_gamma_offset;
   params.streamChunk = tilingData.stream_chunk;
   params.doubleBuffer = tilingData.double_buffer;
+  params.rowPrefetch = tilingData.row_prefetch;
 
   TPipe pipe;
   if (TILING_KEY_IS(10)) {
