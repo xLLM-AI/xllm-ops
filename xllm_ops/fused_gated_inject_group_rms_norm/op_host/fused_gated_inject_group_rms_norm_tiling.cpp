@@ -29,7 +29,8 @@ constexpr uint32_t TILING_KEY_STEP = 10;
 constexpr uint64_t UB_RESERVE_BYTES = 8192;
 constexpr uint64_t MISC_UB_BYTES = 4096;
 constexpr uint64_t CHUNK_SIZE_ALIGN = 64;
-constexpr uint64_t MAX_CHUNK_SIZE = 2048;
+constexpr uint64_t MAX_CHUNK_SIZE = 1024;
+constexpr uint64_t ROW_SQ_TILE = 4096;
 constexpr uint64_t BYTES_PER_FLOAT = 4;
 constexpr uint64_t SCALAR_UB_BYTES = 64;
 
@@ -92,7 +93,7 @@ bool CalcRowUbBytes(uint64_t groupSize, uint64_t numStreams, uint64_t streamChun
     ok = ok && MulU64(groupSize, elemBytes, outRowT);
     ok = ok && MulU64(wc, BYTES_PER_FLOAT, combined);
     ok = ok && MulU64(groupSize, BYTES_PER_FLOAT, outRowF);
-    const uint64_t sqChunk = std::min<uint64_t>(groupSize, MAX_CHUNK_SIZE);
+    const uint64_t sqChunk = std::min<uint64_t>(groupSize, ROW_SQ_TILE);
     ok = ok && MulU64(sqChunk, BYTES_PER_FLOAT, sqBytes);
     ok = ok && MulU64(numStreams, elemBytes, gate) &&
         AddU64(gate, SCALAR_UB_BYTES, gate);

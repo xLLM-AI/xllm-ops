@@ -49,7 +49,7 @@ namespace Fgigr {
 // batch. S is <= 8 in the supported production shapes.
 constexpr uint32_t ROW_MAX_GATE_SCALARS = 16U;
 // Square/reduce tile for G larger than this many FP32 elements.
-constexpr uint32_t ROW_SQ_CHUNK = 2048U;
+constexpr uint32_t ROW_SQ_CHUNK = 4096U;
 // A reduced row sum lives in its own 32 B slot so WholeReduceSum always writes
 // an aligned block.
 constexpr uint32_t ROW_SUM_SLOT_FLOATS = 8U;
@@ -201,6 +201,55 @@ class KernelFusedGatedInjectGroupRmsNormRow {
     }
   }
 
+  // combined[base .. base+G) += gate * output row, tiled by sqTile_.
+  __aicore__ inline void CombineStream(const LocalTensor<float>& combined,
+                                       int32_t base,
+                                       const LocalTensor<float>& outRowF,
+                                       float gate,
+                                       const LocalTensor<float>& sq) {
+    for (uint32_t off = 0; off < groupSize_; off += sqChunk_) {
+      const uint32_t n = MinU32(sqChunk_, groupSize_ - off);
+      Muls(sq, outRowF[static_cast<int32_t>(off)], gate,
+           static_cast<int32_t>(n));
+      PipeBarrier<PIPE_V>();
+      Add(combined[base + static_cast<int32_t>(off)],
+          combined[base + static_cast<int32_t>(off)], sq,
+          static_cast<int32_t>(n));
+      PipeBarrier<PIPE_V>();
+    }
+  }
+
+  // combined[base .. base+G) *= gamma(stream) then by inv, tiled by sqTile_.
+  __aicore__ inline void ScaleStream(const LocalTensor<float>& combined,
+                                     int32_t base, uint32_t stream,
+                                     float inv,
+                                     const LocalTensor<float>& sq) {
+    for (uint32_t off = 0; off < groupSize_; off += sqChunk_) {
+      const uint32_t n = MinU32(sqChunk_, groupSize_ - off);
+      if (weightResident_ != 0U) {
+        LoadGammaFp32(sq,
+                      weightLocal_[static_cast<int32_t>(
+                          static_cast<uint64_t>(stream) * groupSize_ + off)],
+                      n, addGammaOffset_);
+      } else {
+        LocalTensor<T> weightT = outRowQueue_.AllocTensor<T>();
+        CopyInPad(weightT, weightGm_,
+                  static_cast<uint64_t>(stream) * groupSize_ + off, n);
+        outRowQueue_.EnQue(weightT);
+        LocalTensor<T> weightIn = outRowQueue_.DeQue<T>();
+        LoadGammaFp32(sq, weightIn, n, addGammaOffset_);
+        outRowQueue_.FreeTensor(weightIn);
+      }
+      Mul(combined[base + static_cast<int32_t>(off)],
+          combined[base + static_cast<int32_t>(off)], sq,
+          static_cast<int32_t>(n));
+      PipeBarrier<PIPE_V>();
+    }
+    Muls(combined[base], combined[base], inv,
+         static_cast<int32_t>(groupSize_));
+    PipeBarrier<PIPE_V>();
+  }
+
   __aicore__ inline void ProcessToken(uint64_t token) {
     const uint32_t numStreams = numStreams_;
     const uint32_t groupSize = groupSize_;
@@ -295,14 +344,8 @@ class KernelFusedGatedInjectGroupRmsNormRow {
         // ---- combined[i * G] = residual + gate_i * output ----
         for (uint32_t i = 0; i < curSC; ++i) {
           const uint32_t gi = allGatesRead_ ? (chunkStart + i) : i;
-          Muls(sq, outRowF, gateVals[gi], static_cast<int32_t>(groupSize));
-          PipeBarrier<PIPE_V>();
-          const int32_t base = static_cast<int32_t>(i * groupSize);
-          Add(combined[base],
-              combined[base],
-              sq,
-              static_cast<int32_t>(groupSize));
-          PipeBarrier<PIPE_V>();
+          CombineStream(combined, static_cast<int32_t>(i * groupSize), outRowF,
+                        gateVals[gi], sq);
         }
 
         // ---- per-stream sum of squares, one accumulator reused ----
@@ -331,10 +374,7 @@ class KernelFusedGatedInjectGroupRmsNormRow {
           ToFp32(combined, res, groupSize);
           inResQueue_.FreeTensor(res);
 
-          Muls(sq, outRowF, gateVals[gi], static_cast<int32_t>(groupSize));
-          PipeBarrier<PIPE_V>();
-          Add(combined, combined, sq, static_cast<int32_t>(groupSize));
-          PipeBarrier<PIPE_V>();
+          CombineStream(combined, 0, outRowF, gateVals[gi], sq);
 
           ZeroReduceAcc(acc);
           for (uint32_t off = 0; off < groupSize; off += sqChunk_) {
@@ -376,18 +416,8 @@ class KernelFusedGatedInjectGroupRmsNormRow {
 
         // ---- normed: gamma and inv applied in place, then one transfer ----
         for (uint32_t i = 0; i < curSC; ++i) {
-          LoadGammaForStream(sq, chunkStart + i);
-          const int32_t base = static_cast<int32_t>(i * groupSize);
-          Mul(combined[base],
-              combined[base],
-              sq,
-              static_cast<int32_t>(groupSize));
-          PipeBarrier<PIPE_V>();
-          Muls(combined[base],
-               combined[base],
-               invVals[i],
-               static_cast<int32_t>(groupSize));
-          PipeBarrier<PIPE_V>();
+          ScaleStream(combined, static_cast<int32_t>(i * groupSize),
+                      chunkStart + i, invVals[i], sq);
         }
 
         LocalTensor<T> normOut = outQueue_.AllocTensor<T>();
@@ -409,16 +439,9 @@ class KernelFusedGatedInjectGroupRmsNormRow {
           ToFp32(combined, res, groupSize);
           inResQueue_.FreeTensor(res);
 
-          Muls(sq, outRowF, gateVals[gi], static_cast<int32_t>(groupSize));
-          PipeBarrier<PIPE_V>();
-          Add(combined, combined, sq, static_cast<int32_t>(groupSize));
-          PipeBarrier<PIPE_V>();
+          CombineStream(combined, 0, outRowF, gateVals[gi], sq);
 
-          LoadGammaForStream(sq, chunkStart + i);
-          Mul(combined, combined, sq, static_cast<int32_t>(groupSize));
-          PipeBarrier<PIPE_V>();
-          Muls(combined, combined, invVals[i], static_cast<int32_t>(groupSize));
-          PipeBarrier<PIPE_V>();
+          ScaleStream(combined, 0, chunkStart + i, invVals[i], sq);
 
           LocalTensor<T> normOut = outQueue_.AllocTensor<T>();
           FromFp32(normOut, combined, groupSize);
