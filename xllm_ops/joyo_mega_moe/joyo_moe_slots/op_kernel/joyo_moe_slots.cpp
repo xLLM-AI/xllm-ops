@@ -3,7 +3,7 @@
 #include "joyo_moe_metadata.h"
 
 // The caller fences publication and reuse of the SHMEM window on the stream.
-// Each padded row contains 15620 local positions at offset 4 * (rank % 2).
+// The local slots begin at (rank * kRows) % kSlotAlignment in each padded row.
 #ifdef JOYO_DIRECT_LAUNCH
 extern "C" __global__ __aicore__ void joyo_moe_slots(GM_ADDR base,
                                                      GM_ADDR result,

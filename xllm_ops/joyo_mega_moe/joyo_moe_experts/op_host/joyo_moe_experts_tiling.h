@@ -12,6 +12,11 @@ TILING_DATA_FIELD_DEF(uint32_t, width);
 TILING_DATA_FIELD_DEF(uint32_t, rows);
 TILING_DATA_FIELD_DEF(uint32_t, shared_rows);
 TILING_DATA_FIELD_DEF(uint32_t, head);
+TILING_DATA_FIELD_DEF(uint32_t, overlap);
+TILING_DATA_FIELD_DEF(uint32_t, valid_tokens);
+TILING_DATA_FIELD_DEF(uint32_t, capacity);
+TILING_DATA_FIELD_DEF(uint32_t, first_capacity);
+TILING_DATA_FIELD_DEF(float, routed_scale);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(JoyoMoeExperts, JoyoMoeExpertsTilingData)

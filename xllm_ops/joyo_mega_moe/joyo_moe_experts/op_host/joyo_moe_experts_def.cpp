@@ -79,6 +79,8 @@ class JoyoMoeExperts : public OpDef {
         .Format({ge::FORMAT_ND})
         .UnknownShapeFormat({ge::FORMAT_ND});
     this->Attr("sync").AttrType(REQUIRED).Int();
+    this->Attr("first_capacity").AttrType(REQUIRED).Int();
+    this->Attr("routed_scale").AttrType(REQUIRED).Float();
 
     OpAICoreConfig config;
     config.DynamicCompileStaticFlag(true)

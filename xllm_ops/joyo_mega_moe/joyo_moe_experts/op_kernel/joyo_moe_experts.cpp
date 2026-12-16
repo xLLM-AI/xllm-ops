@@ -3,8 +3,7 @@
 #include "joyo_moe_experts_pipeline.h"
 
 #if defined(JOYO_DIRECT_LAUNCH)
-extern "C" __global__ __aicore__ void joyo_ep16_routed_shared_tile_pipeline(
-    StripeArgs p) {
+extern "C" __global__ __aicore__ void joyo_moe_experts(StripeArgs p) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
   RunExperts(p);
 }
@@ -30,7 +29,9 @@ extern "C" __global__ __aicore__ void joyo_moe_experts(GM_ADDR sym_window,
   (void)workspace;
   // All AIC and AIV workers must take the same branch before the first fence.
   Catccos::Arch::ShmemComm group{Catccos::Arch::ShmemComm::Params(sym_window)};
-  if (group.GetRankSize() != 16 || group.GetRankIdx() >= 16) return;
+  if (static_cast<uint32_t>(group.GetRankSize()) != ::joyo::kEpSize ||
+      static_cast<uint32_t>(group.GetRankIdx()) >= ::joyo::kEpSize)
+    return;
   const StripeArgs p{sym_window,
                      x,
                      ids,
@@ -55,11 +56,13 @@ extern "C" __global__ __aicore__ void joyo_moe_experts(GM_ADDR sym_window,
                      t.rows,
                      t.shared_rows,
                      t.head,
-                     2U,
+                     t.overlap,
                      UpSlotBytes(t.rows, t.shared_rows, t.width),
                      ActSlotBytes(t.rows, t.shared_rows, t.width),
-                     1U,
-                     1U};
+                     t.valid_tokens,
+                     t.capacity,
+                     t.first_capacity,
+                     t.routed_scale};
   RunExperts(p);
 }
 #endif

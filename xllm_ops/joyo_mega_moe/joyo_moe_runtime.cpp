@@ -20,6 +20,8 @@
 
 namespace {
 uint8_t* window = nullptr;
+joyo::Request request{};
+joyo::Schedule schedule{};
 }  // namespace
 
 // Inspect before dispatch. The public pointer ABI cannot encode a weight
@@ -33,24 +35,33 @@ extern "C" int joyo_create_shmem_unique_id(aclshmemx_uniqueid_t* uid) {
   return aclshmemx_get_uniqueid(uid);
 }
 
+// Query model geometry before weights are loaded, then plan each request
+// before any collective operation or SHMEM allocation.
+extern "C" int joyo_moe_supports_model(const joyo::Request* args) {
+  return args && joyo::SupportsModel(*args);
+}
+
+extern "C" int joyo_moe_plan(const joyo::Request* args, joyo::Layout* layout) {
+  joyo::Schedule plan{};
+  if (!args || !layout || !joyo::SelectSchedule(*args, plan)) return 0;
+  *layout = {joyo::kRows, joyo::kSlotStride, joyo::kSlotAlignment};
+  return 1;
+}
+
 extern "C" int joyo_init_shmem_window(int rank,
-                                      int size,
-                                      const char* endpoint,
+                                      const joyo::Request* args,
                                       aclshmemx_uniqueid_t* groupId) {
-  if (window || size != 16 || rank < 0 || rank >= size) return -1;
+  if (window || !args || !groupId || rank < 0 ||
+      uint32_t(rank) >= args->epSize || !joyo::SelectSchedule(*args, schedule))
+    return -1;
+  request = *args;
   aclshmemx_init_attr_t attr{};
-  aclshmemx_uniqueid_t uid{};
   const int64_t heap = tileHeap + (64ULL << 20);
   attr.option_attr.data_op_engine_type = ACLSHMEM_DATA_OP_MTE;
-  int rc = groupId ? aclshmemx_set_attr_uniqueid_args(
-                         rank, size, heap, groupId, &attr)
-                   : set_attr(rank, size, heap, endpoint, &attr, &uid);
-  if (rc) {
-    return rc;
-  }
-  rc = aclshmemx_init_attr(
-      groupId ? ACLSHMEMX_INIT_WITH_UNIQUEID : ACLSHMEMX_INIT_WITH_DEFAULT,
-      &attr);
+  int rc = aclshmemx_set_attr_uniqueid_args(
+      rank, args->epSize, heap, groupId, &attr);
+  if (rc) return rc;
+  rc = aclshmemx_init_attr(ACLSHMEMX_INIT_WITH_UNIQUEID, &attr);
   if (rc) {
     return rc;
   }
@@ -69,16 +80,15 @@ extern "C" int joyo_release_shmem_window() {
   return shmem_finalize();
 }
 
-extern "C" int joyo_route_and_publish_ep16_tile(void* stream,
-                                                uint8_t* x,
-                                                uint8_t* router,
-                                                uint8_t* scores,
-                                                uint32_t rank) {
-  if (!window || rank >= 16 || !x || !router || !scores) return -1;
+extern "C" int joyo_moe_publish(void* stream,
+                                uint8_t* x,
+                                uint8_t* router,
+                                uint8_t* scores) {
+  if (!window || !x || !router || !scores) return -1;
   auto cores =
       platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
   joyo_project_router_and_publish_tokens<<<cores, nullptr, stream>>>(
-      x, router, window, window + 3 * packedBytes, rank, cores * 2);
+      x, router, window, window + joyo::kLocalExperts * packedBytes, cores * 2);
   aclshmemx_barrier_all_on_stream(stream);
   joyo_moe_scores<<<cores, nullptr, stream>>>(
       window, scores, shmemx_get_ffts_config(), cores * 2);
@@ -86,14 +96,12 @@ extern "C" int joyo_route_and_publish_ep16_tile(void* stream,
   return 0;
 }
 
-extern "C" int joyo_exchange_ep16_router_metadata(void* stream,
-                                                  uint8_t* input,
-                                                  uint8_t* output,
-                                                  uint32_t slots) {
-  // Only slot exchange is launched from the host. The score exchange is
-  // ordered immediately after the router projection in the combined entry.
-  constexpr uint64_t bytes = 3ULL * 249920 * 4;
-  if (!window || slots != 1 || !input || !output) return -1;
+extern "C" int joyo_moe_exchange_slots(void* stream,
+                                       uint8_t* input,
+                                       uint8_t* output) {
+  constexpr uint64_t bytes =
+      joyo::kLocalExperts * joyo::kPaddedTokens * sizeof(float);
+  if (!window || !input || !output) return -1;
   int rc = aclrtMemcpyAsync(
       window, tileHeap, input, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, stream);
   if (rc) return rc;

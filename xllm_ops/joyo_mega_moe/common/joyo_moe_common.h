@@ -6,6 +6,8 @@
 #define K_MAX_SHAPE_DIM 0
 #endif
 #include <cstdint>
+
+#include "joyo_moe_profile.h"
 // clang-format off
 #ifndef JOYO_DIRECT_LAUNCH
 // The CANN-generated OPP wrapper calls matmul::clearWorkspace on A3.
@@ -50,7 +52,7 @@ CATLASS_HOST_DEVICE WeightLayout weightLayout(uint32_t k,
 }
 #endif
 using Weight = Gemm::GemmType<bfloat16_t, WeightLayout>;
-constexpr int32_t weightKStride = weightNz ? 16 : 1;
+constexpr int32_t weightKStride = weightNz ? joyo::kBlock : 1;
 using Mmad = Gemm::Block::BlockMmad<Gemm::MmadAtlasA2Pingpong<true>,
                                     GemmShape<128, 256, 256>,
                                     GemmShape<128, 256, 64>,
@@ -58,13 +60,15 @@ using Mmad = Gemm::Block::BlockMmad<Gemm::MmadAtlasA2Pingpong<true>,
                                     Weight,
                                     Row>;
 
-// EP16 only. Dispatch reads X after the three routed expert banks.
-constexpr uint32_t localRows = 15620, modelDim = 6144, expertRows = 31239;
-constexpr uint64_t packedBytes = uint64_t(expertRows) * modelDim * 2;
-constexpr uint64_t w2Bytes = 4096ULL * modelDim * 2;
-constexpr uint64_t tileHeap = 3ULL << 30;
+// Published inputs start after the maximum output bank for each expert.
+constexpr uint32_t localRows = joyo::kRows, modelDim = joyo::kHidden;
+constexpr uint64_t packedBytes = uint64_t(joyo::kMaxCapacity) * modelDim * 2;
+constexpr uint64_t w2Bytes = uint64_t(joyo::kIntermediate) * modelDim * 2;
+constexpr uint64_t tileHeap = joyo::kWindowBytes;
 constexpr uint32_t sharedPad = weightNz ? 0 : 256;
-static_assert(3 * packedBytes + uint64_t(localRows) * modelDim * 2 <= tileHeap);
+static_assert(joyo::kLocalExperts * packedBytes +
+                  uint64_t(localRows) * modelDim * 2 <=
+              tileHeap);
 
 template <uint32_t chunk>
 CATLASS_DEVICE void copyRowsWithPitch(GM_ADDR weight,

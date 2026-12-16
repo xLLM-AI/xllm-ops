@@ -6,7 +6,6 @@
 
 namespace optiling {
 BEGIN_TILING_DATA_DEF(JoyoMoeRouterTilingData)
-TILING_DATA_FIELD_DEF(uint32_t, rank);
 TILING_DATA_FIELD_DEF(uint32_t, workers);
 END_TILING_DATA_DEF;
 

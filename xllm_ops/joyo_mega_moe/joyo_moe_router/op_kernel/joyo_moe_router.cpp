@@ -4,9 +4,16 @@
 
 namespace {
 
+// Two consecutive L1 loads form one K chunk. Each stripe pair rotates
+// the chunk order in opposite directions before the natural-order tail.
+constexpr uint32_t kRouterTileRows = 128;
+constexpr uint32_t kRouterTileK = 256;
+constexpr uint32_t kRouterChunkK = 2 * kRouterTileK;
+constexpr uint32_t kRouterChunks = ::joyo::kHidden / kRouterChunkK;
+constexpr uint32_t kRotatedStripes = 2 * (kRouterChunks - 1);
+static_assert(::joyo::kHidden % kRouterChunkK == 0 && kRouterChunks > 0);
+
 using RouterBase = Gemm::Tile::TileCopy<Arch::AtlasA2, Row, Weight, Row, void>;
-// This rank's first M tile need not start on a global K-order boundary.
-// The caller sets the global stripe separately for every intersecting span.
 template <class Copy, int32_t KStride = 1>
 struct LoadTileRouterChunk {
   Copy copy;
@@ -17,13 +24,15 @@ struct LoadTileRouterChunk {
                                  AscendC::GlobalTensor<bfloat16_t> const& src,
                                  DstLayout const& dl,
                                  SrcLayout const& sl) {
-    const uint32_t chunk = (count++ % 24) / 2;
+    const uint32_t chunk = (count++ % (2 * kRouterChunks)) / 2;
     uint32_t actual = chunk;
-    if (stripeIndex < 22) {
-      actual = (stripeIndex & 1) ? (stripeIndex / 2 + 11 - chunk) % 12
-                                 : (stripeIndex / 2 + chunk) % 12;
+    if (stripeIndex < kRotatedStripes) {
+      const uint32_t offset =
+          (stripeIndex & 1) ? kRouterChunks - 1 - chunk : chunk;
+      actual = (stripeIndex / 2 + offset) % kRouterChunks;
     }
-    const int32_t delta = (int32_t(actual) - int32_t(chunk)) * 512 * KStride;
+    const int32_t delta =
+        (int32_t(actual) - int32_t(chunk)) * int32_t(kRouterChunkK) * KStride;
     AscendC::GlobalTensor<bfloat16_t> ordered;
     ordered.SetGlobalBuffer(src.GetPhyAddr(0) + delta);
     copy(dst, ordered, dl, sl);
@@ -36,16 +45,15 @@ struct TileRouterCopies : RouterBase {
       LoadTileRouterChunk<RouterBase::CopyGmToL1B, weightKStride>;
 };
 
-// Local router projection uses the global 10496-row stripe number. The first
-// and last tiles on a rank can be partial. Never cross a stripe in one tile.
-using TileRouterBlock = Gemm::Block::BlockMmad<Gemm::MmadAtlasA2Pingpong<true>,
-                                               GemmShape<128, 64, 256>,
-                                               GemmShape<128, 64, 64>,
-                                               Row,
-                                               Weight,
-                                               Row,
-                                               void,
-                                               TileRouterCopies>;
+using TileRouterBlock =
+    Gemm::Block::BlockMmad<Gemm::MmadAtlasA2Pingpong<true>,
+                           GemmShape<kRouterTileRows, 64, kRouterTileK>,
+                           GemmShape<kRouterTileRows, 64, 64>,
+                           Row,
+                           Weight,
+                           Row,
+                           void,
+                           TileRouterCopies>;
 struct TileRouter : TileRouterBlock {
   CATLASS_DEVICE TileRouter(Arch::Resource<Arch::AtlasA2>& res)
       : TileRouterBlock(res) {}
@@ -61,10 +69,10 @@ CATLASS_DEVICE void ProjectRouterAndPublishTokens(GM_ADDR x,
                                                   GM_ADDR weight,
                                                   GM_ADDR scores,
                                                   GM_ADDR published,
-                                                  uint32_t rank,
                                                   uint32_t workers) {
   using namespace AscendC;
-  constexpr uint32_t rows = 15620, k = 6144, n = 48;
+  constexpr uint32_t rows = ::joyo::kRows, k = ::joyo::kHidden,
+                     n = ::joyo::kExperts;
   if constexpr (g_coreType == AscendC::AIC) {
     GlobalTensor<bfloat16_t> a, b, c;
     a.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(x));
@@ -72,30 +80,28 @@ CATLASS_DEVICE void ProjectRouterAndPublishTokens(GM_ADDR x,
     c.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(scores));
     Arch::Resource<Arch::AtlasA2> resource;
     TileRouter block(resource);
-    const uint32_t base = rank * rows;
-    uint32_t task = GetBlockIdx();
-    for (uint32_t begin = 0; begin < rows;) {
-      uint32_t stripe = (base + begin) / 10496;
-      uint32_t stop = (stripe + 1) * 10496 - base;
-      if (stop > rows || stripe >= 22) stop = rows;
-      block.stripe(stripe);
-      uint32_t tiles = (stop - begin + 127) / 128;
-      for (; task < tiles; task += GetBlockNum()) {
-        uint32_t row = begin + task * 128;
-        uint32_t m = stop - row < 128 ? stop - row : 128;
-        block(a[row * k],
-              layout::RowMajor(rows, k),
-              b,
-              weightLayout(k, n),
-              c[row * n],
-              layout::RowMajor(rows, n),
-              GemmCoord(m, n, k));
-      }
-      task -= tiles;
-      begin = stop;
+    // Match the per-rank BF16 projection in xLLM. K accumulation order
+    // matters when two tokens tie at the expert-choice cutoff. The last
+    // pair of stripes uses natural K order, including the partial tile.
+    constexpr uint32_t tiles = (rows + kRouterTileRows - 1) / kRouterTileRows;
+    const uint32_t cores = GetBlockNum();
+    const uint32_t tilesPerStripe = (tiles + cores - 1) / cores;
+    const uint32_t stripes = (tiles + tilesPerStripe - 1) / tilesPerStripe;
+    for (uint32_t task = GetBlockIdx(); task < tiles; task += cores) {
+      uint32_t stripe = task / tilesPerStripe;
+      block.stripe(stripe + 2 < stripes ? stripe : kRotatedStripes);
+      uint32_t row = task * kRouterTileRows;
+      uint32_t m = rows - row < kRouterTileRows ? rows - row : kRouterTileRows;
+      block(a[row * k],
+            layout::RowMajor(rows, k),
+            b,
+            weightLayout(k, n),
+            c[row * n],
+            layout::RowMajor(rows, n),
+            GemmCoord(m, n, k));
     }
   } else {
-    copyRowsWithPitch<6144>(x, published, rows, k, k, workers);
+    copyRowsWithPitch<k>(x, published, rows, k, k, workers);
   }
   AscendC::PipeBarrier<PIPE_ALL>();
 }
@@ -108,10 +114,9 @@ extern "C" __global__ __aicore__ void joyo_project_router_and_publish_tokens(
     GM_ADDR weight,
     GM_ADDR scores,
     GM_ADDR published,
-    uint32_t rank,
     uint32_t workers) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-  ProjectRouterAndPublishTokens(x, weight, scores, published, rank, workers);
+  ProjectRouterAndPublishTokens(x, weight, scores, published, workers);
 }
 #else
 extern "C" __global__ __aicore__ void joyo_moe_router(GM_ADDR x,
@@ -123,7 +128,6 @@ extern "C" __global__ __aicore__ void joyo_moe_router(GM_ADDR x,
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
   GET_TILING_DATA(t, tiling);
   (void)workspace;
-  ProjectRouterAndPublishTokens(
-      x, weight, scores, published, t.rank, t.workers);
+  ProjectRouterAndPublishTokens(x, weight, scores, published, t.workers);
 }
 #endif

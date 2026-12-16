@@ -4,6 +4,7 @@
 
 #include <cstdint>
 
+#include "joyo_moe_profile.h"
 #include "register/op_def_registry.h"
 #include "register/op_impl_registry.h"
 
@@ -64,7 +65,17 @@ struct Contract {
   }
 };
 
-constexpr Contract kSlots{"JoyoMoeSlots", ge::DT_FLOAT, 3, 249920, 48, 15624};
-constexpr Contract kScores{"JoyoMoeScores", ge::DT_BF16, 15620, 48, 249920, 48};
+constexpr Contract kSlots{"JoyoMoeSlots",
+                          ge::DT_FLOAT,
+                          ::joyo::kLocalExperts,
+                          ::joyo::kPaddedTokens,
+                          ::joyo::kExperts,
+                          ::joyo::kSlotStride};
+constexpr Contract kScores{"JoyoMoeScores",
+                           ge::DT_BF16,
+                           ::joyo::kRows,
+                           ::joyo::kExperts,
+                           ::joyo::kPaddedTokens,
+                           ::joyo::kExperts};
 
 }  // namespace ops::joyo_metadata

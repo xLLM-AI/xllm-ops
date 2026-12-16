@@ -47,21 +47,42 @@ exactly, and compares the final BF16 output against an analytical reference.
 | `joyo_moe_slots` | [3, 249920] FP32 one-based slot addresses, zero for a miss | [48, 15624] aligned owner slice |
 | `joyo_moe_experts` | Published tokens, expert IDs, weights, owner slots and scales | [15620, 6144] routed plus gated shared output |
 
-The input contains 125230 and 124678 valid tokens followed by 12 padding rows.
-Each expert selects 31239 tokens across the two samples, using top-p 0.125.
-The caller sorts scores and computes routing weights in FP32. Start reading
-the 15620 owner columns at offset 0 on even ranks and 4 on odd ranks. Routed
-FFNs have width 4096. Shared widths 8192 and 16384 use different stripe plans.
-The final routed contribution is scaled by 10.
+## Request planning
 
-`joyo_moe_runtime.cpp` builds the four device sources into a single host
-library. It owns one 3 GiB symmetric window per rank and an extra 64 MiB of
-heap capacity. Initialize once with a shared unique ID. Call
-`joyo_route_and_publish_ep16_tile`, compute expert choice, call
-`joyo_exchange_ep16_router_metadata`, derive owner weights, then call
-`joyo_ep16_tile_forward_published` on the same stream. Synchronize before
-releasing the window. All ranks must use the same format and stripe plan.
-Never interleave independent requests on a window.
+The compiled specialization is defined in `common/joyo_moe_profile.h`.
+Its model geometry and tile schedules are shared by the OPP and direct
+paths. The current geometry uses 6144 hidden channels, routed width 4096
+and shared width 8192 or 16384. The direct interface consumes a
+`joyo::Request`. Rebuild dependent clients when replacing the old
+fixed-shape libraries. The router computes stripe boundaries from the
+local shard and the device's cube core count. This preserves the local
+projection's BF16 accumulation order near expert-choice cutoffs.
+
+1. Call `joyo_moe_supports_model(&request)` with EP size, expert count,
+   hidden size, intermediate size and shared width before weight loading.
+2. Pass the actual valid token count, the first sample's capacity, the total
+   capacity per expert and the model's FP32 routed scale. Each sample
+   contributes `ceil(length * top_p)` selected tokens. The current two-sample
+   plan requires positive capacities, at most 32768 positions per expert,
+   a finite routed scale and 15620 tokens per rank after padding
+   (249905 through 249920 valid tokens in total).
+3. Call `joyo_moe_plan(&request, &layout)`. Both queries return 1 for
+   supported inputs and 0 otherwise. Use `layout.rows`, `layout.slotStride`
+   and `layout.slotAlignment` for allocation. The first owned column is
+   `(rank * layout.rows) % layout.slotAlignment`. Unsupported requests must
+   select the fallback before allocating a communication window.
+4. Initialize all ranks with `joyo_init_shmem_window(rank, &request, uid)`
+   using the same unique ID and request. The runtime reserves a 3 GiB
+   symmetric window per rank plus 64 MiB of heap capacity.
+5. On a single stream call `joyo_moe_publish`, perform expert choice,
+   call `joyo_moe_exchange_slots`, derive owner weights and call
+   `joyo_moe_forward`. Repeat for compatible layers. Synchronize before
+   `joyo_release_shmem_window()`. Never interleave requests on a window.
+
+For example, lengths (125230, 124678) at top-p 0.125 give 15654 and 15585
+selected tokens per expert. These values determine the live stripe boundaries.
+The caller computes routing weights in FP32. For C ABI call signatures
+and a complete run, see `test/python_test/test_joyo_mega_moe.py`.
 
 ## Registered operator build
 
@@ -75,8 +96,10 @@ bash build.sh -c ascend910_93 -n 'joyo_moe_router;joyo_moe_scores;joyo_moe_slots
 
 These low-level entries require a live EP16 SHMEM group. The caller must bind
 the score output and slot table to the window base and the published tokens
-to byte offset `3 * 31239 * 6144 * 2`. Pass the same window to the expert
-kernel. Fence publication and reuse across ranks, pass the local rank to
-the router, and supply `shmemx_get_ffts_config()` as the sync attribute of
-the communication kernels. The xLLM library handles this lifetime and ordering
-for both layouts.
+to byte offset `kLocalExperts * kMaxCapacity * kHidden * sizeof(BF16)`.
+Pass the same window to the expert kernel. Fence publication and reuse across
+ranks. Supply `shmemx_get_ffts_config()` as the sync attribute of the
+communication kernels. The expert entry also takes `first_capacity` (integer)
+and `routed_scale` (float). It reads the total capacity from the ID tensor
+and the valid token count from the sample offsets. The xLLM library handles
+this lifetime and ordering for both layouts.

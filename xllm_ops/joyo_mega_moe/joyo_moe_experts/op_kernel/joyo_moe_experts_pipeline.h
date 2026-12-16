@@ -5,17 +5,31 @@
 #include "joyo_moe_common.h"
 
 namespace {
+constexpr uint32_t kExpertRowBytes = modelDim * sizeof(bfloat16_t);
+constexpr uint32_t kRoutedFc1Width = 2 * ::joyo::kIntermediate;
+
+struct StripeArgs {
+  using Ptr = GM_ADDR;
+  Ptr window, x, ids, w1, w2, sw1, sw2, gate, slots, scales, bias;
+  Ptr packed, up, act, shared, logits, out, packedW2;
+  uint64_t sync;
+  uint32_t workers, width, rows, sharedRows, head, overlap, upSlot, actSlot;
+  uint32_t validTokens, capacity, firstCapacity;
+  float routedScale;
+};
+
 // Read only the slots belonging to this rank's experts. A source shard is
 // published once; the MTE transfer writes directly to the batched GEMM input.
 CATLASS_DEVICE void gatherExpertInputsByTokenId(GM_ADDR base,
                                                 GM_ADDR slots,
                                                 GM_ADDR result,
                                                 uint32_t count,
+                                                uint32_t validTokens,
                                                 uint64_t sync,
                                                 uint32_t stride) {
-  constexpr uint32_t rows = localRows, peers = 16;
+  constexpr uint32_t rows = localRows;
   AscendC::SetSyncBaseAddr(sync);
-  constexpr uint32_t width = 6144;
+  constexpr uint32_t width = modelDim;
   constexpr uint32_t buffers = 4;
   using Transfer =
       Catccos::Comm::Tile::TileRemoteCopy<Arch::AtlasA2,
@@ -40,7 +54,7 @@ CATLASS_DEVICE void gatherExpertInputsByTokenId(GM_ADDR base,
   uint32_t slot = 0;
   for (uint32_t i = AscendC::GetBlockIdx(); i < count; i += stride) {
     const uint32_t token = indices.GetValue(i);
-    if (token >= rows * peers) {
+    if (token >= validTokens) {
       continue;
     }
     const uint32_t peer = token / rows;
@@ -64,29 +78,27 @@ CATLASS_DEVICE void gatherExpertInputsByTokenId(GM_ADDR base,
 
 // The input ring and the FP32 accumulator are private to one vector core.
 // The ring is released by V only after Cast has consumed its BF16 row.
-CATLASS_DEVICE void fetchAndSumWeightedExpertOutputs(GM_ADDR base,
-                                                     GM_ADDR addresses,
-                                                     GM_ADDR factors,
-                                                     GM_ADDR result,
-                                                     uint64_t sync,
-                                                     uint32_t stride,
-                                                     uint32_t rows,
-                                                     GM_ADDR bias,
-                                                     uint32_t globalRow,
+CATLASS_DEVICE void fetchAndSumWeightedExpertOutputs(const StripeArgs& p,
+                                                     uint32_t begin,
+                                                     uint32_t end,
+                                                     uint32_t rank,
                                                      uint32_t sample) {
   using namespace AscendC;
-  SetSyncBaseAddr(sync);
-  constexpr uint32_t local = 3;
-  constexpr uint32_t d = 6144, depth = 4, bytes = d * 2;
+  SetSyncBaseAddr(p.sync);
+  constexpr uint32_t local = ::joyo::kLocalExperts, experts = ::joyo::kExperts;
+  constexpr uint32_t d = modelDim, depth = 4, bytes = kExpertRowBytes;
+  // The three experts occupy adjacent banks with the *live* expert capacity.
+  // Only the start of the published X shard uses the reserved bank stride.
+  const uint32_t maxPosition = local * p.capacity;
   GlobalTensor<float> labels;
-  labels.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(bias));
+  labels.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(p.bias));
   GlobalTensor<int32_t> slots;
   GlobalTensor<float> weights;
   GlobalTensor<bfloat16_t> src, dst;
-  slots.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(addresses));
-  weights.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(factors));
-  src.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(base));
-  dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(result));
+  slots.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(p.slots));
+  weights.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(p.scales));
+  src.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(p.window));
+  dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(p.out));
   LocalTensor<bfloat16_t> ring(TPosition::VECIN, 0, d * depth);
   LocalTensor<float> temp(TPosition::VECCALC, bytes * depth, d);
   LocalTensor<float> sum(TPosition::VECCALC, bytes * (depth + 2), d);
@@ -101,32 +113,32 @@ CATLASS_DEVICE void fetchAndSumWeightedExpertOutputs(GM_ADDR base,
     SetFlag<HardEvent::V_MTE2>(j);
   }
   SetFlag<HardEvent::MTE3_V>(0);
-  for (uint32_t row = GetBlockIdx(); row < rows; row += stride) {
+  for (uint32_t row = begin + GetBlockIdx(); row < end; row += p.workers) {
     // Routing orders expert slots by sample; token IDs need not be contiguous.
-    auto first =
-        globalRow + row < 249908 && labels.GetValue(globalRow + row) == 0.0f;
+    const uint32_t token = rank * localRows + row;
+    const bool first = token < p.validTokens && labels.GetValue(token) == 0.0f;
     if (first != (sample == 0)) continue;
     uint32_t count = 0, done = 0;
     float pending[depth];
     // Drain the ring after the final expert, never truncating heavily routed
     // tokens.
-    for (uint32_t e = 0; e < 48 || done < count; ++e) {
-      if (e < 48) {
-        const uint32_t pos = slots.GetValue(row * 48 + e);
-        if (!pos || pos > local * expertRows) {
+    for (uint32_t e = 0; e < experts || done < count; ++e) {
+      if (e < experts) {
+        const uint32_t pos = slots.GetValue(row * experts + e);
+        if (!pos || pos > maxPosition) {
           continue;
         }
         const uint32_t j = count % depth;
         WaitFlag<HardEvent::V_MTE2>(j);
         auto target = tla::MakeTensor(ring[j * d], line, Arch::PositionUB{});
-        auto ptr =
-            reinterpret_cast<__gm__ bfloat16_t*>(base) + uint64_t(pos - 1) * d;
+        auto ptr = reinterpret_cast<__gm__ bfloat16_t*>(p.window) +
+                   uint64_t(pos - 1) * d;
         GlobalTensor<bfloat16_t> sourceRow;
         sourceRow.SetGlobalBuffer(ptr);
         auto origin = tla::MakeTensor(sourceRow, line, Arch::PositionGM{});
         get(target, origin, e / local, j);
         SetFlag<HardEvent::MTE2_V>(j);
-        pending[j] = weights.GetValue(row * 48 + e);
+        pending[j] = weights.GetValue(row * experts + e);
         ++count;
         if (count - done < depth) {
           continue;
@@ -166,7 +178,7 @@ CATLASS_DEVICE void fetchAndSumWeightedExpertOutputs(GM_ADDR base,
   PipeBarrier<PIPE_ALL>();
 }
 
-// Each AIV handles 4096 channels. Two slots alternate gate and up transfers.
+// Each AIV handles one intermediate tile. Two slots alternate gate and up.
 // Inputs and outputs have separate events and a single writer reuses FP32
 // scratch.
 CATLASS_DEVICE void swigluTiles(GM_ADDR input,
@@ -176,7 +188,7 @@ CATLASS_DEVICE void swigluTiles(GM_ADDR input,
                                 uint32_t workers,
                                 uint32_t padding = 0) {
   using namespace AscendC;
-  constexpr uint32_t tileWidth = 4096, bytes = tileWidth * 2;
+  constexpr uint32_t tileWidth = ::joyo::kIntermediate, bytes = tileWidth * 2;
   GlobalTensor<bfloat16_t> src, dst;
   src.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(input));
   dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(output));
@@ -319,9 +331,10 @@ CATLASS_DEVICE void mergeExpertOutputs(GM_ADDR routed,
                                        GM_ADDR shared,
                                        GM_ADDR gates,
                                        uint32_t rows,
-                                       uint32_t workers) {
+                                       uint32_t workers,
+                                       float routedScale) {
   using namespace AscendC;
-  constexpr uint32_t d = 6144, bytes = d * 2;
+  constexpr uint32_t d = modelDim, bytes = kExpertRowBytes;
   GlobalTensor<bfloat16_t> r, s;
   r.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(routed));
   s.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(shared));
@@ -334,7 +347,7 @@ CATLASS_DEVICE void mergeExpertOutputs(GM_ADDR routed,
     SetFlag<HardEvent::MTE3_V>(j);
   }
   constexpr uint32_t batch = 64;
-  constexpr uint32_t lane = batch * 16;
+  constexpr uint32_t lane = batch * ::joyo::kGateWidth;
   constexpr uint32_t start = 10 * bytes;
   static_assert(start + lane * 10 <= 192 * 1024);
   GlobalTensor<bfloat16_t> logits;
@@ -347,10 +360,11 @@ CATLASS_DEVICE void mergeExpertOutputs(GM_ADDR routed,
     uint32_t row = (GetBlockIdx() + i / batch * workers) * batch + i % batch;
     if (row >= rows) break;
     if (i % batch == 0) {
-      // Gate GEMM stores one logit plus 15 padding columns per row.
-      uint32_t n = (rows - row < batch ? rows - row : batch) * 16;
+      // Gate GEMM stores one logit per padded row.
+      uint32_t n =
+          (rows - row < batch ? rows - row : batch) * ::joyo::kGateWidth;
       PipeBarrier<PIPE_ALL>();
-      DataCopy(raw, logits[row * 16], n);
+      DataCopy(raw, logits[row * ::joyo::kGateWidth], n);
       SetFlag<HardEvent::MTE2_V>(0);
       WaitFlag<HardEvent::MTE2_V>(0);
       Cast(prob, raw, RoundMode::CAST_NONE, n);
@@ -370,7 +384,7 @@ CATLASS_DEVICE void mergeExpertOutputs(GM_ADDR routed,
       SetFlag<HardEvent::V_S>(0);
       WaitFlag<HardEvent::V_S>(0);
     }
-    const float gate = prob.GetValue(i % batch * 16);
+    const float gate = prob.GetValue(i % batch * ::joyo::kGateWidth);
     auto left = input[2 * j * d];
     auto right = input[(2 * j + 1) * d];
     auto out = output[j * d];
@@ -382,7 +396,7 @@ CATLASS_DEVICE void mergeExpertOutputs(GM_ADDR routed,
     Cast(a, left, RoundMode::CAST_NONE, d);
     Cast(b, right, RoundMode::CAST_NONE, d);
     PipeBarrier<PIPE_V>();
-    Muls(a, a, 10.0f, d);
+    Muls(a, a, routedScale, d);
     Muls(b, b, gate, d);
     PipeBarrier<PIPE_V>();
     Cast(left, a, RoundMode::CAST_RINT, d);
@@ -418,19 +432,24 @@ struct ExpertStripe {
   uint32_t expert, offset, count;
 };
 
-constexpr uint32_t firstCapacity = 15654, secondCapacity = 15585;
-static_assert(firstCapacity + secondCapacity == expertRows);
-
 struct StripeLayout {
-  uint32_t rows, head, firstExpert, first, second, sample0, tasks;
+  uint32_t rows, head, capacity, firstCapacity, secondCapacity;
+  uint32_t firstExpert, first, second, sample0, tasks;
 
-  CATLASS_DEVICE StripeLayout(uint32_t r, uint32_t request) : rows(r) {
-    head = request && request < r ? request : r;
-    firstExpert = 1 + (firstCapacity - head + r - 1) / r;
-    first = (firstCapacity + r - 1) / r;
-    second = (secondCapacity + r - 1) / r;
-    sample0 = firstExpert + 2 * first;
-    tasks = sample0 + 3 * second;
+  CATLASS_DEVICE explicit StripeLayout(const StripeArgs& p)
+      : rows(p.rows),
+        capacity(p.capacity),
+        firstCapacity(p.firstCapacity),
+        secondCapacity(p.capacity - p.firstCapacity) {
+    // A short first sample may fit entirely in the first stripe, even when
+    // the profile does not request a separate head.
+    head = p.head && p.head < rows ? p.head : rows;
+    if (head > firstCapacity) head = firstCapacity;
+    firstExpert = 1 + (firstCapacity - head + rows - 1) / rows;
+    first = (firstCapacity + rows - 1) / rows;
+    second = (secondCapacity + rows - 1) / rows;
+    sample0 = firstExpert + (::joyo::kLocalExperts - 1) * first;
+    tasks = sample0 + ::joyo::kLocalExperts * second;
   }
 
   CATLASS_DEVICE ExpertStripe at(uint32_t task) const {
@@ -447,7 +466,7 @@ struct StripeLayout {
     }
     uint32_t left = (tail ? secondCapacity : firstCapacity) - start;
     return {id,
-            id * uint32_t(expertRows) + (tail ? firstCapacity : 0) + start,
+            id * capacity + (tail ? firstCapacity : 0) + start,
             left < rows ? left : rows};
   }
 };
@@ -471,8 +490,7 @@ CATLASS_DEVICE void projectRows(TileResource& res,
   Projection::run(params, res);
 }
 
-// Keep the original non-shuffled accumulation order for the final 16-column
-// gate.
+// Keep the original non-shuffled accumulation order for the shared gate.
 CATLASS_DEVICE void projectGate(TileResource& res,
                                 GM_ADDR x,
                                 GM_ADDR w,
@@ -482,106 +500,55 @@ CATLASS_DEVICE void projectGate(TileResource& res,
   a.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(x));
   b.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(w));
   c.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(y));
-  auto la = layout::RowMajor(localRows, 6144);
-  auto lb = weightLayout(6144, 16);
-  auto lc = layout::RowMajor(localRows, 16);
+  constexpr uint32_t columns = ::joyo::kGateWidth;
+  auto la = layout::RowMajor(localRows, modelDim);
+  auto lb = weightLayout(modelDim, columns);
+  auto lc = layout::RowMajor(localRows, columns);
   for (uint32_t row = AscendC::GetBlockIdx() * 128; row < localRows;
        row += 128 * AscendC::GetBlockNum()) {
     auto m = localRows - row < 128 ? localRows - row : 128;
-    block(a[row * 6144], la, b, lb, c[row * 16], lc, GemmCoord(m, 16, 6144));
+    block(a[row * modelDim],
+          la,
+          b,
+          lb,
+          c[row * columns],
+          lc,
+          GemmCoord(m, columns, modelDim));
   }
   AscendC::PipeBarrier<PIPE_ALL>();
 }
 
-struct StripeArgs {
-  using Ptr = GM_ADDR;
-  Ptr window, x, ids, w1, w2, sw1, sw2, gate, slots, scales, bias;
-  Ptr packed, up, act, shared, logits, out, packedW2;
-  uint64_t sync;
-  uint32_t workers, width, rows, sharedRows, head, overlap, upSlot, actSlot;
-  uint32_t published, returnMode;
-};
-
-CATLASS_DEVICE void combineStripe(const StripeArgs& p,
-                                  uint32_t sample,
-                                  uint32_t part,
-                                  uint32_t parts,
-                                  uint32_t rank) {
-  uint32_t begin = localRows * part / parts,
-           end = localRows * (part + 1) / parts;
-  fetchAndSumWeightedExpertOutputs(p.window,
-                                   p.slots + begin * 48 * 4,
-                                   p.scales + begin * 48 * 4,
-                                   p.out + begin * 6144 * 2,
-                                   p.sync,
-                                   p.workers,
-                                   end - begin,
-                                   p.bias,
-                                   rank * localRows + begin,
-                                   sample);
-}
-
-// Return boundaries use cumulative row counts, so rounding at one tick
-// cannot drop or duplicate a row at the next. Shared FC1 costs twice FC2.
-CATLASS_DEVICE uint32_t tailReturnBoundary(const StripeArgs& p,
-                                           uint32_t part,
-                                           uint32_t parts) {
-  const uint32_t done = p.overlap + part;
-  const uint32_t early = p.overlap * p.sharedRows;
-  const uint32_t skip = early < localRows ? early : localRows;
-  const uint32_t fc1 = done * p.sharedRows;
-  const uint32_t fc2 = done > 2 ? (done - 2) * p.sharedRows : 0;
-  const uint32_t work = 2 * ((fc1 < localRows ? fc1 : localRows) - skip) +
-                        (fc2 < localRows ? fc2 : localRows);
-  const uint32_t total = 3 * localRows - 2 * skip;
-  const uint32_t weight = p.returnMode - 1;
-  return ((4 - weight) * (localRows * part / parts) +
-          weight * (localRows * work / total)) /
-         4;
-}
-
+// Cumulative boundaries partition the return evenly without dropping rows
+// when the number of ticks does not divide the number of local tokens.
 CATLASS_DEVICE void combineReleasedRows(const StripeArgs& p,
                                         uint32_t part,
                                         uint32_t parts,
                                         uint32_t rank) {
-  const uint32_t begin = tailReturnBoundary(p, part, parts);
-  const uint32_t end = tailReturnBoundary(p, part + 1, parts);
+  const uint32_t begin = localRows * part / parts;
+  const uint32_t end = localRows * (part + 1) / parts;
   // The two predicates are complementary even for interleaved samples.
   // The selected sample explicitly writes zero for empty and padded rows.
   for (uint32_t sample = 0; sample < 2; ++sample) {
-    fetchAndSumWeightedExpertOutputs(p.window,
-                                     p.slots + begin * 48 * 4,
-                                     p.scales + begin * 48 * 4,
-                                     p.out + begin * 6144 * 2,
-                                     p.sync,
-                                     p.workers,
-                                     end - begin,
-                                     p.bias,
-                                     rank * localRows + begin,
-                                     sample);
+    fetchAndSumWeightedExpertOutputs(p, begin, end, rank, sample);
   }
 }
 
 // AIC and AIV execute identical, rank-independent tick counts. A stripe tail
 // changes only the transfer/GEMM shape, never the number of mixed barriers.
 CATLASS_DEVICE void ep16StripePipeline(const StripeArgs& p, TileResource* res) {
-  const StripeLayout plan(p.rows, p.head);
+  const StripeLayout plan(p);
   const uint32_t r = p.rows, sr = p.sharedRows, tasks = plan.tasks;
-  const uint32_t release0 = plan.sample0 + 3, release1 = tasks + 3;
+  const uint32_t release = tasks + 3;
   const uint32_t sharedTasks = (localRows + sr - 1) / sr;
-  const uint32_t sharedStart = release1 - p.overlap;
+  const uint32_t sharedStart = release - p.overlap;
   const uint32_t end = sharedStart + sharedTasks + 2;
-  const uint32_t pad = p.width == 16384 ? sharedPad : 0;
+  const uint32_t pad = p.width == ::joyo::kMaxSharedWidth ? sharedPad : 0;
   const uint32_t pitch = p.width + pad;
-  auto input = p.window + 3 * packedBytes;
+  auto input = p.window + ::joyo::kLocalExperts * packedBytes;
   uint32_t rank = 0;
   if constexpr (g_coreType == AscendC::AIV) {
     Catccos::Arch::ShmemComm comm{Catccos::Arch::ShmemComm::Params(p.window)};
     rank = comm.GetRankIdx();
-    if (!p.published) {
-      copyRowsWithPitch<6144>(p.x, input, localRows, 6144, 6144, p.workers);
-      comm.CrossRankSync();
-    }
   }
   // Shared FC1 may occupy up to two empty FC1 slots at the routed tail.
   // Use absolute tick parity and the larger of the routed and shared
@@ -589,7 +556,7 @@ CATLASS_DEVICE void ep16StripePipeline(const StripeArgs& p, TileResource* res) {
   for (uint32_t t = 0; t < end; ++t) {
     uint32_t now = t % 2, prev = now ^ 1;
     if constexpr (g_coreType == AscendC::AIV) {
-      if ((!p.returnMode && t == release0) || t == release1) {
+      if (t == release) {
         Catccos::Arch::ShmemComm comm{
             Catccos::Arch::ShmemComm::Params(p.window)};
         comm.CrossRankSync();
@@ -597,9 +564,10 @@ CATLASS_DEVICE void ep16StripePipeline(const StripeArgs& p, TileResource* res) {
       if (t < tasks) {
         auto a = plan.at(t);
         gatherExpertInputsByTokenId(input,
-                                    p.ids + a.offset * 4,
-                                    p.packed + now * r * 6144 * 2,
+                                    p.ids + a.offset * sizeof(int32_t),
+                                    p.packed + now * r * kExpertRowBytes,
                                     a.count,
+                                    p.validTokens,
                                     p.sync,
                                     p.workers);
       }
@@ -608,7 +576,7 @@ CATLASS_DEVICE void ep16StripePipeline(const StripeArgs& p, TileResource* res) {
         swigluTiles(p.up + now * p.upSlot,
                     p.act + now * p.actSlot,
                     a.count,
-                    4096,
+                    ::joyo::kIntermediate,
                     p.workers);
       }
       if (t > sharedStart && t <= sharedStart + sharedTasks) {
@@ -620,58 +588,52 @@ CATLASS_DEVICE void ep16StripePipeline(const StripeArgs& p, TileResource* res) {
                     p.workers,
                     pad);
       }
-      if (p.returnMode) {
-        if (t >= release1)
-          combineReleasedRows(p, t - release1, end - release1, rank);
-      } else {
-        if (t >= release0 && t < release1)
-          combineStripe(p, 0, t - release0, 3 * plan.second, rank);
-        if (t >= release1)
-          combineStripe(p, 1, t - release1, end - release1, rank);
+      if (t >= release) {
+        combineReleasedRows(p, t - release, end - release, rank);
       }
       if (t == 2 && pad) {
-        copyRowsWithPitch<8192>(
-            p.sw2, p.packedW2, 6144, p.width, pitch, p.workers);
+        copyRowsWithPitch<::joyo::kNarrowSharedWidth>(
+            p.sw2, p.packedW2, modelDim, p.width, pitch, p.workers);
       }
     } else {
       if (t >= 1 && t < tasks + 1) {
         auto a = plan.at(t - 1);
         projectRows<TallProjection>(*res,
-                                    p.packed + prev * r * 6144 * 2,
+                                    p.packed + prev * r * kExpertRowBytes,
                                     p.w1 + a.expert * w2Bytes * 2,
                                     p.up + prev * p.upSlot,
                                     a.count,
-                                    8192,
-                                    6144);
+                                    kRoutedFc1Width,
+                                    modelDim);
       }
-      if (t >= 3 && t < release1) {
+      if (t >= 3 && t < release) {
         auto a = plan.at(t - 3);
         projectRows<TallProjection>(*res,
                                     p.act + prev * p.actSlot,
                                     p.w2 + a.expert * w2Bytes,
-                                    p.window + a.offset * 6144 * 2,
+                                    p.window + a.offset * kExpertRowBytes,
                                     a.count,
-                                    6144,
-                                    4096);
+                                    modelDim,
+                                    ::joyo::kIntermediate);
       }
       if (t >= sharedStart && t < sharedStart + sharedTasks) {
         uint32_t begin = (t - sharedStart) * sr, left = localRows - begin;
         projectRows<WideProjection>(*res,
-                                    p.x + begin * 6144 * 2,
+                                    p.x + begin * kExpertRowBytes,
                                     p.sw1,
                                     p.up + prev * p.upSlot,
                                     left < sr ? left : sr,
                                     p.width * 2,
-                                    6144);
+                                    modelDim);
       }
       if (t >= sharedStart + 2) {
         uint32_t begin = (t - sharedStart - 2) * sr, left = localRows - begin;
         projectRows<TallProjection>(*res,
                                     p.act + prev * p.actSlot,
                                     pad ? p.packedW2 : p.sw2,
-                                    p.shared + begin * 6144 * 2,
+                                    p.shared + begin * kExpertRowBytes,
                                     left < sr ? left : sr,
-                                    6144,
+                                    modelDim,
                                     p.width,
                                     pad);
       }
@@ -687,38 +649,61 @@ CATLASS_DEVICE void ep16StripePipeline(const StripeArgs& p, TileResource* res) {
   }
   AscendC::SyncAll<false>();
   if constexpr (g_coreType == AscendC::AIV) {
-    mergeExpertOutputs(p.out, p.shared, p.logits, localRows, p.workers);
+    mergeExpertOutputs(
+        p.out, p.shared, p.logits, localRows, p.workers, p.routedScale);
   }
 }
 
 // Private to this rank. Peer loads are confined to the bank and the input
 // before packedOffset. No reuse of either published region during this kernel.
-constexpr uint64_t packedOffset = 1284ULL << 20, actOffset = 1476ULL << 20;
-constexpr uint64_t sharedOffset = 1996ULL << 20, gateOffset = 2180ULL << 20;
-constexpr uint64_t weightOffset = 2184ULL << 20, upOffset = 2384ULL << 20;
-static_assert(3 * packedBytes + localRows * modelDim * 2 <= packedOffset);
-static_assert(packedOffset + 2 * 8192 * modelDim * 2 <= actOffset);
-static_assert(actOffset + 2 * 8192 * (16384 + sharedPad) * 2 <= sharedOffset);
-static_assert(sharedOffset + localRows * modelDim * 2 <= gateOffset);
-static_assert(gateOffset + localRows * 16 * 2 <= weightOffset);
-static_assert(weightOffset + 6144ULL * (16384 + sharedPad) * 2 <= upOffset);
-static_assert(upOffset + 2 * 5376ULL * 16384 * 4 <= tileHeap);
-static_assert(upOffset + 2 * 8192ULL * 8192 * 4 <= tileHeap);
+// Keep all private buffers aligned to 4 MiB independent of the live capacity.
+// The routed and shared stages reuse the same pair of up and activation slots.
+constexpr uint64_t AlignScratch(uint64_t offset) {
+  constexpr uint64_t alignment = 4ULL << 20;
+  return (offset + alignment - 1) / alignment * alignment;
+}
+constexpr uint64_t kShardBytes = uint64_t(localRows) * kExpertRowBytes;
+constexpr uint64_t kPaddedSharedWidth = ::joyo::kMaxSharedWidth + sharedPad;
+constexpr uint64_t packedOffset =
+    AlignScratch(::joyo::kLocalExperts * packedBytes + kShardBytes);
+constexpr uint64_t actOffset = AlignScratch(
+    packedOffset + 2ULL * ::joyo::kMaxStripeRows * kExpertRowBytes);
+constexpr uint64_t sharedOffset =
+    AlignScratch(actOffset + 2ULL * ::joyo::kMaxStripeRows *
+                                 kPaddedSharedWidth * sizeof(bfloat16_t));
+constexpr uint64_t gateOffset = AlignScratch(sharedOffset + kShardBytes);
+constexpr uint64_t weightOffset = AlignScratch(
+    gateOffset + uint64_t(localRows) * ::joyo::kGateWidth * sizeof(bfloat16_t));
+constexpr uint64_t upOffset =
+    AlignScratch(weightOffset + kPaddedSharedWidth * kExpertRowBytes);
+
+// The routed FC1 and both shared FC1 plans fit the symmetric heap.
+static_assert(upOffset + 2ULL * ::joyo::kMaxStripeRows * kRoutedFc1Width *
+                             sizeof(bfloat16_t) <=
+              tileHeap);
+static_assert(upOffset + 2ULL * ::joyo::kWideSharedRows *
+                             ::joyo::kMaxSharedWidth * 2 * sizeof(bfloat16_t) <=
+              tileHeap);
+static_assert(upOffset + 2ULL * ::joyo::kNarrowSharedRows *
+                             ::joyo::kNarrowSharedWidth * 2 *
+                             sizeof(bfloat16_t) <=
+              tileHeap);
 
 CATLASS_HOST_DEVICE uint32_t UpSlotBytes(uint32_t rows,
                                          uint32_t sharedRows,
                                          uint32_t width) {
-  const uint32_t routed = rows * 8192 * 2;
-  const uint32_t shared = sharedRows * width * 4;
+  const uint32_t routed = rows * kRoutedFc1Width * sizeof(bfloat16_t);
+  const uint32_t shared = sharedRows * width * 2 * sizeof(bfloat16_t);
   return routed > shared ? routed : shared;
 }
 
 CATLASS_HOST_DEVICE uint32_t ActSlotBytes(uint32_t rows,
                                           uint32_t sharedRows,
                                           uint32_t width) {
-  const uint32_t pitch = width + (width == 16384 ? sharedPad : 0);
-  const uint32_t routed = rows * 4096 * 2;
-  const uint32_t shared = sharedRows * pitch * 2;
+  const uint32_t pitch =
+      width + (width == ::joyo::kMaxSharedWidth ? sharedPad : 0);
+  const uint32_t routed = rows * ::joyo::kIntermediate * sizeof(bfloat16_t);
+  const uint32_t shared = sharedRows * pitch * sizeof(bfloat16_t);
   return routed > shared ? routed : shared;
 }
 

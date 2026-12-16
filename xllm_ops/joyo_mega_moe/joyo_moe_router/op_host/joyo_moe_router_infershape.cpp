@@ -15,16 +15,17 @@ ge::graphStatus InferShape(gert::InferShapeContext* context) {
   auto* scores = context->GetOutputShape(0);
   auto* published = context->GetOutputShape(1);
   if (x == nullptr || weight == nullptr || scores == nullptr ||
-      published == nullptr || !Matches(*x, kRows, kHidden, true) ||
-      !Matches(*weight, kExperts, kHidden, true)) {
+      published == nullptr ||
+      !Matches(*x, ::joyo::kRows, ::joyo::kHidden, true) ||
+      !Matches(*weight, ::joyo::kExperts, ::joyo::kHidden, true)) {
     return ge::GRAPH_FAILED;
   }
   scores->SetDimNum(2);
-  scores->SetDim(0, kRows);
-  scores->SetDim(1, kExperts);
+  scores->SetDim(0, ::joyo::kRows);
+  scores->SetDim(1, ::joyo::kExperts);
   published->SetDimNum(2);
-  published->SetDim(0, kRows);
-  published->SetDim(1, kHidden);
+  published->SetDim(0, ::joyo::kRows);
+  published->SetDim(1, ::joyo::kHidden);
   return ge::GRAPH_SUCCESS;
 }
 

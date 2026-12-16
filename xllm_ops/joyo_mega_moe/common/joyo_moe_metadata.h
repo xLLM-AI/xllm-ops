@@ -11,11 +11,11 @@ CATLASS_DEVICE void gatherRouterMetadata(GM_ADDR base,
                                          GM_ADDR result,
                                          uint64_t sync,
                                          uint32_t stride) {
-  constexpr uint32_t tile = 8192, shard = localRows * 48;
+  constexpr uint32_t tile = 8192, shard = ::joyo::kRows * ::joyo::kExperts;
   AscendC::SetSyncBaseAddr(sync);
   Catccos::Arch::ShmemComm comm{Catccos::Arch::ShmemComm::Params(base)};
   const uint32_t rank = comm.GetRankIdx(), peers = comm.GetRankSize();
-  if (peers != 16 || rank >= 16) return;
+  if (peers != ::joyo::kEpSize || rank >= peers) return;
   using Transfer =
       Catccos::Comm::Tile::TileRemoteCopy<Arch::AtlasA2,
                                           true,
@@ -34,13 +34,17 @@ CATLASS_DEVICE void gatherRouterMetadata(GM_ADDR base,
     AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(j);
   }
   uint32_t slot = 0;
-  // The FP32 slot table travels as raw BF16 pairs. Each owner consumes
-  // 15620 positions per expert. Align the read to eight positions, taking
-  // four extra values on the left for odd ranks and on the right for even.
-  constexpr uint32_t ownerWords = 15620 * 2, alignedWords = 15624 * 2;
+  // Transfer FP32 slots as pairs of BF16 words. Round each owner's start
+  // down so the padding precedes odd shards and follows even shards.
+  constexpr uint32_t wordsPerSlot = sizeof(float) / sizeof(bfloat16_t);
+  constexpr uint32_t alignment = ::joyo::kSlotAlignment;
+  constexpr uint32_t alignedWords = ::joyo::kSlotStride * wordsPerSlot;
+  static_assert(::joyo::kPaddedTokens % alignment == 0);
+  static_assert(::joyo::kRows % alignment + ::joyo::kRows ==
+                ::joyo::kSlotStride);
   constexpr uint32_t perExpert = (alignedWords + tile - 1) / tile;
   constexpr uint32_t chunks =
-      OwnerOnly ? 3 * perExpert : (shard + tile - 1) / tile;
+      OwnerOnly ? ::joyo::kLocalExperts * perExpert : (shard + tile - 1) / tile;
   for (uint32_t i = AscendC::GetBlockIdx(); i < chunks * peers; i += stride) {
     const uint32_t peer = (rank + i % peers) % peers;
     const uint32_t row = i / peers;
@@ -48,8 +52,11 @@ CATLASS_DEVICE void gatherRouterMetadata(GM_ADDR base,
     if constexpr (OwnerOnly) {
       const uint32_t expert = row / perExpert, start = (row % perExpert) * tile;
       n = alignedWords - start < tile ? alignedWords - start : tile;
-      source = expert * 16 * ownerWords + (rank * ownerWords / 16) * 16 + start;
-      target = (peer * 3 + expert) * alignedWords + start;
+      const uint32_t ownerStart =
+          (rank * ::joyo::kRows / alignment) * alignment;
+      source =
+          (expert * ::joyo::kPaddedTokens + ownerStart) * wordsPerSlot + start;
+      target = (peer * ::joyo::kLocalExperts + expert) * alignedWords + start;
     } else {
       const uint32_t start = row * tile;
       n = shard - start < tile ? shard - start : tile;

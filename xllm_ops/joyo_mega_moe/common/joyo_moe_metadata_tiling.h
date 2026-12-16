@@ -21,7 +21,7 @@ ge::graphStatus Tile(gert::TilingContext* context, const Contract& contract) {
   }
   if (!contract.CheckTensor(context, false) ||
       !contract.CheckTensor(context, true)) {
-    OPS_LOG_E(contract.name, "invalid EP16 metadata tensor");
+    OPS_LOG_E(contract.name, "invalid EP%u metadata tensor", ::joyo::kEpSize);
     return ge::GRAPH_FAILED;
   }
 

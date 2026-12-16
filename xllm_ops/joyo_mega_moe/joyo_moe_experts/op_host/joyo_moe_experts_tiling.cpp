@@ -36,15 +36,44 @@ ge::graphStatus TilingFunc(gert::TilingContext* context) {
       desc->GetStorageFormat() != ge::FORMAT_ND ||
       !Matches(shape->GetOriginShape(), true, kRows, kHidden) ||
       !Matches(shape->GetStorageShape(), true, kRows, kHidden)) {
-    OPS_LOG_E("JoyoMoeExperts", "unsupported EP16 input or output geometry");
+    OPS_LOG_E("JoyoMoeExperts",
+              "unsupported EP%u input or output geometry",
+              ::joyo::kEpSize);
     return ge::GRAPH_FAILED;
   }
 
   const auto* attrs = context->GetAttrs();
-  const auto* sync =
-      attrs == nullptr ? nullptr : attrs->GetAttrPointer<int64_t>(0);
+  if (attrs == nullptr) return ge::GRAPH_FAILED;
+  const auto* sync = attrs->GetAttrPointer<int64_t>(0);
   if (sync == nullptr || *sync <= 0) {
     OPS_LOG_E("JoyoMoeExperts", "a valid SHMEM FFTS configuration is required");
+    return ge::GRAPH_FAILED;
+  }
+
+  const auto* firstCapacity = attrs->GetAttrPointer<int64_t>(1);
+  const auto* routedScale = attrs->GetAttrPointer<float>(2);
+  if (firstCapacity == nullptr || *firstCapacity <= 0 ||
+      *firstCapacity >= inputs[kIds]->GetDim(1) || routedScale == nullptr) {
+    OPS_LOG_E("JoyoMoeExperts",
+              "invalid first_capacity or missing routed_scale");
+    return ge::GRAPH_FAILED;
+  }
+
+  // CheckShapes bounds the signed dimensions before these casts. All ranks
+  // must agree on the request so they reach the same number of barriers.
+  const ::joyo::Request request{
+      ::joyo::kEpSize,
+      ::joyo::kExperts,
+      ::joyo::kHidden,
+      ::joyo::kIntermediate,
+      static_cast<uint32_t>(inputs[kSharedW2]->GetDim(1)),
+      static_cast<uint32_t>(inputs[kBias]->GetDim(1)),
+      static_cast<uint32_t>(*firstCapacity),
+      static_cast<uint32_t>(inputs[kIds]->GetDim(1)),
+      *routedScale};
+  ::joyo::Schedule plan{};
+  if (!::joyo::SelectSchedule(request, plan)) {
+    OPS_LOG_E("JoyoMoeExperts", "unsupported expert schedule or routed_scale");
     return ge::GRAPH_FAILED;
   }
 
@@ -53,16 +82,18 @@ ge::graphStatus TilingFunc(gert::TilingContext* context) {
   if (cores == 0 || platform.GetCoreNumAiv() < cores * 2) {
     return ge::GRAPH_FAILED;
   }
-  const uint32_t width = static_cast<uint32_t>(inputs[kSharedW2]->GetDim(1));
-  // The EP16 schedules fit both ping-pong slots inside the symmetric window.
-  // All ranks must use the same width and therefore the same barrier count.
   JoyoMoeExpertsTilingData data;
   data.set_sync(static_cast<uint64_t>(*sync));
   data.set_workers(cores * 2);
-  data.set_width(width);
-  data.set_rows(width == 8192 ? 5376 : 7936);
-  data.set_shared_rows(width == 8192 ? 5376 : 4096);
-  data.set_head(width == 8192 ? 1536 : 768);
+  data.set_width(request.width);
+  data.set_rows(plan.rows);
+  data.set_shared_rows(plan.sharedRows);
+  data.set_head(plan.head);
+  data.set_overlap(plan.overlap);
+  data.set_valid_tokens(request.validTokens);
+  data.set_capacity(request.capacity);
+  data.set_first_capacity(request.firstCapacity);
+  data.set_routed_scale(request.routedScale);
   auto* raw = context->GetRawTilingData();
   auto* workspace = context->GetWorkspaceSizes(1);
   if (raw == nullptr || raw->GetData() == nullptr ||
