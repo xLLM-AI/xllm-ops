@@ -31,7 +31,15 @@ static ge::graphStatus InferShape(gert::InferShapeContext* context)
     const int64_t headNum = pastShape->GetDim(1);
     const int64_t historyLen = pastShape->GetDim(2);
     const int64_t headDim = pastShape->GetDim(3);
-    if (qkvShape->GetDim(0) != batch || qkvShape->GetDim(1) != 1 ||
+    // Shape inference also runs on graphs that still carry unknown dimensions
+    // (-1). Only compare dimensions that are already concrete.
+    if (qkvShape->GetDim(1) != 1) {
+        return ge::GRAPH_FAILED;
+    }
+    if (batch >= 0 && qkvShape->GetDim(0) >= 0 && qkvShape->GetDim(0) != batch) {
+        return ge::GRAPH_FAILED;
+    }
+    if (headNum >= 0 && headDim >= 0 && qkvShape->GetDim(2) >= 0 &&
         qkvShape->GetDim(2) != 3 * headNum * headDim) {
         return ge::GRAPH_FAILED;
     }
@@ -43,8 +51,10 @@ static ge::graphStatus InferShape(gert::InferShapeContext* context)
     *keyShape = *pastShape;
     *valueShape = *pastShape;
     queryShape->SetDim(2, 1);
-    keyShape->SetDim(2, historyLen + 1);
-    valueShape->SetDim(2, historyLen + 1);
+    // Appending one token must not turn the unknown-length sentinel into 0.
+    const int64_t appended = historyLen < 0 ? historyLen : historyLen + 1;
+    keyShape->SetDim(2, appended);
+    valueShape->SetDim(2, appended);
     return ge::GRAPH_SUCCESS;
 }
 

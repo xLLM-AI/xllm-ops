@@ -347,7 +347,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "beam_search_group"
         "x_attention"
         "cache_unshared_kv"
-        "t5_split_qkv_append_cache"
         "causal_conv1d"
         "causal_conv1d_qkv"
         "mega_gdn_draft_decode"
