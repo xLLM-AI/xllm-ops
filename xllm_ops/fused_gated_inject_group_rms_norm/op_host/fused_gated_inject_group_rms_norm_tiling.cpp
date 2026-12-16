@@ -105,19 +105,22 @@ bool CalcRowUbBytes(uint64_t groupSize, uint64_t numStreams, uint64_t streamChun
         return false;
     }
     // With two queue slots the kernel keeps one spare outRow buffer for the
-    // next token (row prefetch) and, when the weight is not resident, one
-    // G-sized staging buffer for gamma. Both must be reserved here; the old
-    // fixed double-buffer margin did not cover them.
+    // next token (row prefetch), one spare S-element gate slot for the same
+    // prefetch, and, when the weight is not resident, one G-sized staging
+    // buffer for gamma. All of them must be reserved here.
     uint64_t prefetchExtra = 0;
+    uint64_t gateExtra = 0;
     uint64_t gammaExtra = 0;
     if (bufCount == 2U) {
         ok = ok && MulU64(groupSize, elemBytes, prefetchExtra);
+        ok = ok && MulU64(numStreams, elemBytes, gateExtra);
         if (!includeResidentWeight) {
             ok = ok && MulU64(groupSize, elemBytes, gammaExtra);
         }
     }
     const uint64_t terms[] = {inRes, outQ, outRowT, combined, outRowF,
-                              sqBytes, gate, reduce, prefetchExtra, gammaExtra};
+                              sqBytes, gate, reduce, prefetchExtra, gateExtra,
+                              gammaExtra};
     total = 0;
     for (uint64_t term : terms) {
         if (!AddU64(total, term, total)) {
@@ -460,8 +463,12 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context)
                 baseBytes)) {
             uint64_t extra = 0;
             uint64_t oneRow = 0;
+            uint64_t gateSlot = 0;
             const uint32_t rowSlots = weightResident != 0 ? 1U : 2U;
-            if (MulU64(shapes.groupSize, elemBytes, oneRow) && MulU64(oneRow, rowSlots, extra) &&
+            if (MulU64(shapes.groupSize, elemBytes, oneRow) &&
+                MulU64(oneRow, rowSlots, extra) &&
+                MulU64(shapes.numStreams, elemBytes, gateSlot) &&
+                AddU64(extra, gateSlot, extra) &&
                 baseBytes + extra <= ubBudget) {
                 rowPrefetch = 1;
             }

@@ -230,11 +230,16 @@ class KernelFusedGatedInjectGroupRmsNormRow {
     queue.FreeTensor(weightIn);
   }
 
-  // combined[base .. base+G) *= gamma(stream) then by inv, tiled by sqTile_.
+  // combined[base .. base+G) *= inv then gamma(stream). The golden order is
+  // combined * inv * weight; normalizing first keeps large finite weights from
+  // overflowing before the inverse RMS is applied.
   __aicore__ inline void ScaleStream(const LocalTensor<float>& combined,
                                      int32_t base, uint32_t stream,
                                      float inv,
                                      const LocalTensor<float>& sq) {
+    Muls(combined[base], combined[base], inv,
+         static_cast<int32_t>(groupSize_));
+    PipeBarrier<PIPE_V>();
     for (uint32_t off = 0; off < groupSize_; off += sqChunk_) {
       const uint32_t n = MinU32(sqChunk_, groupSize_ - off);
       if (weightResident_ != 0U) {
@@ -254,9 +259,6 @@ class KernelFusedGatedInjectGroupRmsNormRow {
           static_cast<int32_t>(n));
       PipeBarrier<PIPE_V>();
     }
-    Muls(combined[base], combined[base], inv,
-         static_cast<int32_t>(groupSize_));
-    PipeBarrier<PIPE_V>();
   }
 
   // Stage one token's gate row and output row in the FIFO so their MTE2 copies
@@ -396,6 +398,13 @@ class KernelFusedGatedInjectGroupRmsNormRow {
             const int32_t src = static_cast<int32_t>(i * groupSize + off);
             Mul(sq, combined[src], combined[src], static_cast<int32_t>(n));
             PipeBarrier<PIPE_V>();
+            if constexpr (std::is_same_v<T, float>) {
+              // FP32 inputs are unbounded: fold 1/G into each squared tile so
+              // the accumulation cannot overflow for large finite residuals.
+              // BF16/FP16 squares stay far below the FP32 range in practice.
+              Muls(sq, sq, invGroupSize_, static_cast<int32_t>(n));
+              PipeBarrier<PIPE_V>();
+            }
             AccumulateToReduceAcc(acc, sq, n);
           }
           ReduceAccToScalar(sums[static_cast<int32_t>(i * ROW_SUM_SLOT_FLOATS)],
@@ -422,6 +431,13 @@ class KernelFusedGatedInjectGroupRmsNormRow {
             const int32_t src = static_cast<int32_t>(off);
             Mul(sq, combined[src], combined[src], static_cast<int32_t>(n));
             PipeBarrier<PIPE_V>();
+            if constexpr (std::is_same_v<T, float>) {
+              // FP32 inputs are unbounded: fold 1/G into each squared tile so
+              // the accumulation cannot overflow for large finite residuals.
+              // BF16/FP16 squares stay far below the FP32 range in practice.
+              Muls(sq, sq, invGroupSize_, static_cast<int32_t>(n));
+              PipeBarrier<PIPE_V>();
+            }
             AccumulateToReduceAcc(acc, sq, n);
           }
           ReduceAccToScalar(sums[static_cast<int32_t>(i * ROW_SUM_SLOT_FLOATS)],
@@ -441,7 +457,9 @@ class KernelFusedGatedInjectGroupRmsNormRow {
       for (uint32_t i = 0; i < curSC; ++i) {
         const float sum =
             sums.GetValue(static_cast<int32_t>(i * ROW_SUM_SLOT_FLOATS));
-        invVals[i] = 1.0f / sqrt(sum * invGroupSize_ + epsilon_);
+        const float mean =
+            std::is_same_v<T, float> ? sum : sum * invGroupSize_;
+        invVals[i] = 1.0f / sqrt(mean + epsilon_);
       }
       SyncScalarToVector();
 
