@@ -65,10 +65,11 @@ mapping view on each call, uses ATen `index_select` and fills masked lanes in
 place. The output occupies `4*L*P` bytes with `L = 1` for a vector. The table
 excludes allocator rounding and scratch space inside runtime operations.
 
-A change to a Triton input address re-enters the JIT dispatcher to account
-for alignment. The cached executable receives the current NPU stream on every
-reuse. The C++ helper uses the same current stream. Each call owns its output
-and temporary tensors. Callers must order input producers and consumers
+The plan keeps the public Triton JIT launcher for the selected grid. Every
+call passes four tensors and the same five compile-time arguments. Triton
+chooses a cached specialization for the current alignment and launches on
+the current NPU stream. The C++ helper uses that same stream. Each call owns
+its output and temporary tensors. Callers must order input producers and consumers
 across streams and keep their storage alive until pending work completes.
 
 ## Measurement protocol

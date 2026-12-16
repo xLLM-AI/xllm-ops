@@ -129,26 +129,12 @@ class Prepared:
         self._host = _load_host() if layers * self._pages >= _GATHER_ELEMENTS else None
         block = 256 if self._host else min(256, max(64, 1 << (columns - 1).bit_length()))
         chunks = (columns + block - 1) // block
-        self._grid = (rows * chunks, 1 if self._host else layers, 1)
+        grid = (rows * chunks, 1 if self._host else layers, 1)
         kernel = kernels.pack_indices if self._host else kernels.translate
-        self._launch = kernel[self._grid]
+        # Keep the public JIT launcher, which handles specialization, alignment
+        # and the current stream. Both first and repeat calls pass all constants.
+        self._launch = kernel[grid]
         self._constants = (columns, blocks, self._pages, chunks, block)
-        self._compiled = None
-
-    def _dispatch(self, *tensors: torch.Tensor) -> None:
-        import triton
-
-        # A set_ can change alignment. Re-enter the JIT dispatcher on a new
-        # input address. Fresh empty() allocations always have offset zero.
-        inputs = tensors[:2] if self._host else tensors[:3]
-        addresses = tuple(t.data_ptr() for t in inputs)
-        compiled = self._compiled
-        if compiled is None or compiled[0] != addresses:
-            kernel = self._launch(*tensors, *self._constants)
-            self._compiled = (addresses, kernel[self._grid])
-        else:
-            stream = triton.runtime.driver.active.get_current_stream(self._device.index)
-            compiled[1](*tensors, stream=stream)
 
     def run(self) -> torch.Tensor:
         """Return an independent output on the current stream of the input NPU."""
@@ -163,10 +149,10 @@ class Prepared:
             if self._host:
                 indices = torch.empty(self._pages, dtype=torch.int64, device=self._device)
                 padding = torch.empty(self._pages, dtype=torch.bool, device=self._device)
-                self._dispatch(x, cu, indices, padding)
+                self._launch(x, cu, indices, padding, *self._constants)
                 return self._host.finish(mapping, indices, padding)
             output = torch.empty(self._shape, dtype=torch.int32, device=self._device)
-            self._dispatch(x, mapping, cu, output)
+            self._launch(x, mapping, cu, output, *self._constants)
             return output
 
 
