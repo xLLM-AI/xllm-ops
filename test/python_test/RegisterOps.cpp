@@ -1380,6 +1380,23 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> split_qkv_norm_rope_impl_npu(
   return std::make_tuple(q, k, v);
 }
 
+// qkv_part_rmsnorm_rope: per-part split of the fused QKV projection.
+// part: 0=Q(rmsnorm+rope) 1=K(rmsnorm+rope) 2=V(pure projection) 3=gate(sigmoid)
+at::Tensor qkv_part_rmsnorm_rope_impl_npu(const at::Tensor& x,
+                                          const at::Tensor& weight,
+                                          const at::Tensor& gamma,
+                                          const at::Tensor& rope,
+                                          int64_t part) {
+  TORCH_CHECK(x.dim() == 3, "x must be rank-3 [1,rows,6144], got rank ", x.dim());
+  TORCH_CHECK(weight.dim() == 2, "weight must be rank-2 [nCols,6144], got rank ",
+              weight.dim());
+  const int64_t rows = x.size(1);
+  const int64_t n_cols = weight.size(0);
+  at::Tensor y = at::empty({1, rows, n_cols}, x.options());
+  EXEC_NPU_CMD(aclnnQkvPartRmsnormRope, x, weight, gamma, rope, part, y);
+  return y;
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
 moe_init_routing_custom_impl_npu(const at::Tensor& x,
                                  const at::Tensor& expert_idx,
@@ -3117,6 +3134,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("split_qkv_norm_rope",
         &split_qkv_norm_rope_impl_npu,
         "split_qkv_norm_rope");
+  m.def("qkv_part_rmsnorm_rope",
+        &qkv_part_rmsnorm_rope_impl_npu,
+        "qkv_part_rmsnorm_rope");
   m.def("moe_init_routing_custom", &moe_init_routing_custom_impl_npu, "moe_init_routing_custom");
   m.def("moe_init_routing_v3", &moe_init_routing_v3_impl_npu, "moe_init_routing_v3");
   m.def("hc_pre_sinkhorn", &hc_pre_sinkhorn_impl_npu, "hc_pre_sinkhorn");

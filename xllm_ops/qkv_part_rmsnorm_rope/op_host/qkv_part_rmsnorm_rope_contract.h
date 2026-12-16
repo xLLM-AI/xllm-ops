@@ -51,6 +51,6 @@ inline bool CheckShapes(const gert::Shape& x,
   if (part == kPartGate) {
     return nCols > 0 && nCols <= kTileN;
   }
-  return nCols % kHeadDim == 0;
+  return nCols % kHeadDim == 0 && nCols / kHeadDim <= kMaxHeads;
 }
 }  // namespace qkvpart
