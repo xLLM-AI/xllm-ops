@@ -47,6 +47,7 @@ class EcrTokenRoutingStatistics : public OpDef {
         .ExtendCfgInfo("coreType.value", "AiCore")
         .ExtendCfgInfo("opFile.value", "ecr_token_routing_statistics");
     this->AICore().AddConfig("ascend950", aicoreConfig);
+    this->AICore().AddConfig("ascend910b", aicoreConfig);
     this->AICore().AddConfig("ascend910_93", aicoreConfig);
   }
 };
