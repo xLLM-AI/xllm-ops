@@ -33,7 +33,9 @@ static ge::graphStatus InferShape(gert::InferShapeContext* context)
     const int64_t headDim = pastShape->GetDim(3);
     // Shape inference also runs on graphs that still carry unknown dimensions
     // (-1). Only compare dimensions that are already concrete.
-    if (qkvShape->GetDim(1) != 1) {
+    // The sequence length may still be unknown; TilingFunc enforces the
+    // single-token constraint once the runtime shape is concrete.
+    if (qkvShape->GetDim(1) >= 0 && qkvShape->GetDim(1) != 1) {
         return ge::GRAPH_FAILED;
     }
     if (batch >= 0 && qkvShape->GetDim(0) >= 0 && qkvShape->GetDim(0) != batch) {
