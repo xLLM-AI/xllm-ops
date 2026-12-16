@@ -27,10 +27,11 @@ extern "C" __global__ __aicore__ void joyo_moe_experts(GM_ADDR sym_window,
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
   GET_TILING_DATA(t, tiling);
   (void)workspace;
+  (void)bias;
   // All AIC and AIV workers must take the same branch before the first fence.
   Catccos::Arch::ShmemComm group{Catccos::Arch::ShmemComm::Params(sym_window)};
-  if (static_cast<uint32_t>(group.GetRankSize()) != ::joyo::kEpSize ||
-      static_cast<uint32_t>(group.GetRankIdx()) >= ::joyo::kEpSize)
+  if (static_cast<uint32_t>(group.GetRankSize()) != t.ep_size ||
+      static_cast<uint32_t>(group.GetRankIdx()) >= t.ep_size)
     return;
   const StripeArgs p{sym_window,
                      x,
@@ -42,14 +43,14 @@ extern "C" __global__ __aicore__ void joyo_moe_experts(GM_ADDR sym_window,
                      gate,
                      slots,
                      scales,
-                     bias,
-                     sym_window + packedOffset,
-                     sym_window + upOffset,
-                     sym_window + actOffset,
-                     sym_window + sharedOffset,
-                     sym_window + gateOffset,
+                     sym_window + t.input_offset,
+                     sym_window + t.packed_offset,
+                     sym_window + t.up_offset,
+                     sym_window + t.act_offset,
+                     sym_window + t.shared_offset,
+                     sym_window + t.gate_offset,
                      out,
-                     sym_window + weightOffset,
+                     sym_window + t.weight_offset,
                      t.sync,
                      t.workers,
                      t.width,
@@ -62,6 +63,8 @@ extern "C" __global__ __aicore__ void joyo_moe_experts(GM_ADDR sym_window,
                      t.valid_tokens,
                      t.capacity,
                      t.first_capacity,
+                     t.local_rows,
+                     joyo::kExperts / t.ep_size,
                      t.routed_scale};
   RunExperts(p);
 }

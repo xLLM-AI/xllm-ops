@@ -3,15 +3,17 @@
 #include "joyo_moe_metadata.h"
 
 // The caller fences publication and reuse of the SHMEM window on the stream.
-// The local slots begin at (rank * kRows) % kSlotAlignment in each padded row.
+// Each rank owns the leading token positions of its independently padded slice.
 #ifdef JOYO_DIRECT_LAUNCH
 extern "C" __global__ __aicore__ void joyo_moe_slots(GM_ADDR base,
                                                      GM_ADDR result,
                                                      uint64_t sync,
-                                                     uint32_t workers) {
+                                                     uint32_t workers,
+                                                     uint32_t slotStride,
+                                                     uint32_t epSize) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
   if constexpr (g_coreType == AscendC::AIV) {
-    gatherRouterMetadata<true>(base, result, sync, workers);
+    gatherRouterMetadata<true>(base, result, sync, workers, slotStride, epSize);
   }
 }
 #else
@@ -23,7 +25,8 @@ extern "C" __global__ __aicore__ void joyo_moe_slots(GM_ADDR base,
   (void)workspace;
   if constexpr (g_coreType == AscendC::AIV) {
     GET_TILING_DATA(t, tiling);
-    gatherRouterMetadata<true>(base, result, t.sync, t.workers);
+    gatherRouterMetadata<true>(
+        base, result, t.sync, t.workers, t.extent, t.ep_size);
   }
 }
 #endif

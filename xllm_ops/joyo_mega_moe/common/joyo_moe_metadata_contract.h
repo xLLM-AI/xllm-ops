@@ -10,38 +10,83 @@
 
 namespace ops::joyo_metadata {
 
-// Both exchanges have one published matrix and one gathered matrix.
-struct Contract {
-  const char* name;
-  ge::DataType dtype;
-  int64_t inputRows;
-  int64_t inputCols;
+// The same input contract is used by shape inference and concrete tiling.
+// extent is a score shard's row count or one padded owner slice of slots.
+struct Geometry {
+  int64_t epSize;
+  int64_t extent;
   int64_t outputRows;
   int64_t outputCols;
 
-  bool Matches(const gert::Shape& shape,
-               bool output,
-               bool dynamic = false) const {
-    const int64_t rows = output ? outputRows : inputRows;
-    const int64_t cols = output ? outputCols : inputCols;
+  bool MatchesOutput(const gert::Shape& shape) const {
     return shape.GetDimNum() == 2 &&
-           (shape.GetDim(0) == rows || (dynamic && shape.GetDim(0) == -1)) &&
-           (shape.GetDim(1) == cols || (dynamic && shape.GetDim(1) == -1));
+           (shape.GetDim(0) == outputRows || shape.GetDim(0) == -1) &&
+           (shape.GetDim(1) == outputCols || shape.GetDim(1) == -1);
+  }
+};
+
+struct Contract {
+  const char* name;
+  ge::DataType dtype;
+  bool slots;
+
+  bool Resolve(const gert::Shape& input,
+               const gert::RuntimeAttrs* attrs,
+               bool dynamic,
+               Geometry& geometry) const {
+    if (input.GetDimNum() != 2) return false;
+    const int64_t rows = input.GetDim(0), cols = input.GetDim(1);
+    constexpr int64_t experts = ::joyo::kExperts;
+    if (!slots) {
+      // Scores are concatenated in rank order.
+      const auto* ep =
+          attrs == nullptr ? nullptr : attrs->GetAttrPointer<int64_t>(1);
+      if (ep == nullptr || *ep <= 0 || *ep > experts ||
+          !::joyo::SupportsEp(static_cast<uint32_t>(*ep)) ||
+          (cols != experts && !(dynamic && cols == -1)) ||
+          ((rows <= 0 || rows > ::joyo::kMaxRows) &&
+           !(dynamic && rows == -1))) {
+        return false;
+      }
+      geometry = {*ep, rows, rows == -1 ? -1 : rows * *ep, experts};
+      return true;
+    }
+
+    // Each local expert publishes one aligned slice for every token owner.
+    if (!(dynamic && cols == -1) &&
+        (cols <= 0 || cols > experts * ::joyo::kMaxRows ||
+         cols % ::joyo::kSlotAlignment != 0))
+      return false;
+    if (dynamic && rows == -1) {
+      geometry = {-1, -1, experts, -1};
+      return true;
+    }
+    if (rows <= 0 || rows > experts || experts % rows != 0) return false;
+    const int64_t ep = experts / rows;
+    if (!::joyo::SupportsEp(static_cast<uint32_t>(ep))) return false;
+    if (dynamic && cols == -1) {
+      geometry = {ep, -1, experts, -1};
+      return true;
+    }
+    if (cols % ep != 0 || cols / ep > ::joyo::kMaxRows ||
+        (cols / ep) % ::joyo::kSlotAlignment != 0)
+      return false;
+    geometry = {ep, cols / ep, experts, cols / ep};
+    return true;
   }
 
   ge::graphStatus InferShape(gert::InferShapeContext* context) const {
-    if (context == nullptr) {
-      return ge::GRAPH_FAILED;
-    }
+    if (context == nullptr) return ge::GRAPH_FAILED;
     const auto* input = context->GetInputShape(0);
     auto* result = context->GetOutputShape(0);
+    Geometry geometry{};
     if (input == nullptr || result == nullptr ||
-        !Matches(*input, false, true)) {
+        !Resolve(*input, context->GetAttrs(), true, geometry)) {
       return ge::GRAPH_FAILED;
     }
     result->SetDimNum(2);
-    result->SetDim(0, outputRows);
-    result->SetDim(1, outputCols);
+    result->SetDim(0, geometry.outputRows);
+    result->SetDim(1, geometry.outputCols);
     return ge::GRAPH_SUCCESS;
   }
 
@@ -52,30 +97,9 @@ struct Contract {
     context->SetOutputDataType(0, dtype);
     return ge::GRAPH_SUCCESS;
   }
-
-  bool CheckTensor(gert::TilingContext* context, bool output) const {
-    const auto* desc =
-        output ? context->GetOutputDesc(0) : context->GetInputDesc(0);
-    const auto* shape =
-        output ? context->GetOutputShape(0) : context->GetInputShape(0);
-    return desc != nullptr && desc->GetDataType() == dtype &&
-           desc->GetStorageFormat() == ge::FORMAT_ND && shape != nullptr &&
-           Matches(shape->GetStorageShape(), output, output) &&
-           Matches(shape->GetOriginShape(), output, output);
-  }
 };
 
-constexpr Contract kSlots{"JoyoMoeSlots",
-                          ge::DT_FLOAT,
-                          ::joyo::kLocalExperts,
-                          ::joyo::kPaddedTokens,
-                          ::joyo::kExperts,
-                          ::joyo::kSlotStride};
-constexpr Contract kScores{"JoyoMoeScores",
-                           ge::DT_BF16,
-                           ::joyo::kRows,
-                           ::joyo::kExperts,
-                           ::joyo::kPaddedTokens,
-                           ::joyo::kExperts};
+constexpr Contract kSlots{"JoyoMoeSlots", ge::DT_FLOAT, true};
+constexpr Contract kScores{"JoyoMoeScores", ge::DT_BF16, false};
 
 }  // namespace ops::joyo_metadata

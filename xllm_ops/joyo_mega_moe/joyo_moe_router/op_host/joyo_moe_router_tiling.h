@@ -7,6 +7,7 @@
 namespace optiling {
 BEGIN_TILING_DATA_DEF(JoyoMoeRouterTilingData)
 TILING_DATA_FIELD_DEF(uint32_t, workers);
+TILING_DATA_FIELD_DEF(uint32_t, rows);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(JoyoMoeRouter, JoyoMoeRouterTilingData)

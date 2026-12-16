@@ -16,7 +16,6 @@ constexpr size_t kIds = 2;
 constexpr size_t kSharedW2 = 6;
 constexpr size_t kBias = 10;
 using ::joyo::kHidden;
-using ::joyo::kRows;
 
 // Shape, layout and type describe the *physical* inputs to the ND OPP kernel.
 // The direct launch also supports CATLASS zN weights in a separate binary.
@@ -44,63 +43,58 @@ inline bool Matches(const gert::Shape& shape,
   }
   const int64_t expected[] = {dim0, dim1, dim2};
   for (size_t i = 0; i < rank; ++i) {
-    if (shape.GetDim(i) != expected[i] && !(dynamic && shape.GetDim(i) == -1)) {
+    if (shape.GetDim(i) != expected[i] &&
+        !(dynamic && (shape.GetDim(i) == -1 ||
+                      (expected[i] == -1 && shape.GetDim(i) > 0)))) {
       return false;
     }
   }
   return true;
 }
 
-// Inference may leave either dimension unknown. At tiling time both must
-// resolve and fit the compiled profile before conversion to uint32_t.
-inline bool MatchesMatrix(const gert::Shape& shape,
-                          bool dynamic,
-                          int64_t rows,
-                          int64_t minCols,
-                          int64_t maxCols) {
-  if (shape.GetDimNum() != 2) return false;
-  const int64_t cols = shape.GetDim(1);
-  return (shape.GetDim(0) == rows || (dynamic && shape.GetDim(0) == -1)) &&
-         ((cols >= minCols && cols <= maxCols) || (dynamic && cols == -1));
+inline bool Positive(int64_t value, uint64_t limit, bool dynamic) {
+  return (dynamic && value == -1) || (value > 0 && uint64_t(value) <= limit);
 }
 
+// An unresolved dimension may be -1 during inference. Require concrete,
+// consistent dimensions before tiling or computing any window byte offset.
 inline bool CheckShapes(const gert::Shape* const* inputs, bool dynamic) {
   for (size_t i = 0; i < kNumInputs; ++i) {
-    if (inputs[i] == nullptr) {
-      return false;
-    }
+    if (!inputs[i]) return false;
+  }
+  if (inputs[kWindow]->GetDimNum() != 1 || inputs[1]->GetDimNum() != 2 ||
+      inputs[kIds]->GetDimNum() != 2 || inputs[kBias]->GetDimNum() != 2)
+    return false;
+  const auto rows = inputs[1]->GetDim(0);
+  const auto local = inputs[kIds]->GetDim(0);
+  const auto capacity = inputs[kIds]->GetDim(1);
+  const auto valid = inputs[kBias]->GetDim(1);
+  if (!Positive(inputs[kWindow]->GetDim(0), INT64_MAX, dynamic) ||
+      !Positive(rows, ::joyo::kMaxRows, dynamic) ||
+      !Positive(local, ::joyo::kExperts, dynamic) ||
+      !Positive(capacity, UINT32_MAX, dynamic) ||
+      !Positive(valid, UINT32_MAX, dynamic) ||
+      (local > 0 && ::joyo::kExperts % local != 0) ||
+      (valid > 0 && capacity > valid))
+    return false;
+  if (local > 0 && valid > 0 && rows > 0) {
+    const auto ep = ::joyo::kExperts / local;
+    if ((valid + ep - 1) / ep != rows) return false;
   }
   const auto shared = [&](int64_t width) {
     return Matches(*inputs[5], dynamic, 2 * width, kHidden) &&
            Matches(*inputs[kSharedW2], dynamic, kHidden, width);
   };
-  return Matches(*inputs[kWindow], dynamic, ::joyo::kWindowBytes) &&
-         Matches(*inputs[1], dynamic, kRows, kHidden) &&
-         MatchesMatrix(*inputs[kIds],
-                       dynamic,
-                       ::joyo::kLocalExperts,
-                       2,
-                       ::joyo::kMaxCapacity) &&
-         Matches(*inputs[3],
-                 dynamic,
-                 ::joyo::kLocalExperts,
-                 2 * ::joyo::kIntermediate,
-                 kHidden) &&
-         Matches(*inputs[4],
-                 dynamic,
-                 ::joyo::kLocalExperts,
-                 kHidden,
-                 ::joyo::kIntermediate) &&
+  return Matches(*inputs[1], dynamic, rows, kHidden) &&
+         Matches(
+             *inputs[3], dynamic, local, 2 * ::joyo::kIntermediate, kHidden) &&
+         Matches(*inputs[4], dynamic, local, kHidden, ::joyo::kIntermediate) &&
          (shared(::joyo::kNarrowSharedWidth) ||
           shared(::joyo::kMaxSharedWidth)) &&
          Matches(*inputs[7], dynamic, ::joyo::kGateWidth, kHidden) &&
-         Matches(*inputs[8], dynamic, kRows, ::joyo::kExperts) &&
-         Matches(*inputs[9], dynamic, kRows, ::joyo::kExperts) &&
-         MatchesMatrix(*inputs[kBias],
-                       dynamic,
-                       1,
-                       ::joyo::kPaddedTokens - ::joyo::kEpSize + 1,
-                       ::joyo::kPaddedTokens);
+         Matches(*inputs[8], dynamic, rows, ::joyo::kExperts) &&
+         Matches(*inputs[9], dynamic, rows, ::joyo::kExperts) &&
+         Matches(*inputs[kBias], dynamic, 1, valid);
 }
 
 }  // namespace ops::joyo_moe_experts

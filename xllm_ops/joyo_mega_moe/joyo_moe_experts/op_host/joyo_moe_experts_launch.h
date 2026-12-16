@@ -22,11 +22,9 @@ extern "C" int joyo_moe_forward(void* stream,
   const auto& r = request;
   const uint32_t upSlot = UpSlotBytes(s.rows, s.sharedRows, r.width);
   const uint32_t actSlot = ActSlotBytes(s.rows, s.sharedRows, r.width);
-  if (upOffset + 2ULL * upSlot > tileHeap ||
-      actOffset + 2ULL * actSlot > sharedOffset)
+  if (s.up + 2ULL * upSlot > s.layout.windowBytes ||
+      s.act + 2ULL * actSlot > s.shared)
     return -1;
-  uint32_t cores =
-      platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
   const StripeArgs params{window,
                           x,
                           ids,
@@ -37,14 +35,14 @@ extern "C" int joyo_moe_forward(void* stream,
                           gate,
                           slots,
                           scales,
-                          bias,
-                          window + packedOffset,
-                          window + upOffset,
-                          window + actOffset,
-                          window + sharedOffset,
-                          window + gateOffset,
+                          window + s.input,
+                          window + s.packed,
+                          window + s.up,
+                          window + s.act,
+                          window + s.shared,
+                          window + s.gate,
                           out,
-                          window + weightOffset,
+                          window + s.weight,
                           shmemx_get_ffts_config(),
                           cores * 2,
                           r.width,
@@ -57,6 +55,8 @@ extern "C" int joyo_moe_forward(void* stream,
                           r.validTokens,
                           r.capacity,
                           r.firstCapacity,
+                          s.layout.rows,
+                          joyo::kExperts / r.epSize,
                           r.routedScale};
   joyo_moe_experts<<<cores, nullptr, stream>>>(params);
   return 0;

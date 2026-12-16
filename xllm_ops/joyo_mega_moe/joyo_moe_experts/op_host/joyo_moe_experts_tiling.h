@@ -7,6 +7,15 @@
 namespace optiling {
 BEGIN_TILING_DATA_DEF(JoyoMoeExpertsTilingData)
 TILING_DATA_FIELD_DEF(uint64_t, sync);
+TILING_DATA_FIELD_DEF(uint64_t, input_offset);
+TILING_DATA_FIELD_DEF(uint64_t, packed_offset);
+TILING_DATA_FIELD_DEF(uint64_t, act_offset);
+TILING_DATA_FIELD_DEF(uint64_t, shared_offset);
+TILING_DATA_FIELD_DEF(uint64_t, gate_offset);
+TILING_DATA_FIELD_DEF(uint64_t, weight_offset);
+TILING_DATA_FIELD_DEF(uint64_t, up_offset);
+TILING_DATA_FIELD_DEF(uint32_t, ep_size);
+TILING_DATA_FIELD_DEF(uint32_t, local_rows);
 TILING_DATA_FIELD_DEF(uint32_t, workers);
 TILING_DATA_FIELD_DEF(uint32_t, width);
 TILING_DATA_FIELD_DEF(uint32_t, rows);

@@ -8,6 +8,8 @@ namespace optiling {
 BEGIN_TILING_DATA_DEF(JoyoMoeScoresTilingData)
 TILING_DATA_FIELD_DEF(uint64_t, sync);
 TILING_DATA_FIELD_DEF(uint32_t, workers);
+TILING_DATA_FIELD_DEF(uint32_t, extent);
+TILING_DATA_FIELD_DEF(uint32_t, ep_size);
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(JoyoMoeScores, JoyoMoeScoresTilingData)

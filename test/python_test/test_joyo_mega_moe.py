@@ -1,10 +1,12 @@
 # Copyright 2026 The xLLM Authors. All Rights Reserved.
-"""Run on one EP16 node with the direct-launch libraries built by build.sh.
+"""Run on a single node with the direct-launch libraries built by build.sh.
 
 XLLM_JOYO_MOE_LIB_DIR=xllm_ops/joyo_mega_moe/build JOYO_WEIGHT_FORMAT=ND \
     TASK_QUEUE_ENABLE=0 torchrun --standalone --nproc_per_node=16 \
     test/python_test/test_joyo_mega_moe.py
 Repeat with JOYO_WEIGHT_FORMAT=NZ to exercise packed weights.
+EP16 covers production and distilled sequences. Other EP sizes dividing
+the expert count run smaller requests to limit memory use on each rank.
 """
 
 import ctypes
@@ -17,13 +19,23 @@ import torch.distributed as dist
 import torch_npu  # noqa: F401
 
 
-EP, EXPERTS, HIDDEN, INTERMEDIATE = 16, 48, 6144, 4096
-# Change the partition, total capacity, scale and shared width in the same process.
-CASES = (
+EXPERTS, HIDDEN, INTERMEDIATE = 48, 6144, 4096
+EP16_CASES = (
     ((125230, 124678), 0.125, 8192, 10.0),
-    ((122007, 127899), 0.1, 16384, 7.5),
+    ((125230,), 0.125, 8192, 10.0),
+    # One-token head, 8193 rows per rank and capacity above the old 32768 limit.
+    ((1, 65539, 65543), 0.25, 16384, 7.5),
 )
 BF16 = torch.bfloat16
+
+
+def cases(ep):
+    if ep == 16:
+        return EP16_CASES
+    return (
+        ((129 * ep - ep // 2,), 0.125, 8192, 10.0),
+        ((1, 127 * ep + 1, 130 * ep - 2), 0.25, 16384, 7.5),
+    )
 
 
 class Request(ctypes.Structure):
@@ -45,6 +57,7 @@ class Layout(ctypes.Structure):
         ("rows", ctypes.c_uint32),
         ("slotStride", ctypes.c_uint32),
         ("slotAlignment", ctypes.c_uint32),
+        ("windowBytes", ctypes.c_uint64),
     ]
 
 
@@ -61,7 +74,7 @@ def load_library(weight_format):
     )
     lib = ctypes.CDLL(str(path.resolve()))
     ptr = ctypes.c_void_p
-    lib.joyo_moe_plan.argtypes = [ctypes.POINTER(Request), ctypes.POINTER(Layout)]
+    lib.joyo_moe_plan_v2.argtypes = [ctypes.POINTER(Request), ctypes.POINTER(Layout)]
     lib.joyo_create_shmem_unique_id.argtypes = [ptr]
     lib.joyo_init_shmem_window.argtypes = [ctypes.c_int, ctypes.POINTER(Request), ptr]
     lib.joyo_moe_publish.argtypes = [ptr] * 4
@@ -72,10 +85,10 @@ def load_library(weight_format):
     return lib
 
 
-def plan(lib, lengths, top_p, width, scale):
+def plan(lib, ep, lengths, top_p, width, scale):
     capacities = tuple(math.ceil(n * top_p) for n in lengths)
     request = Request(
-        EP,
+        ep,
         EXPERTS,
         HIDDEN,
         INTERMEDIATE,
@@ -88,15 +101,22 @@ def plan(lib, lengths, top_p, width, scale):
     layout = Layout()
     invalid = Request.from_buffer_copy(request)
     invalid.firstCapacity = invalid.capacity + 1
-    if lib.joyo_moe_plan(ctypes.byref(invalid), ctypes.byref(layout)) != 0:
+    if lib.joyo_moe_plan_v2(ctypes.byref(invalid), ctypes.byref(layout)) != 0:
         raise AssertionError("planner accepted an invalid first sample capacity")
-    if lib.joyo_moe_plan(ctypes.byref(request), ctypes.byref(layout)) != 1:
-        raise AssertionError("planner rejected the EP16 test request")
-    if layout.rows != math.ceil(request.validTokens / EP) or not layout.slotAlignment:
+    if lib.joyo_moe_plan_v2(ctypes.byref(request), ctypes.byref(layout)) != 1:
+        raise AssertionError(f"planner rejected EP{ep} lengths={lengths}")
+    if layout.rows != math.ceil(request.validTokens / ep) or layout.slotAlignment != 8:
         raise AssertionError("invalid token partition or slot alignment")
-    max_offset = max(rank * layout.rows % layout.slotAlignment for rank in range(EP))
-    if layout.slotStride < layout.rows + max_offset:
-        raise AssertionError("slot stride cannot hold every aligned owner slice")
+    if (
+        layout.slotStride
+        != math.ceil(layout.rows / layout.slotAlignment) * layout.slotAlignment
+    ):
+        raise AssertionError("each owner slice must be padded to a full transfer block")
+    bank_rows = (EXPERTS // ep) * request.capacity
+    if layout.windowBytes < (bank_rows + layout.rows) * HIDDEN * BF16.itemsize:
+        raise AssertionError(
+            "SHMEM window too small for expert outputs and published tokens"
+        )
     return request, layout, capacities
 
 
@@ -132,11 +152,12 @@ def routing(experts, local, lengths, capacities):
 
 def run(lib, rank, weight_format, request, layout, lengths, capacities):
     stream = torch.npu.current_stream().npu_stream
+    ep = request.epSize
     rows = layout.rows
-    tokens = torch.arange(EP * rows)
+    tokens = torch.arange(ep * rows)
     local = tokens[rank * rows : (rank + 1) * rows]
     # All inputs and router coefficients are exactly representable in BF16.
-    values = (1 + 8 * (tokens // rows) + tokens % 8) / 64
+    values = (1 + 8 * (tokens // rows) + tokens % 8).to(BF16).float() / 64
     coefficients = torch.arange(1, EXPERTS + 1)
     x = torch.zeros(rows, HIDDEN, dtype=BF16, device="npu")
     x[:, 0] = values[local].to(BF16).npu()
@@ -146,19 +167,21 @@ def run(lib, rank, weight_format, request, layout, lengths, capacities):
         lib.joyo_moe_publish, stream, x.data_ptr(), router.data_ptr(), scores.data_ptr()
     )
 
-    local_experts = EXPERTS // EP
+    local_experts = EXPERTS // ep
     experts = torch.arange(local_experts) + rank * local_experts
     ids, expected_slots = routing(experts, local, lengths, capacities)
     locations = torch.arange(1, ids.numel() + 1).view_as(ids)
+    # Padding belongs to each owner's slot slice, not the token IDs used by FC1.
+    padding = layout.slotStride - rows
+    columns = ids + (ids // rows) * padding
     table = (
-        torch.zeros(local_experts, len(tokens))
-        .scatter_(1, ids, locations.float())
+        torch.zeros(local_experts, ep * layout.slotStride)
+        .scatter_(1, columns, locations.float())
         .npu()
     )
     received = table.new_empty((EXPERTS, layout.slotStride))
     check(lib.joyo_moe_exchange_slots, stream, table.data_ptr(), received.data_ptr())
-    offset = rank * rows % layout.slotAlignment
-    slots = received[:, offset : offset + rows].T.int().contiguous()
+    slots = received[:, :rows].T.int().contiguous()
 
     # Both branches compute SiLU(x) * (2*x). Routed FC2 scales by expert
     # number, shared FC2 has unit gain and the gate reads its first channel.
@@ -186,7 +209,12 @@ def run(lib, rank, weight_format, request, layout, lengths, capacities):
     torch.testing.assert_close(
         scores.cpu(), (values[:, None] * coefficients).to(BF16), rtol=0, atol=0
     )
-    torch.testing.assert_close(slots.cpu(), expected_slots, rtol=0, atol=0)
+    torch.testing.assert_close(
+        received.cpu(),
+        torch.nn.functional.pad(expected_slots.T.float(), (0, padding)),
+        rtol=0,
+        atol=0,
+    )
 
     # Round at the same BF16 boundaries as the GEMMs, weighted sum and merge.
     v = values[local, None]
@@ -206,16 +234,17 @@ def run(lib, rank, weight_format, request, layout, lengths, capacities):
 def main():
     if os.environ.get("TASK_QUEUE_ENABLE") != "0":
         raise RuntimeError("set TASK_QUEUE_ENABLE=0 before starting torchrun")
-    if int(os.environ["WORLD_SIZE"]) != EP:
-        raise RuntimeError("this test requires 16 ranks")
+    ep = int(os.environ["WORLD_SIZE"])
+    if ep < 1 or EXPERTS % ep:
+        raise RuntimeError("the number of ranks must divide the number of experts")
     weight_format = os.environ.get("JOYO_WEIGHT_FORMAT", "ND")
     torch.npu.set_device(int(os.environ["LOCAL_RANK"]))
     dist.init_process_group("gloo")
     rank = dist.get_rank()
     try:
         lib = load_library(weight_format)
-        for lengths, top_p, width, scale in CASES:
-            request, layout, capacities = plan(lib, lengths, top_p, width, scale)
+        for lengths, top_p, width, scale in cases(ep):
+            request, layout, capacities = plan(lib, ep, lengths, top_p, width, scale)
             uid = torch.zeros(lib.joyo_shmem_unique_id_size(), dtype=torch.uint8)
             if rank == 0:
                 check(lib.joyo_create_shmem_unique_id, uid.data_ptr())
@@ -230,7 +259,8 @@ def main():
             dist.barrier()
             if rank == 0:
                 print(
-                    f"EP16 {weight_format} width={width} capacity={request.capacity} passed"
+                    f"EP{ep} {weight_format} lengths={lengths} width={width} "
+                    f"rows={layout.rows} capacity={request.capacity} passed"
                 )
     finally:
         dist.destroy_process_group()

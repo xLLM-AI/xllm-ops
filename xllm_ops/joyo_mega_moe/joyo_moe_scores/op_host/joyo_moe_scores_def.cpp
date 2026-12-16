@@ -20,6 +20,7 @@ class JoyoMoeScores : public OpDef {
         .Format({ge::FORMAT_ND})
         .UnknownShapeFormat({ge::FORMAT_ND});
     this->Attr("sync").AttrType(REQUIRED).Int();
+    this->Attr("ep_size").AttrType(REQUIRED).Int();
 
     OpAICoreConfig config;
     config.DynamicCompileStaticFlag(true)

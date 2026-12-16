@@ -19,7 +19,7 @@ ge::graphStatus InferShape(gert::InferShapeContext* context) {
   }
   auto* output = context->GetOutputShape(0);
   output->SetDimNum(2);
-  output->SetDim(0, kRows);
+  output->SetDim(0, inputs[1]->GetDim(0));
   output->SetDim(1, kHidden);
   return ge::GRAPH_SUCCESS;
 }

@@ -30,13 +30,14 @@ ge::graphStatus TilingFunc(gert::TilingContext* context) {
   if (context == nullptr || context->GetPlatformInfo() == nullptr) {
     return ge::GRAPH_FAILED;
   }
-  if (!CheckTensor(context, false, 0, ::joyo::kRows, ::joyo::kHidden) ||
+  const auto* x = context->GetInputShape(0);
+  if (x == nullptr) return ge::GRAPH_FAILED;
+  const int64_t rows = ops::joyo_router::InputRows(x->GetStorageShape());
+  if (rows <= 0 || !CheckTensor(context, false, 0, rows, ::joyo::kHidden) ||
       !CheckTensor(context, false, 1, ::joyo::kExperts, ::joyo::kHidden) ||
-      !CheckTensor(context, true, 0, ::joyo::kRows, ::joyo::kExperts) ||
-      !CheckTensor(context, true, 1, ::joyo::kRows, ::joyo::kHidden)) {
-    OPS_LOG_E(kOpName,
-              "expected the EP%u router BF16 ND tensor shapes",
-              ::joyo::kEpSize);
+      !CheckTensor(context, true, 0, rows, ::joyo::kExperts) ||
+      !CheckTensor(context, true, 1, rows, ::joyo::kHidden)) {
+    OPS_LOG_E(kOpName, "invalid BF16 ND router tensor shapes");
     return ge::GRAPH_FAILED;
   }
 
@@ -48,6 +49,7 @@ ge::graphStatus TilingFunc(gert::TilingContext* context) {
   }
   JoyoMoeRouterTilingData data;
   data.set_workers(2 * cores);
+  data.set_rows(static_cast<uint32_t>(rows));
   auto* raw = context->GetRawTilingData();
   size_t* workspace = context->GetWorkspaceSizes(1);
   if (raw == nullptr || raw->GetData() == nullptr ||

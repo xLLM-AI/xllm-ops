@@ -22,6 +22,7 @@ namespace {
 uint8_t* window = nullptr;
 joyo::Request request{};
 joyo::Schedule schedule{};
+uint32_t cores = 0;
 }  // namespace
 
 // Inspect before dispatch. The public pointer ABI cannot encode a weight
@@ -41,10 +42,11 @@ extern "C" int joyo_moe_supports_model(const joyo::Request* args) {
   return args && joyo::SupportsModel(*args);
 }
 
-extern "C" int joyo_moe_plan(const joyo::Request* args, joyo::Layout* layout) {
+extern "C" int joyo_moe_plan_v2(const joyo::Request* args,
+                                joyo::Layout* layout) {
   joyo::Schedule plan{};
   if (!args || !layout || !joyo::SelectSchedule(*args, plan)) return 0;
-  *layout = {joyo::kRows, joyo::kSlotStride, joyo::kSlotAlignment};
+  *layout = plan.layout;
   return 1;
 }
 
@@ -54,7 +56,12 @@ extern "C" int joyo_init_shmem_window(int rank,
   if (window || !args || !groupId || rank < 0 ||
       uint32_t(rank) >= args->epSize || !joyo::SelectSchedule(*args, schedule))
     return -1;
+  auto* platform = platform_ascendc::PlatformAscendCManager::GetInstance();
+  if (!platform) return -1;
+  cores = platform->GetCoreNumAic();
+  if (!cores || cores > platform->GetCoreNumAiv() / 2) return -1;
   request = *args;
+  const uint64_t tileHeap = schedule.layout.windowBytes;
   aclshmemx_init_attr_t attr{};
   const int64_t heap = tileHeap + (64ULL << 20);
   attr.option_attr.data_op_engine_type = ACLSHMEM_DATA_OP_MTE;
@@ -85,13 +92,20 @@ extern "C" int joyo_moe_publish(void* stream,
                                 uint8_t* router,
                                 uint8_t* scores) {
   if (!window || !x || !router || !scores) return -1;
-  auto cores =
-      platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
   joyo_project_router_and_publish_tokens<<<cores, nullptr, stream>>>(
-      x, router, window, window + joyo::kLocalExperts * packedBytes, cores * 2);
+      x,
+      router,
+      window,
+      window + schedule.input,
+      cores * 2,
+      schedule.layout.rows);
   aclshmemx_barrier_all_on_stream(stream);
-  joyo_moe_scores<<<cores, nullptr, stream>>>(
-      window, scores, shmemx_get_ffts_config(), cores * 2);
+  joyo_moe_scores<<<cores, nullptr, stream>>>(window,
+                                              scores,
+                                              shmemx_get_ffts_config(),
+                                              cores * 2,
+                                              schedule.layout.rows,
+                                              request.epSize);
   aclshmemx_barrier_all_on_stream(stream);
   return 0;
 }
@@ -99,17 +113,23 @@ extern "C" int joyo_moe_publish(void* stream,
 extern "C" int joyo_moe_exchange_slots(void* stream,
                                        uint8_t* input,
                                        uint8_t* output) {
-  constexpr uint64_t bytes =
-      joyo::kLocalExperts * joyo::kPaddedTokens * sizeof(float);
-  if (!window || !input || !output) return -1;
-  int rc = aclrtMemcpyAsync(
-      window, tileHeap, input, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, stream);
+  const uint64_t bytes =
+      uint64_t(joyo::kExperts) * schedule.layout.slotStride * sizeof(float);
+  if (!window || !input || !output || bytes > schedule.input) return -1;
+  int rc = aclrtMemcpyAsync(window,
+                            schedule.input,
+                            input,
+                            bytes,
+                            ACL_MEMCPY_DEVICE_TO_DEVICE,
+                            stream);
   if (rc) return rc;
   aclshmemx_barrier_all_on_stream(stream);
-  auto cores =
-      platform_ascendc::PlatformAscendCManager::GetInstance()->GetCoreNumAic();
-  joyo_moe_slots<<<cores, nullptr, stream>>>(
-      window, output, shmemx_get_ffts_config(), cores * 2);
+  joyo_moe_slots<<<cores, nullptr, stream>>>(window,
+                                             output,
+                                             shmemx_get_ffts_config(),
+                                             cores * 2,
+                                             schedule.layout.slotStride,
+                                             request.epSize);
   aclshmemx_barrier_all_on_stream(stream);
   return 0;
 }

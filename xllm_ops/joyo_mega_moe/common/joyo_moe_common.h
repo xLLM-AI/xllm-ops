@@ -60,15 +60,9 @@ using Mmad = Gemm::Block::BlockMmad<Gemm::MmadAtlasA2Pingpong<true>,
                                     Weight,
                                     Row>;
 
-// Published inputs start after the maximum output bank for each expert.
-constexpr uint32_t localRows = joyo::kRows, modelDim = joyo::kHidden;
-constexpr uint64_t packedBytes = uint64_t(joyo::kMaxCapacity) * modelDim * 2;
-constexpr uint64_t w2Bytes = uint64_t(joyo::kIntermediate) * modelDim * 2;
-constexpr uint64_t tileHeap = joyo::kWindowBytes;
-constexpr uint32_t sharedPad = weightNz ? 0 : 256;
-static_assert(joyo::kLocalExperts * packedBytes +
-                  uint64_t(localRows) * modelDim * 2 <=
-              tileHeap);
+constexpr uint32_t modelDim = joyo::kHidden;
+constexpr uint64_t w2Bytes = uint64_t(joyo::kIntermediate) * joyo::kRowBytes;
+constexpr uint32_t sharedPad = weightNz ? 0 : joyo::kSharedPad;
 
 template <uint32_t chunk>
 CATLASS_DEVICE void copyRowsWithPitch(GM_ADDR weight,

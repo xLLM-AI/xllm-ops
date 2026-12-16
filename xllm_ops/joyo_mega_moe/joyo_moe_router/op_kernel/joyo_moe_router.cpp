@@ -69,10 +69,11 @@ CATLASS_DEVICE void ProjectRouterAndPublishTokens(GM_ADDR x,
                                                   GM_ADDR weight,
                                                   GM_ADDR scores,
                                                   GM_ADDR published,
-                                                  uint32_t workers) {
+                                                  uint32_t workers,
+                                                  uint32_t rows) {
   using namespace AscendC;
-  constexpr uint32_t rows = ::joyo::kRows, k = ::joyo::kHidden,
-                     n = ::joyo::kExperts;
+  constexpr uint32_t k = ::joyo::kHidden, n = ::joyo::kExperts;
+  if (rows == 0 || rows > ::joyo::kMaxRows || workers == 0) return;
   if constexpr (g_coreType == AscendC::AIC) {
     GlobalTensor<bfloat16_t> a, b, c;
     a.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(x));
@@ -83,8 +84,9 @@ CATLASS_DEVICE void ProjectRouterAndPublishTokens(GM_ADDR x,
     // Match the per-rank BF16 projection in xLLM. K accumulation order
     // matters when two tokens tie at the expert-choice cutoff. The last
     // pair of stripes uses natural K order, including the partial tile.
-    constexpr uint32_t tiles = (rows + kRouterTileRows - 1) / kRouterTileRows;
+    const uint32_t tiles = (rows + kRouterTileRows - 1) / kRouterTileRows;
     const uint32_t cores = GetBlockNum();
+    if (cores == 0) return;
     const uint32_t tilesPerStripe = (tiles + cores - 1) / cores;
     const uint32_t stripes = (tiles + tilesPerStripe - 1) / tilesPerStripe;
     for (uint32_t task = GetBlockIdx(); task < tiles; task += cores) {
@@ -114,9 +116,10 @@ extern "C" __global__ __aicore__ void joyo_project_router_and_publish_tokens(
     GM_ADDR weight,
     GM_ADDR scores,
     GM_ADDR published,
-    uint32_t workers) {
+    uint32_t workers,
+    uint32_t rows) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
-  ProjectRouterAndPublishTokens(x, weight, scores, published, workers);
+  ProjectRouterAndPublishTokens(x, weight, scores, published, workers, rows);
 }
 #else
 extern "C" __global__ __aicore__ void joyo_moe_router(GM_ADDR x,
@@ -128,6 +131,7 @@ extern "C" __global__ __aicore__ void joyo_moe_router(GM_ADDR x,
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
   GET_TILING_DATA(t, tiling);
   (void)workspace;
-  ProjectRouterAndPublishTokens(x, weight, scores, published, t.workers);
+  ProjectRouterAndPublishTokens(
+      x, weight, scores, published, t.workers, t.rows);
 }
 #endif

@@ -34,11 +34,9 @@ ge::graphStatus TilingFunc(gert::TilingContext* context) {
   if (!CheckShapes(inputs, false) || desc == nullptr || shape == nullptr ||
       desc->GetDataType() != ge::DT_BF16 ||
       desc->GetStorageFormat() != ge::FORMAT_ND ||
-      !Matches(shape->GetOriginShape(), true, kRows, kHidden) ||
-      !Matches(shape->GetStorageShape(), true, kRows, kHidden)) {
-    OPS_LOG_E("JoyoMoeExperts",
-              "unsupported EP%u input or output geometry",
-              ::joyo::kEpSize);
+      !Matches(shape->GetOriginShape(), true, inputs[1]->GetDim(0), kHidden) ||
+      !Matches(shape->GetStorageShape(), true, inputs[1]->GetDim(0), kHidden)) {
+    OPS_LOG_E("JoyoMoeExperts", "unsupported input or output geometry");
     return ge::GRAPH_FAILED;
   }
 
@@ -53,7 +51,7 @@ ge::graphStatus TilingFunc(gert::TilingContext* context) {
   const auto* firstCapacity = attrs->GetAttrPointer<int64_t>(1);
   const auto* routedScale = attrs->GetAttrPointer<float>(2);
   if (firstCapacity == nullptr || *firstCapacity <= 0 ||
-      *firstCapacity >= inputs[kIds]->GetDim(1) || routedScale == nullptr) {
+      *firstCapacity > inputs[kIds]->GetDim(1) || routedScale == nullptr) {
     OPS_LOG_E("JoyoMoeExperts",
               "invalid first_capacity or missing routed_scale");
     return ge::GRAPH_FAILED;
@@ -62,7 +60,7 @@ ge::graphStatus TilingFunc(gert::TilingContext* context) {
   // CheckShapes bounds the signed dimensions before these casts. All ranks
   // must agree on the request so they reach the same number of barriers.
   const ::joyo::Request request{
-      ::joyo::kEpSize,
+      ::joyo::kExperts / static_cast<uint32_t>(inputs[kIds]->GetDim(0)),
       ::joyo::kExperts,
       ::joyo::kHidden,
       ::joyo::kIntermediate,
@@ -72,8 +70,10 @@ ge::graphStatus TilingFunc(gert::TilingContext* context) {
       static_cast<uint32_t>(inputs[kIds]->GetDim(1)),
       *routedScale};
   ::joyo::Schedule plan{};
-  if (!::joyo::SelectSchedule(request, plan)) {
-    OPS_LOG_E("JoyoMoeExperts", "unsupported expert schedule or routed_scale");
+  if (!::joyo::SelectSchedule(request, plan) ||
+      uint64_t(inputs[kWindow]->GetDim(0)) < plan.layout.windowBytes) {
+    OPS_LOG_E("JoyoMoeExperts",
+              "unsupported expert schedule, scale or window size");
     return ge::GRAPH_FAILED;
   }
 
@@ -85,6 +85,15 @@ ge::graphStatus TilingFunc(gert::TilingContext* context) {
   JoyoMoeExpertsTilingData data;
   data.set_sync(static_cast<uint64_t>(*sync));
   data.set_workers(cores * 2);
+  data.set_ep_size(request.epSize);
+  data.set_local_rows(plan.layout.rows);
+  data.set_input_offset(plan.input);
+  data.set_packed_offset(plan.packed);
+  data.set_act_offset(plan.act);
+  data.set_shared_offset(plan.shared);
+  data.set_gate_offset(plan.gate);
+  data.set_weight_offset(plan.weight);
+  data.set_up_offset(plan.up);
   data.set_width(request.width);
   data.set_rows(plan.rows);
   data.set_shared_rows(plan.sharedRows);

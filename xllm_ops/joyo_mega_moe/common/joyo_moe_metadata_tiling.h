@@ -19,9 +19,23 @@ ge::graphStatus Tile(gert::TilingContext* context, const Contract& contract) {
     OPS_LOG_E(contract.name, "a valid SHMEM FFTS configuration is required");
     return ge::GRAPH_FAILED;
   }
-  if (!contract.CheckTensor(context, false) ||
-      !contract.CheckTensor(context, true)) {
-    OPS_LOG_E(contract.name, "invalid EP%u metadata tensor", ::joyo::kEpSize);
+  const auto* input = context->GetInputShape(0);
+  const auto* output = context->GetOutputShape(0);
+  const auto* inDesc = context->GetInputDesc(0);
+  const auto* outDesc = context->GetOutputDesc(0);
+  Geometry geometry{};
+  if (input == nullptr || output == nullptr || inDesc == nullptr ||
+      outDesc == nullptr || inDesc->GetDataType() != contract.dtype ||
+      outDesc->GetDataType() != contract.dtype ||
+      inDesc->GetStorageFormat() != ge::FORMAT_ND ||
+      outDesc->GetStorageFormat() != ge::FORMAT_ND ||
+      input->GetOriginShape() != input->GetStorageShape() ||
+      !contract.Resolve(
+          input->GetStorageShape(), context->GetAttrs(), false, geometry) ||
+      !geometry.MatchesOutput(output->GetStorageShape()) ||
+      !geometry.MatchesOutput(output->GetOriginShape())) {
+    OPS_LOG_E(contract.name,
+              "invalid metadata shape, EP size or tensor layout");
     return ge::GRAPH_FAILED;
   }
 
@@ -36,6 +50,8 @@ ge::graphStatus Tile(gert::TilingContext* context, const Contract& contract) {
   TilingData data;
   data.set_sync(static_cast<uint64_t>(*sync));
   data.set_workers(2 * cores);
+  data.set_extent(static_cast<uint32_t>(geometry.extent));
+  data.set_ep_size(static_cast<uint32_t>(geometry.epSize));
   auto* raw = context->GetRawTilingData();
   auto* workspace = context->GetWorkspaceSizes(1);
   if (raw == nullptr || raw->GetData() == nullptr ||

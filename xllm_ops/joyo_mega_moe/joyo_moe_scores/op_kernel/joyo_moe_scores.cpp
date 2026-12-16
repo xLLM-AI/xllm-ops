@@ -7,10 +7,12 @@
 extern "C" __global__ __aicore__ void joyo_moe_scores(GM_ADDR base,
                                                       GM_ADDR result,
                                                       uint64_t sync,
-                                                      uint32_t workers) {
+                                                      uint32_t workers,
+                                                      uint32_t rows,
+                                                      uint32_t epSize) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
   if constexpr (g_coreType == AscendC::AIV) {
-    gatherRouterMetadata<false>(base, result, sync, workers);
+    gatherRouterMetadata<false>(base, result, sync, workers, rows, epSize);
   }
 }
 #else
@@ -22,7 +24,8 @@ extern "C" __global__ __aicore__ void joyo_moe_scores(GM_ADDR base,
   (void)workspace;
   if constexpr (g_coreType == AscendC::AIV) {
     GET_TILING_DATA(t, tiling);
-    gatherRouterMetadata<false>(base, result, t.sync, t.workers);
+    gatherRouterMetadata<false>(
+        base, result, t.sync, t.workers, t.extent, t.ep_size);
   }
 }
 #endif

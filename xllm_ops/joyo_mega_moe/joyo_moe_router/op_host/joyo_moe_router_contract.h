@@ -10,6 +10,14 @@
 
 namespace ops::joyo_router {
 
+// Propagate an unknown M only during inference. Tiling needs a concrete
+// row count whose product with the hidden dimension fits device indexing.
+inline int64_t InputRows(const gert::Shape& shape) {
+  if (shape.GetDimNum() != 2) return 0;
+  const int64_t rows = shape.GetDim(0);
+  return rows == -1 || (rows > 0 && rows <= ::joyo::kMaxRows) ? rows : 0;
+}
+
 inline bool Matches(const gert::Shape& shape,
                     int64_t rows,
                     int64_t cols,

@@ -10,12 +10,27 @@ template <bool OwnerOnly>
 CATLASS_DEVICE void gatherRouterMetadata(GM_ADDR base,
                                          GM_ADDR result,
                                          uint64_t sync,
-                                         uint32_t stride) {
-  constexpr uint32_t tile = 8192, shard = ::joyo::kRows * ::joyo::kExperts;
+                                         uint32_t workers,
+                                         uint32_t extent,
+                                         uint32_t epSize) {
+  constexpr uint32_t tile = 8192;
+  constexpr uint32_t wordsPerSlot = sizeof(float) / sizeof(bfloat16_t);
+  static_assert(::joyo::kExperts * sizeof(bfloat16_t) % 32 == 0);
+  // At most one score shard per expert. This also bounds the narrower
+  // per-owner slot slices, which transfer FP32 as pairs of BF16 words.
+  static_assert(uint64_t(::joyo::kMaxRows) * ::joyo::kExperts *
+                    ::joyo::kExperts <=
+                0xffffffffULL);
+  if (extent == 0 || extent > ::joyo::kMaxRows || workers == 0 || epSize == 0 ||
+      ::joyo::kExperts % epSize != 0)
+    return;
+  if constexpr (OwnerOnly) {
+    if (extent % ::joyo::kSlotAlignment != 0) return;
+  }
   AscendC::SetSyncBaseAddr(sync);
   Catccos::Arch::ShmemComm comm{Catccos::Arch::ShmemComm::Params(base)};
   const uint32_t rank = comm.GetRankIdx(), peers = comm.GetRankSize();
-  if (peers != ::joyo::kEpSize || rank >= peers) return;
+  if (peers != epSize || rank >= peers) return;
   using Transfer =
       Catccos::Comm::Tile::TileRemoteCopy<Arch::AtlasA2,
                                           true,
@@ -34,34 +49,25 @@ CATLASS_DEVICE void gatherRouterMetadata(GM_ADDR base,
     AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(j);
   }
   uint32_t slot = 0;
-  // Transfer FP32 slots as pairs of BF16 words. Round each owner's start
-  // down so the padding precedes odd shards and follows even shards.
-  constexpr uint32_t wordsPerSlot = sizeof(float) / sizeof(bfloat16_t);
-  constexpr uint32_t alignment = ::joyo::kSlotAlignment;
-  constexpr uint32_t alignedWords = ::joyo::kSlotStride * wordsPerSlot;
-  static_assert(::joyo::kPaddedTokens % alignment == 0);
-  static_assert(::joyo::kRows % alignment + ::joyo::kRows ==
-                ::joyo::kSlotStride);
-  constexpr uint32_t perExpert = (alignedWords + tile - 1) / tile;
-  constexpr uint32_t chunks =
-      OwnerOnly ? ::joyo::kLocalExperts * perExpert : (shard + tile - 1) / tile;
-  for (uint32_t i = AscendC::GetBlockIdx(); i < chunks * peers; i += stride) {
+  const uint32_t local = ::joyo::kExperts / peers;
+  const uint32_t words = extent * (OwnerOnly ? wordsPerSlot : ::joyo::kExperts);
+  const uint32_t tiles = (words + tile - 1) / tile;
+  const uint32_t chunks = OwnerOnly ? local * tiles : tiles;
+  for (uint32_t i = AscendC::GetBlockIdx(); i < chunks * peers; i += workers) {
     const uint32_t peer = (rank + i % peers) % peers;
     const uint32_t row = i / peers;
-    uint32_t source, target, n;
+    const uint32_t start = (OwnerOnly ? row % tiles : row) * tile;
+    const uint32_t n = words - start < tile ? words - start : tile;
+    uint32_t source, target;
     if constexpr (OwnerOnly) {
-      const uint32_t expert = row / perExpert, start = (row % perExpert) * tile;
-      n = alignedWords - start < tile ? alignedWords - start : tile;
-      const uint32_t ownerStart =
-          (rank * ::joyo::kRows / alignment) * alignment;
-      source =
-          (expert * ::joyo::kPaddedTokens + ownerStart) * wordsPerSlot + start;
-      target = (peer * ::joyo::kLocalExperts + expert) * alignedWords + start;
+      // [local expert, token owner, padded token] -> [global expert, padded
+      // token].
+      const uint32_t expert = row / tiles;
+      source = (expert * peers + rank) * words + start;
+      target = (peer * local + expert) * words + start;
     } else {
-      const uint32_t start = row * tile;
-      n = shard - start < tile ? shard - start : tile;
       source = start;
-      target = peer * shard + start;
+      target = peer * words + start;
     }
     layout::RowMajor line(1, n);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(slot);
