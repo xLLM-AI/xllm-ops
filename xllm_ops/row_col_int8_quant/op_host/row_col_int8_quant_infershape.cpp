@@ -15,9 +15,7 @@ limitations under the License.
 
 #include <cstdint>
 
-#include "register/op_def_registry.h"
-#include "row_col_int8_quant_tiling.h"
-
+#include "register/op_impl_registry.h"
 namespace ge {
 namespace {
 

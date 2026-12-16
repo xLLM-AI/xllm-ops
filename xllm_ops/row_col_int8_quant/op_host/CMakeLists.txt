@@ -29,3 +29,7 @@ add_ops_compile_options(
 if (NOT BUILD_OPS_RTY_KERNEL)
     add_modules_sources(OPTYPE row_col_int8_quant ACLNNTYPE aclnn)
 endif()
+
+if (ENABLE_TEST)
+    add_subdirectory(../tests "${CMAKE_CURRENT_BINARY_DIR}/tests")
+endif()

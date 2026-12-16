@@ -66,6 +66,6 @@ python3 -m pytest -q -rs -s tests/test_reference.py tests/npu_checks.py
 
 ## Tests
 
-- `python3 -m pytest -q tests/test_reference.py` needs only CPU PyTorch, NumPy and pytest. It checks the frozen case definitions, reference arithmetic, tolerance and Python argument errors.
+- `python3 -m pytest -q tests/test_reference.py` needs only CPU PyTorch, NumPy and pytest. It checks the frozen case definitions, reference arithmetic, tolerance and Python argument errors. With `ENABLE_TEST=ON`, the `row_col_int8_quant_reference` CMake target runs the same suite.
 - `tests/npu_checks.py` requires the built extension and an NPU. It checks 27 public inputs, 12 nonzero-offset inputs, recovery after each invalid call, packed storage, input rebinding, output independence, stream lifetimes, memory and timing. Use `-k fractal_nz -rs` to see whether the device produced a contiguous FRACTAL_NZ input. The test reports a skip if the cast returns a different format or a strided tensor.
 - The five performance cases measure fresh-output ACLNN calls after 50 warmups, with five rounds of 200 calls. The test prints each round in microseconds per call and compares the median with the fastest numerically valid baseline on the same device. Run timing tests on an otherwise idle device.
