@@ -27,9 +27,15 @@ The ACLNN kernel uses two `SyncAll` barriers between stages. The direct path sub
 
 The optional PyTorch extension’s native input check queries `at_npu::native::get_npu_format` before creating descriptors or preparing direct buffers. A logically contiguous tensor may still contain packed bytes. Each ACLNN descriptor uses the ND tensor's data pointer and a descriptor offset of zero, so a slice's storage offset is applied once. The prepared path keeps the device tensor, dimensions, launch counts, output buffers and scratch. It rechecks the live input and reads its current pointer on every launch. There is no CPU copy of the input matrix or Python list of its values.
 
-Partial maxima occupy `4*R*C*(64+256)` bytes. ACLNN also reserves the platform synchronization workspace, budgeted at 16 MiB on Ascend910_9382 with CANN 9.1.0. The PyTorch validation extension allocates this upper bound before queueing the command. Native ACLNN callers allocate the size returned by the workspace query. Allocating device storage inside the queue worker could wait on that same queue. The generated workspace query must fit the allocation before launch.
-
 The binding records input use on the current stream. Fresh ACLNN outputs and scratch are allocated on that stream and follow its FIFO order. A direct plan retains its own buffers and records their stream use. Queued commands capture metadata and addresses instead of retaining entire tensor objects. Python argument errors raise `TypeError` or `ValueError`. The C++ bindings throw `c10::ValueError` for incompatible tensors, including changes after preparation. Library loading errors propagate to the caller. Internal descriptor and launch failures use glog checks.
+
+## Workspace budget
+
+Partial maxima occupy `4*R*C*(64+256)` bytes. The [tiling code](op_host/row_col_int8_quant_tiling.cpp) adds the platform's `GetLibApiWorkSpaceSize()` for synchronization. Native ACLNN callers allocate the total returned by `aclnnRowColInt8QuantGetWorkspaceSize`.
+
+The [optional PyTorch binding](bindings/aclnn_binding.cpp) reserves space on the caller thread because allocating device memory in the queue worker can make it wait on its own queue. It uses the **16 MiB** synchronization allowance from [the original task, section 3.4](https://github.com/xLLM-AI/xllm/blob/51291be3cd2e154b8a594a97b81e0306164d57f1/xllm/core/kernels/npu/xllm_ops/row_col_int8_quant/docs/%E4%BB%BB%E5%8A%A1%E4%B9%A6.md#L64-L66) for [Ascend910_9382 with CANN 9.1.0](https://github.com/xLLM-AI/xllm/blob/51291be3cd2e154b8a594a97b81e0306164d57f1/xllm/core/kernels/npu/xllm_ops/row_col_int8_quant/task_submission/environment.json). The worker checks the actual ACLNN query against the total capacity before launch and passes only the requested byte count to ACLNN.
+
+In all five [original device measurements](https://github.com/xLLM-AI/xllm/blob/51291be3cd2e154b8a594a97b81e0306164d57f1/xllm/core/kernels/npu/xllm_ops/row_col_int8_quant/task_submission/engineering.json#L17-L101), `native_workspace_bytes - direct_workspace_bytes` was 16,777,216 bytes. For the 4096 × 4096 input, ACLNN requested 18,087,936 bytes and the partial maxima occupied 1,310,720 bytes. Recheck this allowance when changing the SoC or CANN version. Run `python3 -m pytest -q -s tests/npu_checks.py -k workspace_and_repeated_allocations` to see the queried size and synchronization allowance used per shape.
 
 ## Validation criteria
 

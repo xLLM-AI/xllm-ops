@@ -24,8 +24,8 @@ from typing import Protocol
 
 import torch
 
-_ROOT = Path(__file__).resolve().parent
-_EXTENSION = _ROOT / "build_out/librow_col_torch.so"
+_DEFAULT_EXTENSION = Path(__file__).resolve().parent / "build_out/librow_col_torch.so"
+_EXTENSION_ENV = "XLLM_ROW_COL_INT8_QUANT_EXTENSION"
 
 Outputs = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 Attributes = dict[str, object] | None
@@ -46,11 +46,20 @@ def _input(inputs: Sequence[torch.Tensor], attributes: Attributes) -> torch.Tens
     return x
 
 
+def _extension_path() -> Path:
+    override = os.environ.get(_EXTENSION_ENV)
+    path = _DEFAULT_EXTENSION if override is None else Path(override).expanduser().resolve()
+    if not path.is_file():
+        raise RuntimeError(
+            f"PyTorch extension not found at {path}. Build bindings/ as described in README.md "
+            f"or set {_EXTENSION_ENV} to the full path of librow_col_torch.so."
+        )
+    return path
+
+
 @cache
 def _load_extension() -> None:
-    if not _EXTENSION.is_file():
-        raise RuntimeError("Build the PyTorch extension in bindings/ first (see README.md)")
-    torch.ops.load_library(str(_EXTENSION))
+    torch.ops.load_library(str(_extension_path()))
 
 
 @cache

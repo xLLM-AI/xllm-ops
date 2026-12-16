@@ -49,6 +49,8 @@ The generated header exposes `aclnnRowColInt8QuantGetWorkspaceSize` and `aclnnRo
 
 ## Build the optional PyTorch extension
 
+The Python entry points are provided for validation from a source checkout. Installing the ACLNN package does not install `solution.py` or the PyTorch extension into `site-packages`. By default, `solution.py` loads `build_out/librow_col_torch.so` relative to its own directory.
+
 For the Python example and NPU checks, use PyTorch 2.10.0, torch_npu 2.10.0.post4, Python 3.12, NumPy 2.2.6 and pytest. The extension also requires CMake 3.19 or later, a C++17 compiler and glog with its CMake package. Add the glog prefix to `CMAKE_PREFIX_PATH` if needed.
 
 Continue in the same shell from `xllm_ops/` with one visible NPU. The vendor directory containing the generated header and library must come first in `ASCEND_CUSTOM_OPP_PATH`.
@@ -64,8 +66,17 @@ cmake --build build_out --parallel 2
 python3 -m pytest -q -rs -s tests/test_reference.py tests/npu_checks.py
 ```
 
+For an out-of-tree build, set `XLLM_ROW_COL_INT8_QUANT_EXTENSION` to the full path of the library before the first call. For example, after configuring with `-B "$HOME/build/row-col"`, build and select that copy.
+
+```bash
+cmake --build "$HOME/build/row-col" --parallel 2
+export XLLM_ROW_COL_INT8_QUANT_EXTENSION="$HOME/build/row-col/librow_col_torch.so"
+```
+
+Keep the companion `lib/librow_col_kernels.so` in the build directory. An invalid override raises an error showing the selected path. The first successful load is cached for the process. `ASCEND_CUSTOM_OPP_PATH` still selects the ACLNN vendor for `run`.
+
 ## Tests
 
-- `python3 -m pytest -q tests/test_reference.py` needs only CPU PyTorch, NumPy and pytest. It checks the frozen case definitions, reference arithmetic, tolerance and Python argument errors. With `ENABLE_TEST=ON`, the `row_col_int8_quant_reference` CMake target runs the same suite.
+- `python3 -m pytest -q tests/test_reference.py` needs only CPU PyTorch, NumPy and pytest. It checks extension path selection, the frozen case definitions, reference arithmetic, tolerance and Python argument errors. With `ENABLE_TEST=ON`, the `row_col_int8_quant_reference` CMake target runs the same suite.
 - `tests/npu_checks.py` requires the built extension and an NPU. It checks 27 public inputs, 12 nonzero-offset inputs, recovery after each invalid call, packed storage, input rebinding, output independence, stream lifetimes, memory and timing. Use `-k fractal_nz -rs` to see whether the device produced a contiguous FRACTAL_NZ input. The test reports a skip if the cast returns a different format or a strided tensor.
 - The five performance cases measure fresh-output ACLNN calls after 50 warmups, with five rounds of 200 calls. The test prints each round in microseconds per call and compares the median with the fastest numerically valid baseline on the same device. Run timing tests on an otherwise idle device.

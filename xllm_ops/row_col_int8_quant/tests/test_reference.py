@@ -17,12 +17,31 @@
 import hashlib
 import json
 from collections.abc import Callable
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 from row_col_task import solution
 from task import golden
+
+
+def test_extension_location(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    default = tmp_path / "librow_col_torch.so"
+    default.touch()
+    monkeypatch.setattr(solution, "_DEFAULT_EXTENSION", default)
+    monkeypatch.delenv("XLLM_ROW_COL_INT8_QUANT_EXTENSION", raising=False)
+    assert solution._extension_path() == default
+
+    # An invalid override must be visible even when the source build exists.
+    custom = tmp_path / "external build" / default.name
+    monkeypatch.setenv("XLLM_ROW_COL_INT8_QUANT_EXTENSION", str(custom))
+    with pytest.raises(RuntimeError, match="XLLM_ROW_COL_INT8_QUANT_EXTENSION") as error:
+        solution._extension_path()
+    assert str(custom.resolve()) in str(error.value)
+    custom.parent.mkdir()
+    custom.touch()
+    assert solution._extension_path() == custom.resolve()
 
 
 def test_case_definitions() -> None:

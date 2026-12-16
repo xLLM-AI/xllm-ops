@@ -32,7 +32,9 @@ limitations under the License.
 namespace xllm::ops::row_col_int8_quant {
 namespace {
 
-constexpr uint64_t kSyncWorkspace = 16ULL * 1024 * 1024;
+// Ascend910_9382 with CANN 9.1.0. See DESIGN.md for the measured sync
+// budget. The queued ACLNN query checks the actual requirement before launch.
+constexpr uint64_t kSyncWorkspaceBudget = 16ULL * 1024 * 1024;
 std::atomic<int64_t> last_workspace_bytes{0};
 
 using Library = std::unique_ptr<void, decltype(&dlclose)>;
@@ -69,7 +71,8 @@ class Api final {
     CHECK_EQ(status, 0) << "aclnnRowColInt8QuantGetWorkspaceSize failed";
     CHECK(executor) << "Missing ACLNN executor";
     CHECK_LE(bytes, capacity)
-        << "RowColInt8Quant workspace exceeds the Ascend910_9382 budget";
+        << "RowColInt8Quant workspace exceeds the Ascend910_9382 / CANN 9.1.0 "
+           "budget. Revalidate the platform workspace size (see DESIGN.md).";
     last_workspace_bytes.store(static_cast<int64_t>(bytes));
     const aclnnStatus launched =
         execute_(bytes ? workspace : nullptr, bytes, executor, stream);
@@ -165,7 +168,8 @@ Outputs run_aclnn(const torch::Tensor& x, const std::string& path) {
   // block waiting for its own queue. New outputs and scratch follow stream
   // FIFO.
   const uint64_t tiles = ((x.size(0) + 63) / 64) * ((x.size(1) + 255) / 256);
-  const uint64_t capacity = kSyncWorkspace + sizeof(float) * tiles * (64 + 256);
+  const uint64_t capacity =
+      kSyncWorkspaceBudget + sizeof(float) * tiles * (64 + 256);
   torch::Tensor scratch = torch::empty({static_cast<int64_t>(capacity)},
                                        x.options().dtype(torch::kUInt8));
   c10_npu::NPUCachingAllocator::recordStream(x.storage().data_ptr(), stream);

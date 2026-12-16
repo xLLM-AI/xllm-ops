@@ -263,8 +263,12 @@ def test_workspace_and_repeated_allocations(case: golden.Case) -> None:
         delta = torch.npu.max_memory_allocated() - before
         bound = partial
         if entry is solution.run:
+            queried = solution.aclnn_workspace_bytes()
+            sync_bytes = queried - partial
+            print(json.dumps({"case": case["case_name"], "aclnn_workspace_bytes": queried, "sync_bytes": sync_bytes}))
+            # The task's Ascend910_9382 / CANN 9.1.0 budget is documented in DESIGN.md.
             bound += 16 * 1024 * 1024
-            assert 0 < solution.aclnn_workspace_bytes() <= bound
+            assert partial <= queried <= bound
         assert delta <= output_bytes + bound + 16 * 1024
         del result
         for _ in range(20):
