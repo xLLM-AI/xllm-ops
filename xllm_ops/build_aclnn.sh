@@ -253,6 +253,10 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "mega_gdn_prefill_op"
         "mega_kda_prefill"
         "mega_kda_decode"
+        "mega_moe_ec_router"
+        "mega_moe_ec_scores"
+        "mega_moe_ec_slots"
+        "mega_moe_ec_experts"
         "convert_kv_cache_format"
         "beam_search"
         "index_group_matmul"
@@ -297,9 +301,6 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         fi
     else
         log "skip mega_chunk_gdn and kda cp ops because CANN version is unavailable"
-    fi
-    if [[ -n "${CATCCOS_PATH:-}" ]]; then
-        CUSTOM_OPS_ARRAY+=("joyo_moe_router" "joyo_moe_scores" "joyo_moe_slots" "joyo_moe_experts")
     fi
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend910_93"

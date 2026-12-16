@@ -101,13 +101,6 @@ function(op_add_subdirectory OP_LIST OP_DIR_LIST)
                 "${CMAKE_CURRENT_SOURCE_DIR}/expert_chosen_routing/**/op_host/CMakeLists.txt"
                 "${CMAKE_CURRENT_SOURCE_DIR}/**/op_host/CMakeLists.txt"
             )
-            # Keep the optional SHMEM dependency out of other operator builds.
-            if(ASCEND_OP_NAME MATCHES "joyo_moe_" OR
-               (DEFINED ENV{CATCCOS_PATH} AND "ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT))
-                file(GLOB JOYO_OPS_HOST_CMAKE_FILES
-                    "${CMAKE_CURRENT_SOURCE_DIR}/joyo_mega_moe/**/op_host/CMakeLists.txt")
-                list(APPEND CANNDEV_OPS_HOST_CMAKE_FILES ${JOYO_OPS_HOST_CMAKE_FILES})
-            endif()
             List(APPEND OP_HOST_CMAKE_FILES ${CANNDEV_OPS_HOST_CMAKE_FILES})
         endif()
     endif()

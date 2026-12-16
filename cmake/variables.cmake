@@ -314,6 +314,7 @@ include_directories(${PROJECT_SOURCE_DIR}/../utils/inc)
 
 set(OPS_CATEGORY_LIST
   "attention"
+  "mega_moe_ec"
   "moe"
   "mc2"
 )
