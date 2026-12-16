@@ -396,13 +396,18 @@ class KernelFusedGatedInjectGroupRmsNormRow {
           for (uint32_t off = 0; off < groupSize; off += sqChunk_) {
             const uint32_t n = MinU32(sqChunk_, groupSize - off);
             const int32_t src = static_cast<int32_t>(i * groupSize + off);
-            Mul(sq, combined[src], combined[src], static_cast<int32_t>(n));
-            PipeBarrier<PIPE_V>();
             if constexpr (std::is_same_v<T, float>) {
-              // FP32 inputs are unbounded: fold 1/G into each squared tile so
-              // the accumulation cannot overflow for large finite residuals.
-              // BF16/FP16 squares stay far below the FP32 range in practice.
-              Muls(sq, sq, invGroupSize_, static_cast<int32_t>(n));
+              // FP32 inputs are unbounded: scale before squaring so the
+              // unscaled square itself cannot overflow (x=2e19 squares past
+              // FLT_MAX). sum = Σ(x/G)^2, so mean = sum * G.
+              Muls(sq, combined[src], invGroupSize_,
+                   static_cast<int32_t>(n));
+              PipeBarrier<PIPE_V>();
+              Mul(sq, sq, sq, static_cast<int32_t>(n));
+              PipeBarrier<PIPE_V>();
+            } else {
+              Mul(sq, combined[src], combined[src],
+                  static_cast<int32_t>(n));
               PipeBarrier<PIPE_V>();
             }
             AccumulateToReduceAcc(acc, sq, n);
@@ -429,13 +434,18 @@ class KernelFusedGatedInjectGroupRmsNormRow {
           for (uint32_t off = 0; off < groupSize; off += sqChunk_) {
             const uint32_t n = MinU32(sqChunk_, groupSize - off);
             const int32_t src = static_cast<int32_t>(off);
-            Mul(sq, combined[src], combined[src], static_cast<int32_t>(n));
-            PipeBarrier<PIPE_V>();
             if constexpr (std::is_same_v<T, float>) {
-              // FP32 inputs are unbounded: fold 1/G into each squared tile so
-              // the accumulation cannot overflow for large finite residuals.
-              // BF16/FP16 squares stay far below the FP32 range in practice.
-              Muls(sq, sq, invGroupSize_, static_cast<int32_t>(n));
+              // FP32 inputs are unbounded: scale before squaring so the
+              // unscaled square itself cannot overflow (x=2e19 squares past
+              // FLT_MAX). sum = Σ(x/G)^2, so mean = sum * G.
+              Muls(sq, combined[src], invGroupSize_,
+                   static_cast<int32_t>(n));
+              PipeBarrier<PIPE_V>();
+              Mul(sq, sq, sq, static_cast<int32_t>(n));
+              PipeBarrier<PIPE_V>();
+            } else {
+              Mul(sq, combined[src], combined[src],
+                  static_cast<int32_t>(n));
               PipeBarrier<PIPE_V>();
             }
             AccumulateToReduceAcc(acc, sq, n);
@@ -457,8 +467,9 @@ class KernelFusedGatedInjectGroupRmsNormRow {
       for (uint32_t i = 0; i < curSC; ++i) {
         const float sum =
             sums.GetValue(static_cast<int32_t>(i * ROW_SUM_SLOT_FLOATS));
-        const float mean =
-            std::is_same_v<T, float> ? sum : sum * invGroupSize_;
+        const float mean = std::is_same_v<T, float>
+            ? sum * static_cast<float>(static_cast<int32_t>(groupSize_))
+            : sum * invGroupSize_;
         invVals[i] = 1.0f / sqrt(mean + epsilon_);
       }
       SyncScalarToVector();

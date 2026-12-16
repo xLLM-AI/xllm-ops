@@ -122,10 +122,14 @@ def _assert_mixed_tolerance(actual, golden, dtype, name):
     allowed = tol["atol"] + tol["rtol"] * g.abs()
     matched = diff <= allowed
     matched_ratio = float(matched.double().mean())
-    max_abs = float(diff.max())
+    # NaN comparisons are false: a handful of NaNs can pass the ratio gate
+    # and NaN > limit is false, so reject non-finite errors explicitly.
+    finite = bool(torch.isfinite(diff).all())
+    max_abs = float(diff.max()) if finite else float("inf")
     limit = _max_abs_error_limit(golden, dtype)
-    if matched_ratio < REQUIRED_MATCHED_RATIO or max_abs > limit:
-        worst = int(diff.argmax())
+    if not finite or matched_ratio < REQUIRED_MATCHED_RATIO or max_abs > limit:
+        worst = (int(torch.flatnonzero(~torch.isfinite(diff))[0]) if not finite
+                 else int(diff.argmax()))
         index = []
         rem = worst
         for dim in reversed(tuple(golden.shape)):
@@ -318,8 +322,8 @@ INVALID_CASES = [
      "residual last dim"),
     ("weight_length_mismatch", lambda r, o, g, w: (r, o, g, w[:-1]),
      "weight numel"),
-    ("weight_dtype_mismatch", lambda r, o, g, w: (r, o, g.double(), w),
-     "same dtype"),
+    ("weight_dtype_mismatch", lambda r, o, g, w: (r, o, g, w.half()),
+     "dtype"),
 ]
 
 

@@ -153,18 +153,24 @@ class KernelFusedGatedInjectGroupRmsNormSplitD {
       CopyOutPad(residualOutGm_, resBase + off, resOutReady, cur);
       outQueue_.FreeTensor(resOutReady);
 
-      Mul(scratch, combined, combined, static_cast<int32_t>(cur));
-      PipeBarrier<PIPE_V>();
       if constexpr (std::is_same_v<T, float>) {
-        // Pre-scale by 1/G so the FP32 sum stays finite for large residuals.
-        Muls(scratch, scratch, invGroupSize_, static_cast<int32_t>(cur));
+        // Scale before squaring: the unscaled square can overflow FP32 even
+        // though the mean square is representable. mean = sum * G.
+        Muls(scratch, combined, invGroupSize_, static_cast<int32_t>(cur));
+        PipeBarrier<PIPE_V>();
+        Mul(scratch, scratch, scratch, static_cast<int32_t>(cur));
+        PipeBarrier<PIPE_V>();
+      } else {
+        Mul(scratch, combined, combined, static_cast<int32_t>(cur));
         PipeBarrier<PIPE_V>();
       }
       AccumulateToReduceAcc(acc, scratch, cur);
     }
     ReduceAccToScalar(scalar, acc);
     const float sum = ReadScalar(scalar, 0);
-    const float mean = std::is_same_v<T, float> ? sum : sum * invGroupSize_;
+    const float mean = std::is_same_v<T, float>
+        ? sum * static_cast<float>(static_cast<int32_t>(groupSize_))
+        : sum * invGroupSize_;
     const float inv = 1.0f / sqrt(mean + epsilon_);
     SyncScalarToVector();
 
