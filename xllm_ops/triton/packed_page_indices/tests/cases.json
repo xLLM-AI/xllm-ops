@@ -1,0 +1,16 @@
+{
+  "packed_literal": {"values": [[[0, 2, -1], [3, 1, -1], [1, -1, -1]], [[3, 0, 6, 1], [5, 2, 7, 4]], [0, 2, 2, 3]], "expected": [[3, 6, 0], [5, 7, 2]]},
+  "packed_prefix_padding": {"values": [[[0, -7, 2], [3, 1, -1]], [[3, 0, 6, 1], [5, 2, 7, 4]], [0, 3, 4]], "expected": [[3, -1, 6, 1], [5, -1, 7, 4]]},
+  "packed_single": {"values": [[[3, 1]], [3, 0, 6, 1], [0, 2]], "expected": [1, 0]},
+  "packed_empty_requests": {"requests": 0, "columns": 3, "expected_sha256": "643d5437104296e21d906ecb15b2c96ad278f20cfc4af53b12bb6069bd853726"},
+  "packed_zero_counts": {"values": [[[999999, -1], [999999, -2]], [[3, 0, 6, 1], [5, 2, 7, 4]], [0, 0, 0]], "expected_sha256": "643d5437104296e21d906ecb15b2c96ad278f20cfc4af53b12bb6069bd853726"},
+  "packed_empty_columns": {"requests": 3, "columns": 0, "expected_sha256": "643d5437104296e21d906ecb15b2c96ad278f20cfc4af53b12bb6069bd853726"},
+  "packed_offset": {"requests": 7, "columns": 33, "layers": 3, "blocks": 129, "offset": true, "expected_sha256": "b0b3b16c9d6578332754e9f0c9dca9ee9b917f86c4d1728a5576f2068a1155c8"},
+  "packed_boundary257": {"requests": 3, "columns": 257, "layers": 1, "blocks": 257, "expected_sha256": "1992ea20f6deb7f68e15e164b8d1ee92e62533e66d50067221db1891ae997fad"},
+  "packed_perf_small": {"requests": 8, "columns": 64, "layers": 8, "blocks": 1024, "expected_sha256": "04e93aae75ce5b9c9f15af06934c57608564e8d88a8cd8abf143b41da98bc169"},
+  "packed_perf_large": {"requests": 64, "columns": 256, "layers": 32, "blocks": 4096, "expected_sha256": "b293bca5ac34c627cc677f2702673fab00e8f409d64fd72d58419655bc09f721"},
+  "packed_skew_valid_prefix": {"values": [[[2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647], [2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647], [2, 2, -12, 3, 0, 2, 3, -1, 1], [2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647], [0, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647], [2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647]], [[4, 0, 8, 2], [40, 10, 80, 20], [1, 3, 5, 7]], [0, 0, 0, 9, 9, 10, 10]], "expected": [[8, 8, -1, 2, 4, 8, 2, -1, 0, 4], [80, 80, -1, 20, 40, 80, 20, -1, 10, 40], [5, 5, -1, 7, 1, 5, 7, -1, 3, 1]]},
+  "packed_route_32736": {"requests": 7, "columns": 385, "layers": 32, "blocks": 67, "seed": 1507, "expected_sha256": "5b07038b5d30c6fc0fca547a5403e212e29a753bc4299935f3a1fd830356bfc6"},
+  "packed_route_32768": {"requests": 7, "columns": 385, "layers": 32, "blocks": 67, "seed": 596, "expected_sha256": "d3c71a4cbec1c63f45010adc05f0385388880335d8146912f5264b126075213e"},
+  "packed_single_long_rows": {"requests": 9, "columns": 1025, "layers": 1, "blocks": 67, "single": true, "seed": 33, "expected_sha256": "09e681374a1fa703c4eddad60b7fbc40082323364235059efba6904cfa5f6bd2"}
+}
