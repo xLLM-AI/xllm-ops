@@ -20,7 +20,7 @@ import torch
 
 torch_npu = pytest.importorskip("torch_npu")
 if torch.npu.is_available():
-    from xllm_ops.dense_block_table.solution import prepare, run
+    from xllm_ops.triton.dense_block_table.solution import prepare, run
 else:
     pytest.skip("requires an Ascend NPU", allow_module_level=True)
 
@@ -133,11 +133,13 @@ def test_invalid_inputs_then_valid_call() -> None:
 def test_reject_internal_storage(index: int, name: str) -> None:
     inputs = [torch.zeros((32, 32), device="npu", dtype=torch.int32) for _ in range(2)]
     try:
-        converted = torch_npu.npu_format_cast(inputs[index], 29)  # FRACTAL_NZ
+        converted = torch_npu.npu_format_cast(
+            inputs[index], torch_npu.Format.FRACTAL_NZ
+        )
     except RuntimeError as error:
         pytest.skip(f"INT32 FRACTAL_NZ unavailable on this device: {error}")
     fmt = torch_npu.get_npu_format(converted)
-    if getattr(fmt, "value", fmt) == 2 or not converted.is_contiguous():
+    if fmt == torch_npu.Format.ND or not converted.is_contiguous():
         pytest.skip(
             f"need contiguous non-ND storage, got {fmt}, stride={converted.stride()}"
         )
@@ -150,8 +152,12 @@ def test_reject_internal_storage(index: int, name: str) -> None:
 def test_format_guard(index: int, name: str, monkeypatch: pytest.MonkeyPatch) -> None:
     inputs = [torch.zeros((2, 2), dtype=torch.int32, device="npu") for _ in range(2)]
 
-    def _format(tensor: torch.Tensor) -> int:
-        return 29 if tensor is inputs[index] else 2
+    def _format(tensor: torch.Tensor) -> torch_npu.Format:
+        return (
+            torch_npu.Format.FRACTAL_NZ
+            if tensor is inputs[index]
+            else torch_npu.Format.ND
+        )
 
     monkeypatch.setattr(torch_npu, "get_npu_format", _format)
     with pytest.raises(ValueError, match=f"{name} must use ND"):

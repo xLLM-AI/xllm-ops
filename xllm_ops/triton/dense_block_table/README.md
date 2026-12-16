@@ -17,19 +17,45 @@ limitations under the License. -->
 Translate logical KV cache page IDs into physical page IDs before attention.
 The operator reads address metadata only. It leaves the K/V data in place.
 
-## Setup and example
+See [DESIGN.md](DESIGN.md) for the address calculation, dispatch threshold,
+stream and memory ownership, and the performance protocol.
 
-Use an Ascend 910C with CANN 9.1.0, Python 3.12, PyTorch 2.10,
-a matching torch_npu build, Triton Ascend 3.2.2, Ninja and a C++ compiler
-compatible with PyTorch. Source the CANN environment and run from the
-repository root. The first large call to `prepare` builds the PyTorch
-extension in the usual writable extension cache. No CMake target is required.
+## Build and install
+
+Target Ascend 910C with CANN 9.1.0, Python 3.12, PyTorch 2.10, a matching
+torch_npu build and Triton Ascend 3.2.2. On a compatible build host, use
+CMake 3.19 or later, Ninja, Python development headers and a C++ compiler
+compatible with PyTorch. Run from the repository root in the target Python
+environment.
+
+```bash
+op=xllm_ops/triton/dense_block_table
+cmake -S "$op/bindings" -B build/dense_block_table -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DPython_EXECUTABLE="$(python -c 'import sys; print(sys.executable)')" \
+  -DCMAKE_PREFIX_PATH="$(python -c 'import torch; print(torch.utils.cmake_prefix_path)')"
+cmake --build build/dense_block_table
+cmake --install build/dense_block_table --prefix "$PWD/build/dense_block_table/stage"
+export PYTHONPATH="$PWD/build/dense_block_table/stage${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+Deploy the staged Python package with its compiled extension. Match the
+CPU architecture, Python ABI, PyTorch version and C++ ABI of the target.
+The standalone CMake project leaves the Ascend C build unchanged. The large
+path imports the installed extension during preparation. It does not invoke
+a C++ compiler or write a PyTorch extension cache. The small path still
+requires the Triton runtime and its kernel cache.
+
+## Example
+
+Source the CANN environment and ensure the installed package is on
+`PYTHONPATH`.
 
 ```python
 import torch
 import torch_npu
 
-from xllm_ops.dense_block_table.solution import prepare, run
+from xllm_ops.triton.dense_block_table.solution import prepare, run
 
 x = torch.tensor([[0, 2, -7]], device="npu", dtype=torch.int32)
 m = torch.tensor([3, 0, 6, 1], device="npu", dtype=torch.int32)
@@ -59,18 +85,6 @@ It keeps the input tensors and shape metadata, with no host value snapshots.
 Callers can update values and rebind storage within the same contract.
 Prepare again after changing shape. One-shot `run` includes preparation.
 
-With N = R × C, output position `layer * N + i` reads the entry at
-`layer * B + X[i]` for a valid ID. Tensor pointers already include the
-storage offset. The number of **output elements** selects the implementation.
-
-- Empty outputs require no kernel launch.
-- Below 32,768 elements, a Triton program handles one layer and one tile
-  of up to 4,096 positions. Masked loads handle padding and the final tail.
-  N and B are runtime arguments excluded from value specialization.
-- At or above 32,768 elements, the C++ extension dispatches PyTorch NPU
-  operations together. It clamps negative IDs to zero, gathers with int64
-  indices and replaces padded positions with −1 in the newly allocated result.
-
 Each call uses the current stream on the input device and returns independent
 contiguous storage. Callers must order work across streams and keep the input
 storage alive until its consumers finish.
@@ -78,11 +92,11 @@ storage alive until its consumers finish.
 ## Verification
 
 ```bash
-python -m pytest -q -rs xllm_ops/dense_block_table/tests
-python -m xllm_ops.dense_block_table.tests.benchmark
+python -m pytest -q -rs xllm_ops/triton/dense_block_table/tests
+python -m xllm_ops.triton.dense_block_table.tests.benchmark
 ```
 
-The CPU tests compile the C++ extension and check both mapping ranks and
+The CPU tests use the installed extension to check both mapping ranks and
 output ownership. The device suite covers empty tables, extreme integers,
 offsets, the dispatch boundary, varying lengths, input errors, stream use
 and storage rebinding. It skips when no NPU is available. A format query
@@ -93,7 +107,7 @@ The benchmark emits JSON lines for each shape. It checks exact values
 and reports synchronized preparation time, first call time, six means of
 200 calls after 50 warmups, and peak active allocation above the warmed
 baseline for one call including its output. For cold and warm comparisons,
-use a fresh process with empty `TRITON_CACHE_DIR` and `TORCH_EXTENSIONS_DIR`
-directories, then rerun with the same directories. Shapes within each process
+use a fresh process with an empty `TRITON_CACHE_DIR`, then rerun with the same
+directory. Shapes within each process
 share caches. Use compiler traces to count actual compilations. Latency alone
 cannot establish that count.

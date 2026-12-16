@@ -21,7 +21,7 @@ from time import perf_counter_ns
 import torch
 import torch_npu
 
-from xllm_ops.dense_block_table.solution import prepare
+from xllm_ops.triton.dense_block_table.solution import prepare
 
 
 def _measure(rows: int, columns: int, layers: int, blocks: int) -> None:

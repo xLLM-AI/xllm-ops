@@ -16,9 +16,6 @@
 """Translate logical KV cache block tables on Ascend NPUs."""
 
 from collections.abc import Sequence
-from functools import cache
-from pathlib import Path
-from types import ModuleType
 
 import torch
 import torch_npu
@@ -26,19 +23,7 @@ import triton
 import triton.language as tl
 
 _INT32_MAX = 2**31 - 1
-_ND_FORMAT = 2  # ACL_FORMAT_ND
 _NATIVE_THRESHOLD = 32768
-
-
-@cache
-def _load_native() -> ModuleType:
-    from torch.utils.cpp_extension import load
-
-    return load(
-        name="xllm_dense_block_table",
-        sources=[str(Path(__file__).resolve().with_name("native_dense.cpp"))],
-        extra_cflags=["-O2"],
-    )
 
 
 @triton.jit(do_not_specialize=["numel", "blocks"])
@@ -85,7 +70,7 @@ def _validate(
         if tensor.numel() > _INT32_MAX:
             raise ValueError(f"{name} exceeds the int32 indexing limit")
         storage_format = torch_npu.get_npu_format(tensor)
-        if getattr(storage_format, "value", storage_format) != _ND_FORMAT:
+        if storage_format != torch_npu.Format.ND:
             raise ValueError(f"{name} must use ND storage, got {storage_format}")
 
     if x.ndim != 2:
@@ -116,7 +101,9 @@ class Prepared:
         self._blocks = self._mapping.size(-1)
         self._native = None
         if self._numel * self._layers >= _NATIVE_THRESHOLD:
-            self._native = _load_native()
+            from xllm_ops.triton.dense_block_table import _native_dense
+
+            self._native = _native_dense
         elif self._numel:
             self._tile = min(4096, triton.next_power_of_2(self._numel))
             self._grid = (triton.cdiv(self._numel, self._tile), self._layers)
