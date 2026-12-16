@@ -25,7 +25,7 @@ residual_out = combined
 | 空张量 | `num_tokens == 0` 直接成功返回，不启动 kernel |
 | 排布 | 连续 ND；非连续输入由 `AutoContiguous` 适配（性能路径要求连续） |
 | 输出 dtype | 与 `residual` 一致，独立分配 |
-| workspace | 严格 `0`：无跨核归约、无中间物化、无系统 workspace |
+| workspace | 算子 workspace 为 `0`（tiling `workspaceSizes[0]=0`）；ACLNN 返回值固定含 512 B 框架 tiling/op-para 缓冲（`opParaSize=96 B` 按 512 B 对齐），非中间缓冲 |
 
 运行期零额外 HBM workspace 的结构性前提是「归约粒度与分核粒度对齐」：每个核持有完整的归一化行（整条 token，或单个 `(token, stream)`），均值只在核内产生，因此不需要 workspace 承载部分和。
 
@@ -85,7 +85,7 @@ source /usr/local/Ascend/cann-9.1.0/opp/vendors/custom_xllm_math/bin/set_env.bas
 
 ## ACLNN 调用示例
 
-两段式：先取 workspace 大小（本算子恒为 `0`）与执行器，再在指定 stream 上执行。
+两段式：先取 workspace 大小（算子为 0；ACLNN 返回值含 512 B 框架 tiling 缓冲）与执行器，再在指定 stream 上执行。
 
 ```cpp
 #include "aclnn_fused_gated_inject_group_rms_norm.h"
@@ -103,8 +103,13 @@ aclnnStatus ret = aclnnFusedGatedInjectGroupRmsNormGetWorkspaceSize(
     &workspaceSize, &executor);
 if (ret != ACLNN_SUCCESS) { /* 161001 空指针 / 161002 参数非法 */ }
 
-// workspaceSize 恒为 0，workspace 可为 nullptr
-ret = aclnnFusedGatedInjectGroupRmsNorm(nullptr, workspaceSize, executor, stream);
+// workspaceSize = 512 B（框架 tiling/op-para 缓冲），必须按返回值分配
+void* workspace = nullptr;
+if (workspaceSize > 0) {
+    aclrtMalloc(&workspace, workspaceSize, ACL_MEM_MALLOC_HUGE_FIRST);
+}
+ret = aclnnFusedGatedInjectGroupRmsNorm(workspace, workspaceSize, executor, stream);
+// 执行完成后 aclrtFree(workspace)
 // 随 stream 异步执行，Host 读回结果前需 aclrtSynchronizeStream
 ```
 
@@ -175,4 +180,4 @@ python generate_data.py --suite perf --overwrite
 
 - 精度：66/66 用例全部通过（HiDevLab A3，CANN 9.2.0，torch/torch_npu 2.14.0）。
 - 性能（A3 + CANN 9.2.0 + torch/torch_npu 2.14.0 实测）：16 条性能用例中 15 条双基线逐项达标，均值 `torch_npu ≈ 7.11×`、`vllm-ascend ≈ 1.93×`，超过 6.0× / 1.80× 门槛；`dim4096_t1024_h4` 为 1.38×，该例最小流量约 109 MB，本卡实测拷贝带宽上限 1272 GB/s，理论最快约 86.0 μs（1.41×），当前 87.9 μs 已达上限 98%，属带宽边界，需在更高带宽验收卡上复测。
-- workspace：tiling 将 `workspaceSizes[0]` 置 0；当前预验证环境的 `aclCreateTensor` 位于 `libnnopbase.so`，ctypes 直调探测未打通，尚未完成 API 级实测。
+- workspace：tiling 将 `workspaceSizes[0]` 置 0；A3 实测 `aclnnFusedGatedInjectGroupRmsNormGetWorkspaceSize` 对 16 条用例均返回 512 B，对应 kernel meta `opParaSize=96 B` 按 512 B 对齐的框架 tiling/op-para 缓冲，算子不申请任何与 `residual` 同尺度的中间缓冲（探测脚本 `run_memory.py --method direct`）。
