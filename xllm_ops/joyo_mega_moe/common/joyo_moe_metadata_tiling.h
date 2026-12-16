@@ -1,0 +1,53 @@
+/* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+
+#pragma once
+
+#include "joyo_moe_metadata_contract.h"
+#include "log/ops_log.h"
+#include "tiling/platform/platform_ascendc.h"
+
+namespace ops::joyo_metadata {
+
+template <class TilingData>
+ge::graphStatus Tile(gert::TilingContext* context, const Contract& contract) {
+  if (context == nullptr || context->GetPlatformInfo() == nullptr ||
+      context->GetAttrs() == nullptr) {
+    return ge::GRAPH_FAILED;
+  }
+  const auto* sync = context->GetAttrs()->GetAttrPointer<int64_t>(0);
+  if (sync == nullptr || *sync <= 0) {
+    OPS_LOG_E(contract.name, "a valid SHMEM FFTS configuration is required");
+    return ge::GRAPH_FAILED;
+  }
+  if (!contract.CheckTensor(context, false) ||
+      !contract.CheckTensor(context, true)) {
+    OPS_LOG_E(contract.name, "invalid EP16 metadata tensor");
+    return ge::GRAPH_FAILED;
+  }
+
+  platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
+  const uint32_t cores = platform.GetCoreNumAic();
+  if (cores == 0 || platform.GetCoreNumAiv() < 2 * cores) {
+    OPS_LOG_E(contract.name,
+              "metadata exchange needs two vector cores per cube core");
+    return ge::GRAPH_FAILED;
+  }
+
+  TilingData data;
+  data.set_sync(static_cast<uint64_t>(*sync));
+  data.set_workers(2 * cores);
+  auto* raw = context->GetRawTilingData();
+  auto* workspace = context->GetWorkspaceSizes(1);
+  if (raw == nullptr || raw->GetData() == nullptr ||
+      raw->GetCapacity() < data.GetDataSize() || workspace == nullptr) {
+    return ge::GRAPH_FAILED;
+  }
+  data.SaveToBuffer(raw->GetData(), raw->GetCapacity());
+  raw->SetDataSize(data.GetDataSize());
+  context->SetBlockDim(cores);
+  context->SetTilingKey(0);
+  workspace[0] = 0;
+  return ge::GRAPH_SUCCESS;
+}
+
+}  // namespace ops::joyo_metadata

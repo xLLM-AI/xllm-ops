@@ -235,6 +235,10 @@ run_build() {
     for soc_ver in "${SOC_VERSION_LIST[@]}"; do
         echo ">>> Building for SOC_VERSION=${soc_ver}"
         stdbuf -oL bash "${BASE_DIR}/xllm_ops/build_aclnn.sh" "${BASE_DIR}/xllm_ops" "$soc_ver" "$BUILD_DIR" "$OP_NAME"
+        if [[ "$soc_ver" == ascend910_93* && -n "${CATCCOS_PATH:-}" ]] &&
+           [[ -z "$OP_NAME" || "$OP_NAME" == *joyo_moe_* ]]; then
+            bash "${BASE_DIR}/xllm_ops/joyo_mega_moe/build.sh" "${BUILD_DIR}/joyo_mega_moe"
+        fi
     done
 }
 

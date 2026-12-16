@@ -298,6 +298,9 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
     else
         log "skip mega_chunk_gdn and kda cp ops because CANN version is unavailable"
     fi
+    if [[ -n "${CATCCOS_PATH:-}" ]]; then
+        CUSTOM_OPS_ARRAY+=("joyo_moe_router" "joyo_moe_scores" "joyo_moe_slots" "joyo_moe_experts")
+    fi
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend910_93"
 elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
