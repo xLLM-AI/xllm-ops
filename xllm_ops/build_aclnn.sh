@@ -264,6 +264,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "moe_grouped_matmul_swiglu_quant"
         "multi_latent_attention"
         "pp_matmul_opt"
+        "row_col_int8_quant"
         "quant_matmul_nz_decode"
         "recurrent_gated_delta_rule"
         "dequant_situ_quant"
