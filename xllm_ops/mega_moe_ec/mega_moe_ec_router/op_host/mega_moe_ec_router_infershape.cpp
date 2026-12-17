@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 按本卡输入行数推导路由分数和待发布的 token 矩阵形状，两者均为 BF16。
 
 #include "mega_moe_ec_router_contract.h"
 

@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 注册 BF16 路由分数汇聚算子，声明对称窗口输入、全局输出和 EP 规模。
 
 #include "register/op_def_registry.h"
 

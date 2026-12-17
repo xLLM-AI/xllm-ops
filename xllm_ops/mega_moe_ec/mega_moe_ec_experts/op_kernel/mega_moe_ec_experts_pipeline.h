@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 分块流水执行跨卡取数、两层投影和 SwiGLU，再将加权路由结果与共享专家输出合并。
 
 #pragma once
 

@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 供框架与算子按同一规则校验请求、选择专家分块并计算 SHMEM 窗口偏移。
 #pragma once
 
 #include <cstdint>

@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 通过 CATCCOS 分块读取各卡的完整路由分数或仅属于本卡的槽位切片。
 
 #pragma once
 

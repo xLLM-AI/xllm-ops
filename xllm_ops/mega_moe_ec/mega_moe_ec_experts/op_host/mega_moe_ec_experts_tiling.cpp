@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 根据请求选择专家分块，检查对称窗口容量并配置 AIC 和 AIV 协同调度。
 
 #include "mega_moe_ec_experts_tiling.h"
 

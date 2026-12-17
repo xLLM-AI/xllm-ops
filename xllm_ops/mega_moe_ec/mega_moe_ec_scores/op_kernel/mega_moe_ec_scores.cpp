@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 在 AIV 上读取各卡的路由分数，按卡号依次拼接为全局分数矩阵。
 
 #include "mega_moe_ec_metadata.h"
 

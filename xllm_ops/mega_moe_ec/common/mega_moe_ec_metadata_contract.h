@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 统一校验分数和槽位的形状、类型与 EP 规模，推导输出维度和传输长度。
 
 #pragma once
 

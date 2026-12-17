@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 从本卡专家数反推 EP 规模，推导每个全局专家在本卡的 FP32 槽位切片长度。
 
 #include "../../common/mega_moe_ec_metadata_contract.h"
 

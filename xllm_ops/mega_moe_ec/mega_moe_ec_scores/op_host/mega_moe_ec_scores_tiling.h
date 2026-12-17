@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 定义分数汇聚核的同步地址、矢量核数、每卡分数行数和 EP 规模。
 
 #pragma once
 

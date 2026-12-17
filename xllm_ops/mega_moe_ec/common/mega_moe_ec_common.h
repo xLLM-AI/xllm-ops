@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 为各核提供 CATLASS 的 ND、NZ 权重布局和支持目标行间距的 BF16 拷贝。
 
 #pragma once
 

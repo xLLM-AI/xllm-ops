@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 根据 EP 规模推导汇聚后的 BF16 分数矩阵，行数按卡数扩展，专家列数不变。
 
 #include "../../common/mega_moe_ec_metadata_contract.h"
 

@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 注册路由投影算子，声明输入、权重格式以及分数和原始输入两路输出。
 
 #include "register/op_def_registry.h"
 

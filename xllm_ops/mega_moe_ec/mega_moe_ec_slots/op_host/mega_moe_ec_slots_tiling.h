@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 定义槽位交换核的同步地址、矢量核数、对齐后的切片长度和 EP 规模。
 
 #pragma once
 

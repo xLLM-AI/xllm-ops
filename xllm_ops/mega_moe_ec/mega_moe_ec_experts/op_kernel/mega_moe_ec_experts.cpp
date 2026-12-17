@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 核对 SHMEM 通信组，按偏移定位窗口内各缓冲区并启动 ND 或 NZ 专家流水。
 
 #include "mega_moe_ec_experts_pipeline.h"
 

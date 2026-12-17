@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 定义专家核所需的窗口偏移、分块行数、路由容量、同步和缩放参数。
 
 #pragma once
 

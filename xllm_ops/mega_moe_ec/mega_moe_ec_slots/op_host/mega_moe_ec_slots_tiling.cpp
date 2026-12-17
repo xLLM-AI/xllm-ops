@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 调用共用分块逻辑，校验每卡槽位切片的对齐要求并配置跨卡交换。
 
 #include "mega_moe_ec_slots_tiling.h"
 

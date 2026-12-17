@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 用 AIC 计算本卡 token 对所有专家的路由分数，同时用 AIV 发布输入供各卡读取。
 
 #include "mega_moe_ec_common.h"
 

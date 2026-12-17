@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 注册 FP32 槽位交换算子，声明对称窗口中的本地专家槽位表和同步地址。
 
 #include "register/op_def_registry.h"
 

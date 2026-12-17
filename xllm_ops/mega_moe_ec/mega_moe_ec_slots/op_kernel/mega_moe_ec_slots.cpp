@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 在 AIV 上从各卡读取本卡 token 对应的槽位，按全局专家顺序排成表。
 
 #include "mega_moe_ec_metadata.h"
 

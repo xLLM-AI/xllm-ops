@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 校验路由输入和权重的矩阵维度，限制行数以避免设备端索引溢出。
 
 #pragma once
 

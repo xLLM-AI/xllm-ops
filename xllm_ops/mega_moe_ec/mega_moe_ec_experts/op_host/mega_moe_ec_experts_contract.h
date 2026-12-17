@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 校验专家权重、路由索引、槽位和缩放系数的类型及各维度之间的约束。
 
 #pragma once
 

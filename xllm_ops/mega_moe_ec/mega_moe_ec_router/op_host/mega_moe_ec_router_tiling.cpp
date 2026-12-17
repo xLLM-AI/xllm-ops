@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 校验路由矩阵和核数，按权重格式选择 ND 或 NZ 分支并下发行数。
 
 #include "mega_moe_ec_router_tiling.h"
 

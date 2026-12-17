@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 校验融合专家算子的输入，推导与本卡 token 矩阵同形的 BF16 输出。
 
 #include "mega_moe_ec_experts_contract.h"
 

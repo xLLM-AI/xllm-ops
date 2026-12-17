@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 定义路由投影核接收的本卡 token 行数和参与拷贝的矢量核数量。
 
 #pragma once
 

@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 为分数和槽位通信核校验同步地址和张量布局，分配矢量核并上报工作区大小。
 
 #pragma once
 

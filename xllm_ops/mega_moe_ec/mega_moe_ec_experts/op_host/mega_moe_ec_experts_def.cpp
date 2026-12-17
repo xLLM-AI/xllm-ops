@@ -1,4 +1,5 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
+// 注册融合专家算子，声明 SHMEM 窗口、路由信息、两路专家权重和 BF16 输出。
 
 #include "register/op_def_registry.h"
 
