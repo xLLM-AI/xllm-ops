@@ -414,6 +414,18 @@ build_flash_linear_attention() {
     bash "${fla_script}" "${fla_args[@]}"
 }
 
+# The A3 decoder is a PyTorch extension, separate from the ACLNN vendor package.
+build_xvae_a3() {
+    [[ -z "${OP_NAME}" && "$(uname -m)" == aarch64 ]] || return 0
+    [[ " ${SOC_VERSION_LIST[*]} " == *" ascend910_93 "* ]] || return 0
+
+    local build="${BUILD_DIR}/xvae_a3"
+    cmake -S "${BASE_DIR}/experimental/xvae_a3" -B "$build" \
+        -DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE="$(command -v python3)"
+    cmake --build "$build" --parallel "${MAX_JOBS:-4}"
+    cmake --install "$build" --prefix "$(python3 -c 'import sysconfig; print(sysconfig.get_path("platlib"))')"
+}
+
 # ============================================================================
 # 主流程
 # ============================================================================
@@ -423,6 +435,7 @@ main() {
     run_build
     install_artifacts
     update_vendor_config
+    build_xvae_a3
     build_flash_linear_attention
     build_ops_transformer
 }

@@ -1,16 +1,17 @@
 // Copyright 2026 The xLLM Authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-#include "adv_api/conv/conv3d/conv3d_tiling.h"
 #include <stdexcept>
+#include <vector>
+
+#include "adv_api/conv/conv3d/conv3d_tiling.h"
 namespace {
 using Tile = AscendC::tiling::TConv3DApiTiling;
 Tile build_tile(int c, int h, int w) {
   using namespace ConvCommonApi;
   auto p =
       platform_ascendc::PlatformAscendCManager::GetInstance("Ascend910_9382");
-  if (!p)
-    throw std::runtime_error("Missing A3 platform data");
+  if (!p) throw std::runtime_error("Missing A3 platform data");
 
   Conv3dTilingApi::Conv3dTiling op(*p);
   op.SetOrgWeightShape(c, 3, 3, 3);
@@ -27,8 +28,7 @@ Tile build_tile(int c, int h, int w) {
   op.SetDilation(1, 1, 1);
   AscendC::tiling::TConv3DApiTiling t{};
   int rc = op.GetTiling(t);
-  if (rc)
-    throw std::runtime_error("Conv3D tiling failed");
+  if (rc) throw std::runtime_error("Conv3D tiling failed");
   t.orgCi = t.orgCo = t.singleCoreCo = c;
   t.orgDi = t.kernelD = t.kernelH = t.kernelW = 3;
   t.orgDo = t.singleCoreDo = t.groups = 1;
@@ -60,18 +60,26 @@ Tile build_tile(int c, int h, int w) {
   t.bl1BypassFlag = 0;
   return t;
 }
-} // namespace
+}  // namespace
 
 // RunOpApi may read the descriptor after the Python call has returned.
-const void *xvae_tile(int c, int h, int w) {
-  static const Tile tiles[] = {
-      build_tile(320, 72, 124), build_tile(320, 70, 122),
-      build_tile(160, 140, 244), build_tile(160, 138, 242),
-      build_tile(320, 72, 64), build_tile(320, 70, 62),
-      build_tile(160, 140, 124), build_tile(160, 138, 122)};
-  for (const auto &tile : tiles) {
-    if (tile.orgCi == c && tile.orgHi == h && tile.orgWi == w)
-      return &tile;
+const void* xvae_tile(int c, int h, int w) {
+  static const std::vector<Tile> tiles = [] {
+    std::vector<Tile> result;
+    result.reserve(16);
+    // Local tiles after the first spatial upsample, before convolution padding.
+    for (int rows : {17, 12, 11})
+      for (int width : {15, 30}) {
+        if (width == 30 && rows != 17) continue;
+        for (int ch : {320, 160})
+          for (int pad : {2, 4})
+            result.emplace_back(build_tile(
+                ch, rows * (1280 / ch) + pad, width * (1280 / ch) + pad));
+      }
+    return result;
+  }();
+  for (const auto& tile : tiles) {
+    if (tile.orgCi == c && tile.orgHi == h && tile.orgWi == w) return &tile;
   }
   throw std::invalid_argument("Unsupported packed convolution geometry");
 }

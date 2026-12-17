@@ -35,6 +35,8 @@ def tile(c, t, h, w):
         (320, 70, 62),
         (160, 140, 124),
         (160, 138, 122),
+        (320, 50, 62),
+        (160, 92, 124),
     ],
 )
 def test_conv24(c, h, w):
@@ -66,14 +68,14 @@ def test_planes_and_residual():
         ops.residual_add(a, b, dst, 0)
 
 
-@pytest.mark.parametrize("width", [120, 240])
-def test_packed_rgb(width):
-    x = tile(12, 1, 136, width)
+@pytest.mark.parametrize("height,width", [(136, 120), (136, 240), (96, 120), (88, 120)])
+def test_packed_rgb(height, width):
+    x = tile(12, 1, height, width)
     ref = (npu.npu_format_cast(x, 30).float() / 2 + 0.5).clamp(0, 1).mul(255).byte()
     ref = (
-        ref.view(2, 2, 3, 1, 136, width)
+        ref.view(2, 2, 3, 1, height, width)
         .permute(3, 4, 0, 5, 1, 2)
-        .reshape(1, 272, 2 * width, 3)
+        .reshape(1, 2 * height, 2 * width, 3)
     )
     indices = torch.arange(12 * width, dtype=torch.int32).reshape(2, width, 2, 3)
     offsets = 2 * (
