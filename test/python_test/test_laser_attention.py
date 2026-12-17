@@ -21,11 +21,10 @@ by the wan2.2 model. Inputs query/key/value use the BNSD layout
 
     scores = query @ key^T * scale_value          # [B, N, Sq, Sk]
     probs  = softmax(scores, dim=-1)
-    attention_out = probs @ value                  # [B, N, Sq, D]  (fp32)
+    attention_out = probs @ value                  # [B, N, Sq, D] (bf16 for mixed inputs, else fp32)
     softmax_log_max_sum = logsumexp(scores, -1)    # [B, N, Sq]      (fp32)
 
-Internally the kernel accumulates in fp16, so the golden reference is computed
-in fp16 for the matmuls and softmax to stay close to the device numerics.
+The reference computes both outputs in FP32 after input quantization.
 """
 
 import os
@@ -38,9 +37,9 @@ custom_ops = pytest.importorskip("custom_ops")
 
 
 def _laser_attention_golden(query, key, value, scale_value):
-    """Reference implementation in fp16 to match the on-device numerics.
+    """Reference implementation for dense attention.
 
-    query/key/value: [B, N, S, D] fp16 tensors.
+    query/key/value: [B, N, S, D] fp16 or bf16 tensors.
     Returns (softmax_log_max_sum [B, N, S] fp32, attention_out [B, N, S, D] fp32).
     """
     q = query.to(torch.float32)
@@ -60,26 +59,38 @@ def _laser_attention_golden(query, key, value, scale_value):
 
 
 @pytest.mark.parametrize(
-    "batch, head_num, seq_len, head_dim, dtype",
+    "batch, head_num, seq_len, head_dim, qk_dtype, v_dtype",
     [
-        (1, 8, 128, 128, torch.float16),
-        (2, 8, 256, 128, torch.float16),
-        (1, 16, 512, 128, torch.float16),
+        (1, 8, 128, 128, torch.float16, torch.float16),
+        (2, 8, 256, 128, torch.float16, torch.float16),
+        (1, 16, 512, 128, torch.float16, torch.float16),
+        (1, 3, 256, 128, torch.bfloat16, torch.float16),
+        (1, 8, 512, 128, torch.bfloat16, torch.float16),
+        (1, 3, 256, 128, torch.bfloat16, torch.bfloat16),
+        (1, 2, 1024, 128, torch.bfloat16, torch.bfloat16),  # multiple 512-key sections
     ],
 )
-def test_laser_attention_npu(batch, head_num, seq_len, head_dim, dtype):
+def test_laser_attention_npu(batch, head_num, seq_len, head_dim, qk_dtype, v_dtype):
     try:
         device_id = int(os.getenv("NPU_DEVICE_ID", os.getenv("ASCEND_DEVICE_ID", "0")))
         torch_npu.npu.set_device(device_id)
     except Exception as exc:
         pytest.skip(f"NPU device not available: {exc}")
 
+    if qk_dtype != v_dtype and torch_npu._C._npu_get_soc_version() != 253:
+        pytest.skip("Mixed BF16 Q/K and FP16 V are registered only on Ascend A3")
+
     torch.manual_seed(2026)
     scale_value = 1.0 / (head_dim ** 0.5)
     shape = (batch, head_num, seq_len, head_dim)
-    query = (torch.randn(shape, dtype=torch.float32) * 0.1).to(dtype)
-    key = (torch.randn(shape, dtype=torch.float32) * 0.1).to(dtype)
-    value = (torch.randn(shape, dtype=torch.float32) * 0.1).to(dtype)
+    query = (torch.randn(shape, dtype=torch.float32) * 0.1).to(qk_dtype)
+    key = (torch.randn(shape, dtype=torch.float32) * 0.1).to(qk_dtype)
+    value = (torch.randn(shape, dtype=torch.float32) * 0.1).to(v_dtype)
+
+    if seq_len > 512:
+        # Vary the final section's contribution by query row to catch stale or misplaced LSE.
+        query[..., 0] = torch.linspace(-4, 4, seq_len)
+        key[:, :, 512:, 0] = 8
 
     exp_lse, exp_out = _laser_attention_golden(query, key, value, scale_value)
 
