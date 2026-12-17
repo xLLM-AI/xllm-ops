@@ -276,3 +276,22 @@ if(EXISTS "${INCLUDE_BASE_DIR}/base/context_builder/op_infer_shape_context_build
   )
   gtest_discover_tests(mega_gdn_mtp_decode_varlen_infershape_test)
 endif()
+
+# Only packages built for Ascend 910C include RowColInt8Quant.
+set(ROW_COL_INT8_QUANT_OP_API_PATH "${OP_API_PATH}" CACHE PATH
+    "Directory containing the installed RowColInt8Quant op_api headers and library")
+if(EXISTS "${ROW_COL_INT8_QUANT_OP_API_PATH}/include/aclnnop/aclnn_row_col_int8_quant.h"
+   OR EXISTS "${ROW_COL_INT8_QUANT_OP_API_PATH}/include/aclnn_row_col_int8_quant.h")
+  add_executable(row_col_int8_quant_test row_col_int8_quant_test.cpp)
+  target_include_directories(row_col_int8_quant_test PRIVATE
+    "${ROW_COL_INT8_QUANT_OP_API_PATH}/include/aclnnop"
+    "${ROW_COL_INT8_QUANT_OP_API_PATH}/include"
+    ${CANN_INCLUDE_DIRS}
+  )
+  target_link_libraries(row_col_int8_quant_test PRIVATE
+    GTest::gtest_main
+    "${ROW_COL_INT8_QUANT_OP_API_PATH}/lib/libcust_opapi.so"
+    ${CANN_LIBS}
+  )
+  add_test(NAME row_col_int8_quant_test COMMAND row_col_int8_quant_test)
+endif()
