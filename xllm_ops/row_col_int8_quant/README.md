@@ -36,7 +36,7 @@ The generated header exposes `aclnnRowColInt8QuantGetWorkspaceSize` and `aclnnRo
 
 The [C++ test](../../test/cpp_test/row_col_int8_quant_test.cpp) calls the generated API on device 0. It checks the two quantizations and both maxima with an input whose row and column scales differ. It links to GTest, the vendor library and CANN. It has no PyTorch dependency.
 
-Continue from `xllm_ops/` in the same shell. Use the repository's C++ test prerequisites, including GTest under `VCPKG_ROOT`. The test is registered only when CMake finds the generated header. For a custom installation, point CMake at the installed `op_api` directory.
+Continue from `xllm_ops/` in the same shell. Use the repository's C++ test prerequisites, including GTest under `VCPKG_ROOT`. CMake looks for `aclnn_row_col_int8_quant.h` in `op_api/include/aclnnop/` and also accepts a flat `op_api/include/` layout. It registers the test only when the header is present. For a custom installation, point CMake at the installed `op_api` directory.
 
 ```bash
 cd ../test/cpp_test
