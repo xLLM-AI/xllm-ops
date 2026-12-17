@@ -95,9 +95,9 @@ def test_laser_attention_npu(batch, head_num, seq_len, head_dim, dtype):
     out_npu = out_npu.cpu().to(torch.float32)
     lse_npu = lse_npu.cpu().to(torch.float32)
 
-    # attention_out is the primary (and only) output produced by this kernel;
-    # fp16 internal accumulation warrants a loose tolerance.
+    # attention_out is the primary output; fp16 internal accumulation warrants a loose tolerance.
     torch.testing.assert_close(out_npu, exp_out, atol=6e-2, rtol=6e-2)
-    # NOTE: this kernel (wan2.2 dense flash-attention) does not currently write
-    # back softmax_log_max_sum; it stays at its zero-initialized value on device.
-    # Therefore lse is intentionally not asserted here.
+    # softmax_log_max_sum is the log-sum-exp of the scaled scores, one value per query row.
+    # Ring attention weighs the partial output of each K/V block with it, so it must be
+    # written; the scores are accumulated in fp16, hence the loose absolute tolerance.
+    torch.testing.assert_close(lse_npu, exp_lse, atol=5e-2, rtol=1e-2)

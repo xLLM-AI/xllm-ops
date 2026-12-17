@@ -274,6 +274,8 @@ private:
     __aicore__ __inline__ void form_diagmat(__ubuf__ float * diagmataddr, __ubuf__ float * vecaddr,
         __gm__ float * gm_addr, int step, int rowsPerDiag, int32_t local_section_start_line_offset,
         int32_t ping_pong_flag, int type);
+    __aicore__ __inline__ void StoreLogSumExp(__gm__ float *dst, __ubuf__ float *rowSum,
+        __ubuf__ INPUT_T *rowMax, __ubuf__ float *scratch, int32_t rows);
 
 private:
     __gm__ INPUT_T* __restrict__ gm_a_cube1;
@@ -919,6 +921,11 @@ __aicore__ inline void VectorForward<INPUT_T,
                     section.diagOffset[sectionLoop], 0, 64, vector_id, 0, 1);
                 set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
                 wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+
+                // The row is complete: keep its log-sum-exp for callers that attend one K/V
+                // block per call and merge the blocks themselves.
+                StoreLogSumExp(log_sum_max_gm + section.rowmaxOffset[sectionLoop], ljVectorUbAddr,
+                    ub_short_seq_attn.maxJVectorUbAddr, diagExpMaxJMatUbAddr, section.processLineNum);
             }
         }
         uint64_t mode4 = 2;
@@ -1866,6 +1873,47 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
         0, 1, width * rowsPerDiag * SIZE_FP32 / 32, 0, 0);
     if (type==0) {
         set_flag(PIPE_MTE3, PIPE_S, event_ids[step + 1]);
+    }
+}
+
+template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inline__ void VectorForward<INPUT_T,
+    IF_BF16, WORKSPACE_T>::StoreLogSumExp(__gm__ float *dst, __ubuf__ float *rowSum,
+    __ubuf__ INPUT_T *rowMax, __ubuf__ float *scratch, int32_t rows)
+{
+    // One log-sum-exp per row of the finished section: row max + ln(row sum). A row that saw no
+    // key has a zero sum and keeps ln(0) = -inf. The row max of the lines loop sits in groups of
+    // 16 slots with rowPerTime valid entries each: every group is converted where it lies (the
+    // groups are 32-byte aligned, a compacted one would not be) and gathered by the scalar unit.
+    // Run() calls this for the FP16 and the mixed Q/K paths; the BF16 path keeps its own sums.
+    if constexpr (!IF_BF16) {
+    constexpr int32_t slotsPerGroup = 16;
+    const int32_t groups = rows / rowPerTime;
+    __ubuf__ float *stridedMax = scratch;                         // groups * slotsPerGroup floats
+    __ubuf__ float *rowMaxFp32 = scratch + groups * slotsPerGroup; // rows floats
+    __ubuf__ float *logSum = rowMaxFp32 + rows;
+    for (int32_t group = 0; group < groups; ++group) {
+        __set_mask(rowPerTime);
+        vconv_f162f32(stridedMax + group * slotsPerGroup, rowMax + group * slotsPerGroup, 1, 1, 1, 8, 4);
+    }
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    for (int32_t row = 0; row < rows; ++row) {
+        rowMaxFp32[row] = stridedMax[row / rowPerTime * slotsPerGroup + row % rowPerTime];
+    }
+    set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    __set_mask(rows);
+    vln(logSum, rowSum, 1, 1, 1, 8, 8);
+    pipe_barrier(PIPE_V);
+    vadd(logSum, logSum, rowMaxFp32, 1, 1, 1, 1, 8, 8, 8);
+    pipe_barrier(PIPE_V);
+    set_vector_mask((uint64_t)-1, (uint64_t)-1);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    copy_ubuf_to_gm(dst, logSum, 0, 1, rows * SIZE_FP32 / BYTES_PER_BLOCK, 0, 0);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
     }
 }
 

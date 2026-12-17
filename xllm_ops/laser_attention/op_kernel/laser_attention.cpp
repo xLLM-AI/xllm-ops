@@ -33,6 +33,10 @@ extern "C" __global__ __aicore__ void laser_attention(
     __gm__ uint8_t *__restrict__ workspace,
     __gm__ uint8_t *__restrict__ tiling_para_gm)
 {
+#if defined(__DAV_C220_CUBE__) || defined(__DAV_C220_VEC__)
+    // Every supported tiling key synchronizes one Cube with two Vector cores.
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
+#endif
     GET_TILING_DATA(tiling_data_in, tiling_para_gm);
     const LaserAttentionTilingData* __restrict tiling_data = &tiling_data_in;
     SetSysWorkspace(workspace);
