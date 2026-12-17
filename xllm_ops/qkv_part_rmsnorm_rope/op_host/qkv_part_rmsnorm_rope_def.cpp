@@ -30,6 +30,7 @@ class QkvPartRmsnormRope : public OpDef {
     config.DynamicCompileStaticFlag(true)
         .DynamicShapeSupportFlag(true)
         .ExtendCfgInfo("opFile.value", "qkv_part_rmsnorm_rope");
+    this->AICore().AddConfig("ascend910b", config);
     this->AICore().AddConfig("ascend910_93", config);
   }
 };

@@ -180,6 +180,7 @@ elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
         "ecr_expert_selection_threshold"
         "ecr_token_routing_statistics"
         "sigmoid_mul"
+        "qkv_part_rmsnorm_rope"
         "xllm_chunk_kda_fwd_prepare"
         "pre_process_fwd_kernel_merged"
         "merge_fwd_bwd_kernel"
