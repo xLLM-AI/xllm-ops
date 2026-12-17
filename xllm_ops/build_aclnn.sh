@@ -182,6 +182,8 @@ elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
         "ecr_expert_selection_threshold"
         "ecr_token_routing_statistics"
         "sigmoid_mul"
+        "fused_gated_inject_group_rms_norm"
+        fused_gated_inject_group_rms_norm
         "xllm_chunk_kda_fwd_prepare"
         "pre_process_fwd_kernel_merged"
         "merge_fwd_bwd_kernel"
@@ -291,6 +293,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "ecr_expert_selection_threshold"
         "ecr_token_routing_statistics"
         "sigmoid_mul"
+        "fused_gated_inject_group_rms_norm"
+        fused_gated_inject_group_rms_norm
     )
     CANN_TOOLKIT_VERSION="$(get_cann_toolkit_version || true)"
     if [[ "${CANN_TOOLKIT_VERSION}" =~ ^([0-9]+)\.([0-9]+) ]]; then
