@@ -166,7 +166,10 @@ static ge::graphStatus FusedGdnConvQkvGateTilingFunc(gert::TilingContext* contex
                                          : CAUSAL_CONV1D_TPL_FN_PLAN_CUTBSD;
                     data.mode = 1;
                     ct.hasInitStateWorkspace = 1;
+                    // SetFusedGdn/prefetch place the snapshot after
+                    // GetBlockNum()*INIT_STATE_SYNCALL_NEED_SIZE*sizeof(int32_t) sync bytes.
                     workspaceSize = causal_conv1d_host::ASCENDC_RESERVED_WORKSPACE_SIZE +
+                                    static_cast<int64_t>(data.blockDim) * 32 +
                                     numCacheSlots * cacheHist * cacheStride * static_cast<int64_t>(2);
                 }
             }

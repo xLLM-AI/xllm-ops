@@ -56,7 +56,7 @@
 2. 每个 token 做因果 depthwise 卷积（FP32 累加），再执行 `SiLU`，按 `key_dim/key_dim/value_dim` 切分为 `q_out/k_out/v_out`。
 3. gate：`g = -exp(a_log) * softplus(a + dt_bias)`，`beta = sigmoid(b)`；中间计算在 FP32 域完成。
 4. 写回：当写索引 `>= 0` 时，把当前序列最后 `kernel_size - 1` 行写入写槽位 `[cache_col_offset, cache_col_offset + conv_dim)`；`cache_hist > kernel_size - 1` 时多余历史行清零。`conv_cache_out` 与 `conv_cache` 同址；未被写到的槽位和列区间保持原值。
-5. 读、写槽位可相同，也可分离；`read/write == -1` 均支持。
+5. 读、写槽位可相同，也可分离；`read/write == -1` 均支持。调用方须保证批内有效写槽位互异且不与其他序列的读槽位冲突（任务书 §2.4）；仅同序列允许 `read == write`。
 
 ## 实现
 
@@ -82,8 +82,8 @@ host tiling 在以下条件全部成立时选择 `mode=1`：
 - `cu_seqlens`、`conv_read_indices`、`conv_write_indices`、`initial_state` 均为目标接口 dtype，读/写槽位分离；
 - `cache_stride`、`cache_col_offset` 通过 `CachedOffset` 进入读写地址；
 - 每个 q/k/v 输出由卷积结果直接写出，gate 在 channel 0 block 内计算，避免额外 kernel 与中间 HBM；
-- FN 路径启用共享 `hasInitStateWorkspace` 快照：workspace = 16MB 保留区 + `numCacheSlots * cacheHist * cacheStride * sizeof(T)`；快照布局按目标 `cacheStride`/`cacheColOffset`（通过 `CacheOffset`）而不是 packed `[slots, hist, dim]`；`SyncAll` 后再处理各 token tile。
-- 运行时仅当存在 `initial_state=true` 且其 read 槽与任意序列的 write 槽重叠（含同序列 read==write 与跨序列 read/write 重叠）时才 Prefetch/SyncAll；disjoint 时跳过快照并读 live cache。`reg_fn_inplace` 与 `reg_fn_overlap` 覆盖两种情形；目标 FN 入口先 `GetUserWorkspace`，再传入共享内核。
+- FN 路径启用共享 `hasInitStateWorkspace` 快照：workspace = 16MB 保留区 + `blockDim * 32`（`GetBlockNum()*INIT_STATE_SYNCALL_NEED_SIZE*sizeof(int32_t)`）sync 前缀 + `numCacheSlots * cacheHist * cacheStride * sizeof(T)`；快照布局按目标 `cacheStride`/`cacheColOffset`（通过 `CacheOffset`）而不是 packed `[slots, hist, dim]`；`SyncAll` 后再处理各 token tile。
+- 任务书 §2.4 约定：批内有效写槽位互异，且不得与其他序列的读槽位冲突；同序列允许 `read == write`。fast FN 对同序列 `read==write`（以及防御性跨槽重叠）使用快照；`reg_fn_inplace` 与 `reg_fn_overlap` 覆盖两种情形。`reg_fn_overlap` 是针对 out-of-contract 跨序列重叠的防御性回归，generic/UPDATE 不扩展该超契约输入；目标 FN 入口先 `GetUserWorkspace`，再传入共享内核。
 
 ### 对共享 `causal_conv1d` 的兼容性改动
 
@@ -122,7 +122,7 @@ source /usr/local/Ascend/cann-9.2.2/opp/vendors/custom_xllm_math/bin/set_env.bas
 
 - **精度**：66/66 用例、396/396 输出通过（16 固定 + 38 随机 + 12 组合边界；K=2/3/4/5、FP32、非对齐、cache_hist>K-1、read/write=-1、初始态、列偏移、compute_gate=false 单测均覆盖）。
 - **性能**：16/16 固定性能用例全部达到任务书 §3.3 门槛（详见下表）。
-- **内存**：UPDATE 与通用路径 `GetWorkspaceSize` 为 0；fast FN 路径因共享 init-state 快照返回 `16MB + numCacheSlots*cacheHist*cacheStride*2`（perf 通用档 10 例；6 条 core UPDATE 仍为 0）。无 qkv 同尺度 HBM 中间缓冲。
+- **内存**：UPDATE 与通用路径 `GetWorkspaceSize` 为 0；fast FN 路径因共享 init-state 快照返回 `16MB + blockDim*32 + numCacheSlots*cacheHist*cacheStride*2`（perf 通用档 10 例；6 条 core UPDATE 仍为 0）。无 qkv 同尺度 HBM 中间缓冲。
 
 ### 性能结果（Ascend Atlas 800T A3，CANN 9.2.2）
 
@@ -175,7 +175,7 @@ aclrtSynchronizeStream(stream);
 ## 支持范围与限制
 
 - 支持 `K ∈ [1,8]`；性能优化路径仅覆盖 `K=4`、`cache_hist=3`、BF16/FP16、`conv_dim ∈ {4096,8192}`、`num_value_heads <= 64` 且 `num_cache_slots=max(32, 2*N)` 的配置；其余走通用路径（任意 `num_value_heads` 分块、任意非对齐 key/value）。
-- 支持 `read_write` 分离、`read=-1`、`write=-1`、`initial_state=false`、`cache_hist > K-1`、非零 `cache_col_offset`、`compute_gate=false`（通用路径）和空张量。
+- 支持 `read_write` 分离、`read=-1`、`write=-1`、`initial_state=false`、`cache_hist > K-1`、非零 `cache_col_offset`、`compute_gate=false`（通用路径）和空张量；批内写槽位互异且不与其他序列读槽位冲突由调用方保证（任务书 §2.4），同序列 `read==write` 支持。
 - 输入输出均为连续 ND；不支持非连续/广播。
 - `conv_cache_out` 必须与 `conv_cache` 同址；调用方负责该原地别名。
 - 语义以 `golden.py` 为唯一参考；FP32 累加与非线性在 FP32 域完成。

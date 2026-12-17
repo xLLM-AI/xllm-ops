@@ -80,8 +80,8 @@ python3 /workspace/AscendOpTest/run_test.py \
 
 - 精度：66/66 用例通过（396/396 输出）。
 - 额外单测：`compute_gate=false`（g_out/beta_out 全零，q/k/v/cache 与 golden 一致）。
-- 评审回归：7/7 用例通过（FN in-place 多序列、FN 跨序列 read/write 槽重叠、Hv=128、ring 尾部 16/17、193-382 非对齐 split BF16/FP16/FP32）。`generate_data.py` 新增测试专用 `slot_mode='cross'`（read 0..N-1、write 1..N），仅用于跨槽回归；66 条任务用例生成不变。
+- 评审回归：7/7 用例通过（FN in-place 多序列、FN 跨序列 read/write 槽重叠、Hv=128、ring 尾部 16/17、193-382 非对齐 split BF16/FP16/FP32）。`generate_data.py` 新增测试专用 `slot_mode='cross'`（read 0..N-1、write 1..N），仅用于跨槽回归；66 条任务用例生成不变。任务书 §2.4 要求批内写槽位互异且不与其他序列读槽位冲突，`reg_fn_overlap` 仅作为 out-of-contract 防御性回归。
 - 性能：16/16 固定性能用例通过（`msprof op`，warm-up 15，launch-count 30，详见 `3.1/3.2` 报告与私仓 `selftest/perf/`）。
-- 内存：UPDATE 与通用路径 `GetWorkspaceSize` 为 0；fast FN 路径为共享 init-state 快照返回 `16MB + numCacheSlots*cacheHist*cacheStride*2`；无 qkv 同尺度 HBM 中间缓冲。
+- 内存：UPDATE 与通用路径 `GetWorkspaceSize` 为 0；fast FN 路径为共享 init-state 快照返回 `16MB + blockDim*32 + numCacheSlots*cacheHist*cacheStride*2`；无 qkv 同尺度 HBM 中间缓冲。
 
 完整命令、原始日志与逐例误差见私仓 `task_submission/`。
