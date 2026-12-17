@@ -83,10 +83,10 @@ def _get_device():
         return False
 
 
-def _make_inputs(rows, n_cols, part, seed=20261216):
+def _make_inputs(rows, n_cols, part, seed=20261216, hidden=HIDDEN):
     torch.manual_seed(seed)
-    x = (torch.randn(1, rows, HIDDEN, dtype=torch.float32) * 0.1).to(torch.bfloat16)
-    weight = (torch.randn(n_cols, HIDDEN, dtype=torch.float32) * 0.02).to(torch.bfloat16)
+    x = (torch.randn(1, rows, hidden, dtype=torch.float32) * 0.1).to(torch.bfloat16)
+    weight = (torch.randn(n_cols, hidden, dtype=torch.float32) * 0.02).to(torch.bfloat16)
     gamma = (1.0 + 0.1 * torch.randn(HEAD_DIM, dtype=torch.float32)).to(torch.bfloat16)
     pos = torch.arange(rows, dtype=torch.float32).view(rows, 1)
     inv_freq = 1.0 / (10000.0 ** (
@@ -131,6 +131,19 @@ CASES = [
 GATE_COLS = [1, 7, 15, 16, 17, 31, 32, 33, 48, 64, 111, 112, 127, 128]
 GATE_ROWS = [1, 48, 257]
 
+# hidden generalization: any multiple of TileK(256) up to 6144 works.
+# >6144 is rejected by tiling: the legacy private_include pingpong header
+# folds K-block reorder into a hardcoded 24-block space (see REJECT_CASES).
+# (rows, heads, part, hidden)
+HIDDEN_CASES = [
+    (257, 2, PART_Q, 4096),
+    (129, 1, PART_K, 4608),
+    (48, 16, PART_V, 4096),      # ComputeN=64 path with non-6144 hidden
+    (257, 48, PART_GATE, 4096),
+    (256, 2, PART_Q, 5120),      # 5120 = 20 * 256
+    (1, 16, PART_K, 4096),       # single row
+]
+
 
 @pytest.mark.parametrize("rows,heads,part", CASES)
 def test_qkv_part_rmsnorm_rope(rows, heads, part):
@@ -163,6 +176,24 @@ def test_qkv_part_gate(gate_cols, rows):
     torch.npu.synchronize()
 
     assert tuple(y_npu.shape) == (1, rows, gate_cols)
+    torch.testing.assert_close(
+        y_npu.cpu().float(), y_ref.float(), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("rows,heads,part,hidden", HIDDEN_CASES)
+def test_qkv_part_hidden_generalization(rows, heads, part, hidden):
+    """hidden is not fixed at 6144: any multiple of TileK(256) must work."""
+    if not _get_device():
+        return
+
+    n_cols = heads * HEAD_DIM if part != PART_GATE else 48
+    x, weight, gamma, rope = _make_inputs(rows, n_cols, part, hidden=hidden)
+    y_ref = qkv_part_rmsnorm_rope_torch(x, weight, gamma, rope, part)
+    y_npu = custom_ops.qkv_part_rmsnorm_rope_npu(
+        x.npu(), weight.npu(), gamma.npu(), rope.npu(), part)
+    torch.npu.synchronize()
+
+    assert tuple(y_npu.shape) == (1, rows, n_cols)
     torch.testing.assert_close(
         y_npu.cpu().float(), y_ref.float(), atol=2e-2, rtol=2e-2)
 
@@ -209,43 +240,54 @@ def test_qkv_part_production_shape(heads, part):
 
 # 拒绝路径：tiling/框架校验必须返回参数错误，绝不允许进入 kernel
 # （防 uint16 gap 回绕、越界写等静默精度损坏 / AIC error）。
-# 注：rows=0 不在此列——当前 CANN 对空张量在 tiling 之前短路为 no-op 成功
+# 注1：rows=0 不在此列——当前 CANN 对空张量在 tiling 之前短路为 no-op 成功
 # （不抛异常），该行为由 C++ 套件 test_qkvpart 的 reject/rows=0 用例看护
 # （校验短路后输出缓冲区未被写脏）。
-# (rows, n_cols, part, hidden, gamma_dim, rope_rows, rope_dim,
+# 注2：hidden 已泛化为 256 的倍数且 ≤6144（上限来自旧版 pingpong 头文件
+# 硬编码的 24 K 块折叠空间），拒绝用例覆盖非 256 倍数（6272）、超上限
+# （8192）与 x/weight hidden 不一致。
+# (rows, n_cols, part, hidden, w_hidden, gamma_dim, rope_rows, rope_dim,
 #  rope_dtype, x_dtype, batch, x_rank, desc)
 _BF, _F, _H = torch.bfloat16, torch.float32, torch.float16
 REJECT_CASES = [
-    (256, 256, 4, 6144, 128, 256, 128, _F, _BF, 1, 3, "part=4 out of range"),
-    (256, 256, -1, 6144, 128, 256, 128, _F, _BF, 1, 3, "part=-1 out of range"),
-    (256, 256, 0, 6144, 64, 256, 128, _F, _BF, 1, 3, "gamma dim 64 != 128"),
-    (256, 256, 0, 6144, 256, 256, 128, _F, _BF, 1, 3, "gamma dim 256 != 128"),
-    (256, 256, 0, 5120, 128, 256, 128, _F, _BF, 1, 3, "hidden 5120 != 6144"),
-    (256, 256, 0, 6144, 128, 255, 128, _F, _BF, 1, 3, "rope rows mismatch"),
-    (256, 256, 0, 6144, 128, 256, 64, _F, _BF, 1, 3, "rope dim1 64 != 128"),
-    (256, 256, 0, 6144, 128, 256, 128, _BF, _BF, 1, 3, "rope dtype bf16 (need fp32)"),
-    (256, 256, 0, 6144, 128, 256, 128, _F, _H, 1, 3, "x dtype fp16 (need bf16)"),
-    (256, 256, 0, 6144, 128, 256, 128, _F, _BF, 2, 3, "batch=2 (must be 1)"),
-    (256, 256, 0, 6144, 128, 256, 128, _F, _BF, 1, 2, "x rank 2 (must be 3)"),
-    (256, 129, 0, 6144, 128, 256, 128, _F, _BF, 1, 3, "Q nCols=129 not 128-aligned"),
-    (256, 64, 1, 6144, 128, 256, 128, _F, _BF, 1, 3, "K nCols=64 not 128-aligned"),
-    (256, 129, 3, 6144, 128, 256, 128, _F, _BF, 1, 3, "gate nCols=129 > 128 cap"),
+    (256, 256, 4, 6144, 6144, 128, 256, 128, _F, _BF, 1, 3, "part=4 out of range"),
+    (256, 256, -1, 6144, 6144, 128, 256, 128, _F, _BF, 1, 3, "part=-1 out of range"),
+    (256, 256, 0, 6144, 6144, 64, 256, 128, _F, _BF, 1, 3, "gamma dim 64 != 128"),
+    (256, 256, 0, 6144, 6144, 256, 256, 128, _F, _BF, 1, 3, "gamma dim 256 != 128"),
+    (256, 256, 0, 6272, 6272, 128, 256, 128, _F, _BF, 1, 3,
+     "hidden 6272 not 256-aligned"),
+    (256, 256, 0, 8192, 8192, 128, 256, 128, _F, _BF, 1, 3,
+     "hidden 8192 > 6144 cap"),
+    (256, 256, 0, 6144, 5120, 128, 256, 128, _F, _BF, 1, 3,
+     "weight hidden 5120 != x hidden"),
+    (256, 256, 0, 6144, 6144, 128, 255, 128, _F, _BF, 1, 3, "rope rows mismatch"),
+    (256, 256, 0, 6144, 6144, 128, 256, 64, _F, _BF, 1, 3, "rope dim1 64 != 128"),
+    (256, 256, 0, 6144, 6144, 128, 256, 128, _BF, _BF, 1, 3,
+     "rope dtype bf16 (need fp32)"),
+    (256, 256, 0, 6144, 6144, 128, 256, 128, _F, _H, 1, 3, "x dtype fp16 (need bf16)"),
+    (256, 256, 0, 6144, 6144, 128, 256, 128, _F, _BF, 2, 3, "batch=2 (must be 1)"),
+    (256, 256, 0, 6144, 6144, 128, 256, 128, _F, _BF, 1, 2, "x rank 2 (must be 3)"),
+    (256, 129, 0, 6144, 6144, 128, 256, 128, _F, _BF, 1, 3,
+     "Q nCols=129 not 128-aligned"),
+    (256, 64, 1, 6144, 6144, 128, 256, 128, _F, _BF, 1, 3,
+     "K nCols=64 not 128-aligned"),
+    (256, 129, 3, 6144, 6144, 128, 256, 128, _F, _BF, 1, 3, "gate nCols=129 > 128 cap"),
 ]
 
 
 @pytest.mark.parametrize(
-    "rows,n_cols,part,hidden,gamma_dim,rope_rows,rope_dim,rope_dtype,x_dtype,"
-    "batch,x_rank,desc", REJECT_CASES)
+    "rows,n_cols,part,hidden,w_hidden,gamma_dim,rope_rows,rope_dim,rope_dtype,"
+    "x_dtype,batch,x_rank,desc", REJECT_CASES)
 def test_qkv_part_rmsnorm_rope_reject(
-        rows, n_cols, part, hidden, gamma_dim, rope_rows, rope_dim, rope_dtype,
-        x_dtype, batch, x_rank, desc):
+        rows, n_cols, part, hidden, w_hidden, gamma_dim, rope_rows, rope_dim,
+        rope_dtype, x_dtype, batch, x_rank, desc):
     if not _get_device():
         return
 
     torch.manual_seed(20261217)
     x_shape = (batch, rows, hidden) if x_rank == 3 else (rows, hidden)
     x = torch.zeros(x_shape, dtype=x_dtype)
-    weight = torch.zeros(n_cols, hidden, dtype=torch.bfloat16)
+    weight = torch.zeros(n_cols, w_hidden, dtype=torch.bfloat16)
     gamma = torch.zeros(gamma_dim, dtype=torch.bfloat16)
     rope = torch.zeros(rope_rows, rope_dim, dtype=rope_dtype)
 

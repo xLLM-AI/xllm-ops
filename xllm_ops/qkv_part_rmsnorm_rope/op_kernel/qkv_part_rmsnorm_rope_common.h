@@ -4,6 +4,13 @@
 #include <cstdint>
 
 namespace qkvpart {
+// Hidden size of the target model and hard cap for the op. Any hidden that is
+// a multiple of kTileK and <= kHiddenSize is accepted (passed through tiling);
+// larger hidden MUST be rejected: the legacy private_include
+// block_mmad_pingpong.hpp folds its K-block reorder into a hardcoded
+// 24-block (6144/256) space, so kTileCount > 24 would silently accumulate
+// wrong K blocks instead of failing. native_k_order's tuned constants are
+// also specific to this value and it opts out for any other hidden.
 constexpr int32_t kHiddenSize = 6144;
 constexpr int32_t kHeadDim = 128;
 constexpr int32_t kBlocks = 24;

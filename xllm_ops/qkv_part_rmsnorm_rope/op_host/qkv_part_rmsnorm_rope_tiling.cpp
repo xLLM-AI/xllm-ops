@@ -46,6 +46,7 @@ ge::graphStatus Tiling(gert::TilingContext* context) {
   data.set_heads(part == kPartGate ? nCols : nCols / kHeadDim);
   data.set_part(part);
   data.set_kShift(0);
+  data.set_hidden(static_cast<int32_t>(x->GetStorageShape().GetDim(2)));
   if (data.GetDataSize() > raw->GetCapacity()) {
     return ge::GRAPH_FAILED;
   }

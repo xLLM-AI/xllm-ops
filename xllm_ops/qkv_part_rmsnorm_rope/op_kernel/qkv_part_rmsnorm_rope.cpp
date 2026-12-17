@@ -26,6 +26,7 @@ struct QkvPartLaunchParams {
   int32_t heads;
   int32_t part;
   int32_t k_shift;
+  int32_t hidden;
 };
 
 // Same Cube/Vector handshake as packed QkvgCv: Cube writes ping-pong workspace
@@ -53,6 +54,7 @@ class QkvPartCv final {
     int32_t heads;
     int32_t part;
     int32_t k_shift;
+    int32_t hidden;
   };
 
   template <int32_t Core = g_coreType>
@@ -69,6 +71,7 @@ class QkvPartCv final {
         launch.heads,
         launch.part,
         launch.k_shift,
+        launch.hidden,
     };
     if constexpr (Core == AscendC::AIC) {
       cube(p);
@@ -82,7 +85,10 @@ class QkvPartCv final {
   CATLASS_DEVICE uint32_t native_k_order(const Params& p,
                                          int32_t row,
                                          int32_t column) {
-    if (p.k_shift == 0 || p.rows >= 4096) return 0;
+    // Tuned constants below are specific to hidden == kHiddenSize.
+    if (p.k_shift == 0 || p.rows >= 4096 || p.hidden != qkvpart::kHiddenSize) {
+      return 0;
+    }
     int32_t index = 0;
     int32_t extent = 0;
     bool overlap = false;
@@ -128,8 +134,8 @@ class QkvPartCv final {
     const int32_t core_count = AscendC::GetBlockNum();
     const int64_t row_tiles = p.rows / TileM + (p.rows % TileM != 0);
     const int32_t column_tiles = (p.n_cols + TileN - 1) / TileN;
-    const Catlass::layout::RowMajor layout_a(p.rows, 6144);
-    const Catlass::layout::ColumnMajor layout_b(6144, p.n_cols);
+    const Catlass::layout::RowMajor layout_a(p.rows, p.hidden);
+    const Catlass::layout::ColumnMajor layout_b(p.hidden, p.n_cols);
     const Catlass::layout::RowMajor layout_c(TileM, TileN);
     int32_t iteration = 0;
     for (int64_t task = core; task < row_tiles * column_tiles;
@@ -146,14 +152,14 @@ class QkvPartCv final {
         const int32_t valid_cols =
             (p.n_cols - start_column < ComputeN ? p.n_cols - start_column
                                                 : ComputeN);
-        block(x[static_cast<int64_t>(row) * 6144],
+        block(x[static_cast<int64_t>(row) * p.hidden],
               layout_a,
-              w[static_cast<int64_t>(start_column) * 6144],
+              w[static_cast<int64_t>(start_column) * p.hidden],
               layout_b,
               workspace[(core * qkvpart::kSlots + slot) * TileM * TileN +
                         inner],
               layout_c,
-              Catlass::GemmCoord(valid_rows, valid_cols, 6144),
+              Catlass::GemmCoord(valid_rows, valid_cols, p.hidden),
               native_k_order(p, row, start_column));
       }
       AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(slot);
@@ -478,6 +484,7 @@ extern "C" __global__ __aicore__ void qkv_part_rmsnorm_rope(GM_ADDR x,
       data.heads,
       data.part,
       data.kShift,
+      data.hidden,
   };
   QkvPartCv<qkvpart::kTileM, qkvpart::kTileN, qkvpart::kTileK> kernel;
   kernel(params);

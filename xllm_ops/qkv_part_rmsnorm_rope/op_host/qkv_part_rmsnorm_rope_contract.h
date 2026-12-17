@@ -30,10 +30,13 @@ inline bool CheckShapes(const gert::Shape& x,
   if (!rowsOk || !colsOk) {
     return false;
   }
-  const bool xOk = x.GetDim(0) == 1 && (x.GetDim(2) == kHiddenSize ||
-                                        (dynamic && x.GetDim(2) == -1));
-  const bool wOk =
-      weight.GetDim(1) == kHiddenSize || (dynamic && weight.GetDim(1) == -1);
+  const auto hidden = x.GetDim(2);
+  const bool hiddenOk =
+      (hidden > 0 && hidden % kTileK == 0 && hidden <= kHiddenSize) ||
+      (dynamic && hidden == -1);
+  const bool xOk = x.GetDim(0) == 1 && hiddenOk;
+  const bool wOk = weight.GetDim(1) == hidden ||
+                   (dynamic && (weight.GetDim(1) == -1 || hidden == -1));
   const bool gammaOk =
       gamma.GetDimNum() == 1 &&
       (gamma.GetDim(0) == kHeadDim || (dynamic && gamma.GetDim(0) == -1));
