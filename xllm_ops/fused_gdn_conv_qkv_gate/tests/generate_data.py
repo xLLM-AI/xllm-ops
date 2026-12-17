@@ -185,6 +185,10 @@ def prepare_case(config, seed=7):
     if slot_mode == 'inplace':
         ridx = torch.arange(num_seqs, dtype=torch.int32)
         widx = torch.arange(num_seqs, dtype=torch.int32)
+    elif slot_mode == 'cross':
+        # Read slots 0..N-1, write slots 1..N: adjacent sequence read/write overlap.
+        ridx = torch.arange(num_seqs, dtype=torch.int32)
+        widx = torch.arange(1, num_seqs + 1, dtype=torch.int32)
     elif slot_mode == 'mixed_neg':
         ridx = torch.arange(num_seqs, dtype=torch.int32)
         widx = torch.arange(num_seqs, 2 * num_seqs, dtype=torch.int32)

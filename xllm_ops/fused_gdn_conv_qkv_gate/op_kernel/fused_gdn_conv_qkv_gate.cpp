@@ -331,25 +331,29 @@ __aicore__ inline void RunOptimized(
     GM_ADDR conv_cache_out, GM_ADDR workspace, const FusedGdnConvQkvGateTilingData* td)
 {
     const CausalConv1dTilingData* causal = &td->causal;
+    GM_ADDR userWorkspace = workspace;
+    if (workspace != nullptr) {
+        userWorkspace = AscendC::GetUserWorkspace(workspace);
+    }
     if (td->optRunMode == CAUSAL_CONV1D_TPL_RUN_MODE_UPDATE) {
         NsCausalConv1d::CausalConv1dUpdate<T> op;
         op.Init(qkv, conv_weight, conv_weight, conv_cache, cu_seqlens, conv_read_indices, initial_state,
-                conv_read_indices, q_out, workspace, causal);
-        FUSED_GDN_SET_OP(op, workspace);
+                conv_read_indices, q_out, userWorkspace, causal);
+        FUSED_GDN_SET_OP(op, userWorkspace);
         op.Process();
     } else if (td->optFnPlan == CAUSAL_CONV1D_TPL_FN_PLAN_CUTBSD) {
         NsCausalConv1d::CausalConv1dFn<T, CAUSAL_CONV1D_TPL_WIDTH_4,
                                       CAUSAL_CONV1D_TPL_FN_PLAN_CUTBSD> op;
         op.Init(qkv, conv_weight, conv_weight, conv_cache, cu_seqlens, conv_read_indices, initial_state,
-                conv_read_indices, q_out, workspace, causal);
-        FUSED_GDN_SET_OP(op, workspace);
+                conv_read_indices, q_out, userWorkspace, causal);
+        FUSED_GDN_SET_OP(op, userWorkspace);
         op.Process();
     } else {
         NsCausalConv1d::CausalConv1dFn<T, CAUSAL_CONV1D_TPL_WIDTH_4,
                                       CAUSAL_CONV1D_TPL_FN_PLAN_CUTBS> op;
         op.Init(qkv, conv_weight, conv_weight, conv_cache, cu_seqlens, conv_read_indices, initial_state,
-                conv_read_indices, q_out, workspace, causal);
-        FUSED_GDN_SET_OP(op, workspace);
+                conv_read_indices, q_out, userWorkspace, causal);
+        FUSED_GDN_SET_OP(op, userWorkspace);
         op.Process();
     }
 }

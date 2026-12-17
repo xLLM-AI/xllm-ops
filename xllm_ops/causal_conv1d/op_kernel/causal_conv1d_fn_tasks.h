@@ -277,15 +277,20 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessVarlenTokenTiled()
     bool needInitStateSnapshot = true;
     if (fusedGdn_) {
         needInitStateSnapshot = false;
-        for (int32_t s = 0; s < batch; ++s) {
+        for (int32_t s = 0; s < batch && !needInitStateSnapshot; ++s) {
             if (targetInitialStateGm_.GetValue(s) == 0) {
                 continue;
             }
             const int32_t readIdx = targetReadIndicesGm_.GetValue(s);
-            const int32_t writeIdx = targetWriteIndicesGm_.GetValue(s);
-            if (readIdx >= 0 && writeIdx >= 0 && readIdx == writeIdx) {
-                needInitStateSnapshot = true;
-                break;
+            if (readIdx < 0) {
+                continue;
+            }
+            for (int32_t t = 0; t < batch; ++t) {
+                const int32_t writeIdx = targetWriteIndicesGm_.GetValue(t);
+                if (writeIdx >= 0 && writeIdx == readIdx) {
+                    needInitStateSnapshot = true;
+                    break;
+                }
             }
         }
     }

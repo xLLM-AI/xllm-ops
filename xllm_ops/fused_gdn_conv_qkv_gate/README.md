@@ -6,7 +6,7 @@
 - 实现：Ascend C kernel + ACLNN host 工程（op_def / infershape / tiling / CMake）
 - 支持 dtype：`BFLOAT16`、`FLOAT16`、`FLOAT32`；`a_log`、`dt_bias` 固定 `FLOAT32`
 - 支持 `kernel_size ∈ [1, 8]`、`cache_hist ≥ kernel_size - 1`、动态 shape、变长打包批处理
-- 自验：66 条精度用例（396 输出）+ 16 条性能用例；另含 compute_gate=false 单测与 6 条评审回归用例（见私仓自测包）；性能用例如下，全部达标
+- 自验：66 条精度用例（396 输出）+ 16 条性能用例；另含 compute_gate=false 单测与 7 条评审回归用例（见私仓自测包）；性能用例如下，全部达标
 
 ## 接口
 
@@ -62,7 +62,7 @@
 
 ### 双路径
 
-- **优化路径（`mode=1`）**：复用 `causal_conv1d` 的 FN/UPDATE 内核（复用其 token/channel 分块、ring buffer、cache 读写和低延迟 Decode/MTP 映射），在 epilogue 中将卷积结果按 q/k/v 直接写入三个独立输出，并在覆盖 channel 0 的 block 中融合 gate/beta 计算。不分配 qkv 同尺度 HBM 中间张量，不启用 `packedQkv`。UPDATE（Decode/MTP）不使用 init-state 快照 workspace；FN（Prefill/变长）为保护跨 token-tile 的初始化 cache 读取，启用共享 init-state 快照（详见下文）。
+- **优化路径（`mode=1`）**：复用 `causal_conv1d` 的 FN/UPDATE 内核（复用其 token/channel 分块、ring buffer、cache 读写和低延迟 Decode/MTP 映射），在 epilogue 中将卷积结果按 q/k/v 直接写入三个独立输出，并在覆盖 channel 0 的 block 中融合 gate/beta 计算。不分配 qkv 同尺度 HBM 中间张量，不启用 `packedQkv`。UPDATE（Decode/MTP）不使用 init-state 快照 workspace；FN（Prefill/变长）为保护跨 token-tile 的初始化 cache 读取，启用共享 init-state 快照（详见下文）。目标 FN 入口先调用 `AscendC::GetUserWorkspace(workspace)`，再传给共享内核/`SetFusedGdn`，确保系统 workspace 初始化且快照位于 16MB 保留区之后。
 - **通用正确性路径（`mode=0`）**：按 q/k/v 分段独立对齐计算（避免 DMA 的 UB 源地址未对齐），ring 尾部向上取整；gate 按 `MAX_HV=64` 分块，支持任意 `num_value_heads`；覆盖 K=1..8、BF16/FP16/FP32、任意非对齐 key/value、`cache_hist > K-1`、`compute_gate=false`、`read/write=-1`、空张量等全部支持范围。通用路径同样不分配 qkv 中间张量，workspace 为 0。
 
 ### 优化路径选择条件
@@ -82,7 +82,8 @@ host tiling 在以下条件全部成立时选择 `mode=1`：
 - `cu_seqlens`、`conv_read_indices`、`conv_write_indices`、`initial_state` 均为目标接口 dtype，读/写槽位分离；
 - `cache_stride`、`cache_col_offset` 通过 `CachedOffset` 进入读写地址；
 - 每个 q/k/v 输出由卷积结果直接写出，gate 在 channel 0 block 内计算，避免额外 kernel 与中间 HBM；
-- FN 路径启用共享 `hasInitStateWorkspace` 快照：workspace = 16MB 保留区 + `numCacheSlots * cacheHist * cacheStride * sizeof(T)`；快照布局按目标 `cacheStride`/`cacheColOffset`（通过 `CacheOffset`）而不是 packed `[slots, hist, dim]`；`SyncAll` 后再处理各 token tile，保证 in-place read/write 同一槽位时早期 tile 读到初始历史。
+- FN 路径启用共享 `hasInitStateWorkspace` 快照：workspace = 16MB 保留区 + `numCacheSlots * cacheHist * cacheStride * sizeof(T)`；快照布局按目标 `cacheStride`/`cacheColOffset`（通过 `CacheOffset`）而不是 packed `[slots, hist, dim]`；`SyncAll` 后再处理各 token tile。
+- 运行时仅当存在 `initial_state=true` 且其 read 槽与任意序列的 write 槽重叠（含同序列 read==write 与跨序列 read/write 重叠）时才 Prefetch/SyncAll；disjoint 时跳过快照并读 live cache。`reg_fn_inplace` 与 `reg_fn_overlap` 覆盖两种情形；目标 FN 入口先 `GetUserWorkspace`，再传入共享内核。
 
 ### 对共享 `causal_conv1d` 的兼容性改动
 
@@ -112,7 +113,7 @@ source /usr/local/Ascend/cann-9.2.2/opp/vendors/custom_xllm_math/bin/set_env.bas
 - `op.json`、`case.json`、`generate_data.py`、`golden.py`
 - 66 条完整用例清单与 `inputs/`、`golden/`
 - 16 条性能用例结果 `perf/`（含每例 `OpBasicInfo.csv`）
-- `compute_gate=false` 单测、6 条评审回归用例（FN in-place 多序列 / Hv=128 / ring 尾部 16/17 / 193-382 非对齐 split BF16/FP16/FP32）及结果
+- `compute_gate=false` 单测、7 条评审回归用例（FN in-place 多序列 / FN 跨序列 read-write 槽重叠 / Hv=128 / ring 尾部 16/17 / 193-382 非对齐 split BF16/FP16/FP32）及结果
 - `facts.json`、`readme.md`（完整命令、环境、AscendOpTest 兼容处理、复现步骤）
 
 本仓库 `tests/` 提供同一组测试脚本与接口文件；完整输入/参考输出见私仓包。AscendOpTest 兼容性说明见 `tests/README.md`。
@@ -129,25 +130,25 @@ source /usr/local/Ascend/cann-9.2.2/opp/vendors/custom_xllm_math/bin/set_env.bas
 
 | 分组 | case | baseline (µs) | measured (µs) | 加速比 | 门槛 | 达标 |
 |---|---|---:|---:|---:|---:|---|
-| 核心特化档 | dec_b1_d4096 | 260.64 | 8.782 | 29.68× | ≥18× | 是 |
-| 核心特化档 | dec_b4_d4096 | 305.77 | 12.323 | 24.81× | ≥18× | 是 |
-| 核心特化档 | dec_b8_d4096 | 356.40 | 17.024 | 20.94× | ≥18× | 是 |
-| 核心特化档 | dec_b16_d4096 | 439.43 | 18.104 | 24.27× | ≥18× | 是 |
-| 核心特化档 | mtp_b4_w4_d4096 | 346.32 | 16.524 | 20.96× | ≥18× | 是 |
-| 核心特化档 | mtp_b16_w4_d4096 | 482.00 | 24.585 | 19.61× | ≥18× | 是 |
-| 通用高吞吐档 | prefill_b1_t256 | 378.11 | 32.007 | 11.81× | ≥4× | 是 |
-| 通用高吞吐档 | prefill_b1_t1024 | 456.78 | 63.614 | 7.18× | ≥4× | 是 |
-| 通用高吞吐档 | prefill_b1_t1024_cont | 457.59 | 61.013 | 7.50× | ≥4× | 是 |
-| 通用高吞吐档 | prefill_b1_t2048 | 620.30 | 100.582 | 6.17× | ≥4× | 是 |
-| 通用高吞吐档 | prefill_b1_t4096 | 965.21 | 178.699 | 5.40× | ≥4× | 是 |
-| 通用高吞吐档 | varlen_b4_mixed | 1331.63 | 81.678 | 16.30× | ≥4× | 是 |
-| 通用高吞吐档 | varlen_b8_t2048 | 2597.66 | 105.263 | 24.68× | ≥4× | 是 |
-| 通用高吞吐档 | tp1_d8192_t1024 | 747.45 | 95.741 | 7.81× | ≥4× | 是 |
-| 通用高吞吐档 | stride_offset_t1024 | 482.21 | 62.654 | 7.70× | ≥4× | 是 |
-| 通用高吞吐档 | fp16_b1_t1024 | 457.31 | 61.233 | 7.47× | ≥4× | 是 |
+| 核心特化档 | dec_b1_d4096 | 260.64 | 8.362 | 31.17× | ≥18× | 是 |
+| 核心特化档 | dec_b4_d4096 | 305.77 | 12.283 | 24.89× | ≥18× | 是 |
+| 核心特化档 | dec_b8_d4096 | 356.40 | 17.724 | 20.11× | ≥18× | 是 |
+| 核心特化档 | dec_b16_d4096 | 439.43 | 19.184 | 22.91× | ≥18× | 是 |
+| 核心特化档 | mtp_b4_w4_d4096 | 346.32 | 15.863 | 21.83× | ≥18× | 是 |
+| 核心特化档 | mtp_b16_w4_d4096 | 482.00 | 26.366 | 18.28× | ≥18× | 是 |
+| 通用高吞吐档 | prefill_b1_t256 | 378.11 | 33.387 | 11.32× | ≥4× | 是 |
+| 通用高吞吐档 | prefill_b1_t1024 | 456.78 | 64.694 | 7.06× | ≥4× | 是 |
+| 通用高吞吐档 | prefill_b1_t1024_cont | 457.59 | 60.673 | 7.54× | ≥4× | 是 |
+| 通用高吞吐档 | prefill_b1_t2048 | 620.30 | 100.242 | 6.19× | ≥4× | 是 |
+| 通用高吞吐档 | prefill_b1_t4096 | 965.21 | 179.459 | 5.38× | ≥4× | 是 |
+| 通用高吞吐档 | varlen_b4_mixed | 1331.63 | 82.938 | 16.06× | ≥4× | 是 |
+| 通用高吞吐档 | varlen_b8_t2048 | 2597.66 | 104.423 | 24.88× | ≥4× | 是 |
+| 通用高吞吐档 | tp1_d8192_t1024 | 747.45 | 96.141 | 7.77× | ≥4× | 是 |
+| 通用高吞吐档 | stride_offset_t1024 | 482.21 | 60.993 | 7.91× | ≥4× | 是 |
+| 通用高吞吐档 | fp16_b1_t1024 | 457.31 | 62.714 | 7.29× | ≥4× | 是 |
 
-- 核心特化档：单例最低 **19.61×**，档内平均 **23.38×**（门槛 ≥18× / ≥22×）
-- 通用高吞吐档：单例最低 **5.40×**，档内平均 **10.20×**（门槛 ≥4× / ≥6.5×）
+- 核心特化档：单例最低 **18.28×**，档内平均 **23.20×**（门槛 ≥18× / ≥22×）
+- 通用高吞吐档：单例最低 **5.38×**，档内平均 **10.14×**（门槛 ≥4× / ≥6.5×）
 
 ## 调用示例
 
