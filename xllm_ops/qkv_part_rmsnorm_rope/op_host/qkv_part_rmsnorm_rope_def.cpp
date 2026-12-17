@@ -32,6 +32,7 @@ class QkvPartRmsnormRope : public OpDef {
         .ExtendCfgInfo("opFile.value", "qkv_part_rmsnorm_rope");
     this->AICore().AddConfig("ascend910b", config);
     this->AICore().AddConfig("ascend910_93", config);
+    this->AICore().AddConfig("ascend950", config);
   }
 };
 OP_ADD(QkvPartRmsnormRope);

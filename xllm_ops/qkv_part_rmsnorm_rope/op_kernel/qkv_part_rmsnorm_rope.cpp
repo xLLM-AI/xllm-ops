@@ -4,6 +4,25 @@
 #endif
 #include <cstdint>
 
+// A5(Ascend950/DAV_3510) arch detection. The device(kernel) translation unit may
+// not receive -DCATLASS_ARCH from the host-side CMake inject, so derive it from
+// the toolchain arch macro BEFORE any catlass include (same idiom as
+// pre_process_fwd_kernel_merged / x_attention). QKV_PART_ARCH35 gates the arch35
+// cube path; CATLASS_ARCH selects catlass's arch35(3510) vs arch22(2201)
+// templates. A2/A3 builds keep CATLASS_ARCH=2201 and the original cube path.
+#if (defined(__CCE_AICORE__) && __CCE_AICORE__ == 310) || \
+    (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510) || \
+    (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510)
+#define QKV_PART_ARCH35 1
+#endif
+#ifndef CATLASS_ARCH
+#ifdef QKV_PART_ARCH35
+#define CATLASS_ARCH 3510
+#else
+#define CATLASS_ARCH 2201
+#endif
+#endif
+
 #include "catlass/arch/arch.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/gemm/block/block_mmad.hpp"
@@ -12,6 +31,12 @@
 #include "catlass/layout/layout.hpp"
 #include "kernel_operator.h"
 #include "qkv_part_rmsnorm_rope_common.h"
+#ifdef QKV_PART_ARCH35
+// arch35 cube: BlockMmadTla + MmadPingpongTlaMulti. This header transitively
+// pulls in catlass.hpp, gemm/tile/tile_copy.hpp (PackedTileCopyTla),
+// gemm_coord.hpp, tla/layout.hpp and tla/tensor.hpp.
+#include "kernel_utils/block/block_mmad_pingpong_tla_multi.hpp"
+#endif
 
 namespace {
 struct QkvPartLaunchParams {
@@ -34,7 +59,11 @@ struct QkvPartLaunchParams {
 template <int32_t TileM, int32_t TileN, int32_t TileK>
 class QkvPartCv final {
  public:
+#ifdef QKV_PART_ARCH35
+  using ArchTag = Catlass::Arch::Ascend950;
+#else
   using ArchTag = Catlass::Arch::AtlasA2;
+#endif
   using A = Catlass::Gemm::GemmType<bfloat16_t, Catlass::layout::RowMajor>;
   using B = Catlass::Gemm::GemmType<bfloat16_t, Catlass::layout::ColumnMajor>;
   using C = Catlass::Gemm::GemmType<bfloat16_t, Catlass::layout::RowMajor>;
@@ -118,8 +147,114 @@ class QkvPartCv final {
     }
   }
 
+#ifdef QKV_PART_ARCH35
+  // One arch35 (Ascend950) cube GEMM tile:
+  //   C[valid_rows, valid_cols] (bf16, GM, row stride TileN)
+  //     = A[valid_rows, hidden] (bf16, RowMajor)
+  //     @ B[hidden, valid_cols] (bf16, ColumnMajor == w^T).
+  // Mirrors pre_process's RunMmadNT create-per-call idiom: preSetFlags() /
+  // operator() / finalWaitFlags() is the "C written back to GM" guarantee the
+  // cube->vector 0x2 handshake relies on. C's parent layout is [TileM, TileN]
+  // (ld=TileN) and GetTile crops to (valid_rows, valid_cols) inheriting that
+  // stride, so the fixpipe writes rows TileN apart exactly like the A2 kernel --
+  // the vector path reads workspace rows TileN apart (critical for gate width
+  // heads<128 and partial column tiles). native k-order is an A2-only tuning
+  // and is dropped here.
+  template <int32_t ComputeN>
+  CATLASS_DEVICE void gemm_a5(AscendC::GlobalTensor<bfloat16_t>& gmA,
+                              AscendC::GlobalTensor<bfloat16_t>& gmB,
+                              AscendC::GlobalTensor<bfloat16_t>& gmC,
+                              int32_t valid_rows,
+                              int32_t valid_cols,
+                              int32_t hidden) {
+    using MmPolicy = Catlass::Gemm::MmadPingpongTlaMulti<Catlass::Arch::Ascend950,
+                                                         true,
+                                                         false>;
+    using MmTileCopy =
+        Catlass::Gemm::Tile::PackedTileCopyTla<Catlass::Arch::Ascend950,
+                                               bfloat16_t,
+                                               Catlass::layout::RowMajor,
+                                               bfloat16_t,
+                                               Catlass::layout::ColumnMajor,
+                                               bfloat16_t,
+                                               Catlass::layout::RowMajor>;
+    using MmL1 = tla::Shape<tla::Int<TileM>, tla::Int<ComputeN>, tla::Int<TileK>>;
+    using MmL0 = tla::Shape<tla::Int<TileM>, tla::Int<ComputeN>, tla::Int<64>>;
+    using MmBlock = Catlass::Gemm::Block::BlockMmadTla<MmPolicy,
+                                                       MmL1,
+                                                       MmL0,
+                                                       bfloat16_t,
+                                                       bfloat16_t,
+                                                       bfloat16_t,
+                                                       void,
+                                                       MmTileCopy>;
+    auto layoutA =
+        tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(valid_rows, hidden);
+    auto layoutB = tla::MakeLayout<bfloat16_t, Catlass::layout::ColumnMajor>(
+        hidden, valid_cols);
+    auto layoutC =
+        tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(TileM, TileN);
+    auto tA = tla::MakeTensor(gmA[0], layoutA, Catlass::Arch::PositionGM{});
+    auto tB = tla::MakeTensor(gmB[0], layoutB, Catlass::Arch::PositionGM{});
+    auto tC = tla::MakeTensor(gmC[0], layoutC, Catlass::Arch::PositionGM{});
+    // arch35 GemmCoord::Index is unsigned; brace-init from signed int32_t dims
+    // is a C++11 narrowing error. Dims are always positive, so cast explicitly.
+    Catlass::GemmCoord shape{static_cast<Catlass::GemmCoord::Index>(valid_rows),
+                             static_cast<Catlass::GemmCoord::Index>(valid_cols),
+                             static_cast<Catlass::GemmCoord::Index>(hidden)};
+    auto bA = GetTile(tA, tla::MakeCoord(0, 0), tla::MakeShape(shape.m(), shape.k()));
+    auto bB = GetTile(tB, tla::MakeCoord(0, 0), tla::MakeShape(shape.k(), shape.n()));
+    auto bC = GetTile(tC, tla::MakeCoord(0, 0), tla::MakeShape(shape.m(), shape.n()));
+    MmBlock block(resource_);
+    block.preSetFlags();
+    block(bA, bB, bC, shape);
+    block.finalWaitFlags();
+  }
+#endif
+
   template <int32_t ComputeN>
   CATLASS_DEVICE void cube_tiles(const Params& p) {
+#ifdef QKV_PART_ARCH35
+    AscendC::GlobalTensor<bfloat16_t> x, w, workspace;
+    x.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(p.x));
+    w.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(p.w));
+    workspace.SetGlobalBuffer(
+        reinterpret_cast<__gm__ bfloat16_t*>(p.workspace));
+    const int32_t core = AscendC::GetBlockIdx();
+    const int32_t core_count = AscendC::GetBlockNum();
+    const int64_t row_tiles = p.rows / TileM + (p.rows % TileM != 0);
+    const int32_t column_tiles = (p.n_cols + TileN - 1) / TileN;
+    int32_t iteration = 0;
+    for (int64_t task = core; task < row_tiles * column_tiles;
+         task += core_count, ++iteration) {
+      const int32_t row = static_cast<int32_t>((task / column_tiles) * TileM);
+      const int32_t column =
+          static_cast<int32_t>((task % column_tiles) * TileN);
+      const int32_t valid_rows = (p.rows - row < TileM ? p.rows - row : TileM);
+      const int32_t slot = iteration % qkvpart::kSlots;
+      AscendC::CrossCoreWaitFlag(qkvpart::kSlots + slot);
+      for (int32_t inner = 0; inner < TileN; inner += ComputeN) {
+        const int32_t start_column = column + inner;
+        if (start_column >= p.n_cols) break;
+        const int32_t valid_cols =
+            (p.n_cols - start_column < ComputeN ? p.n_cols - start_column
+                                                : ComputeN);
+        AscendC::GlobalTensor<bfloat16_t> xTile =
+            x[static_cast<int64_t>(row) * p.hidden];
+        AscendC::GlobalTensor<bfloat16_t> wTile =
+            w[static_cast<int64_t>(start_column) * p.hidden];
+        AscendC::GlobalTensor<bfloat16_t> wsTile =
+            workspace[(core * qkvpart::kSlots + slot) * TileM * TileN + inner];
+        gemm_a5<ComputeN>(
+            xTile, wTile, wsTile, valid_rows, valid_cols, p.hidden);
+      }
+      AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(slot);
+    }
+    for (int32_t s = 0; s < qkvpart::kSlots; ++s) {
+      AscendC::CrossCoreWaitFlag(qkvpart::kSlots + s);
+    }
+    AscendC::PipeBarrier<PIPE_ALL>();
+#else
     using NativeL1 = Catlass::GemmShape<TileM, ComputeN, TileK>;
     using NativeL0 = Catlass::GemmShape<TileM, ComputeN, 64>;
     using NativeBlock =
@@ -168,6 +303,7 @@ class QkvPartCv final {
       AscendC::CrossCoreWaitFlag(qkvpart::kSlots + s);
     }
     AscendC::PipeBarrier<PIPE_ALL>();
+#endif
   }
 
   CATLASS_DEVICE void vector(const Params& p) {
