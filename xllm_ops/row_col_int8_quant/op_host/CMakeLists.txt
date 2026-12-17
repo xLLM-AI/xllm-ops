@@ -31,5 +31,8 @@ if (NOT BUILD_OPS_RTY_KERNEL)
 endif()
 
 if (ENABLE_TEST)
-    add_subdirectory(../tests "${CMAKE_CURRENT_BINARY_DIR}/tests")
+    add_subdirectory(
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../test/python_test/row_col_int8_quant"
+        "${CMAKE_CURRENT_BINARY_DIR}/tests"
+    )
 endif()

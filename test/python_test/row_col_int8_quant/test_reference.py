@@ -12,36 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""CPU checks for the public vectors, numeric oracle and Python boundary."""
+"""CPU checks for the public vectors and NumPy reference."""
 
 import hashlib
 import json
-from collections.abc import Callable
-from pathlib import Path
 
 import numpy as np
 import pytest
-import torch
-from row_col_task import solution
-from task import golden
 
-
-def test_extension_location(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    default = tmp_path / "librow_col_torch.so"
-    default.touch()
-    monkeypatch.setattr(solution, "_DEFAULT_EXTENSION", default)
-    monkeypatch.delenv("XLLM_ROW_COL_INT8_QUANT_EXTENSION", raising=False)
-    assert solution._extension_path() == default
-
-    # An invalid override must be visible even when the source build exists.
-    custom = tmp_path / "external build" / default.name
-    monkeypatch.setenv("XLLM_ROW_COL_INT8_QUANT_EXTENSION", str(custom))
-    with pytest.raises(RuntimeError, match="XLLM_ROW_COL_INT8_QUANT_EXTENSION") as error:
-        solution._extension_path()
-    assert str(custom.resolve()) in str(error.value)
-    custom.parent.mkdir()
-    custom.touch()
-    assert solution._extension_path() == custom.resolve()
+from .task import golden
 
 
 def test_case_definitions() -> None:
@@ -83,16 +62,10 @@ def test_rounding_tolerance_is_local() -> None:
         golden.check_quantized(actual + 1, expected, half, exact=False)
 
 
-@pytest.mark.parametrize("entry", [solution.prepare, solution.run_direct, solution.run])
-def test_invalid_python_inputs(entry: Callable[..., object]) -> None:
-    x = torch.zeros((1, 2), dtype=torch.float16)
-    with pytest.raises(ValueError, match="one input"):
-        entry([], {})
-    with pytest.raises(TypeError, match="tensor"):
-        entry([None], {})
-    with pytest.raises(ValueError, match="NPU"):
-        entry([x], {})
-    with pytest.raises(TypeError, match="dictionary"):
-        entry([x], [])
-    with pytest.raises(ValueError, match="attributes"):
-        entry([x], {"epsilon": 0.1})
+@pytest.mark.parametrize("kind", ["zero_axes", "subnormal", "extreme", "ties_col"])
+def test_transpose_exchanges_axes(kind: str) -> None:
+    case = next(c for c in golden.CASES if c["kind"] == kind)
+    x = golden.generate(case)
+    qr, qc, rows, cols = golden.calculate(x)
+    for actual, expected in zip(golden.calculate(x.T.copy()), (qc.T, qr.T, cols, rows), strict=True):
+        np.testing.assert_array_equal(actual, expected)

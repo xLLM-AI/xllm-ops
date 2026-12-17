@@ -12,6 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
-# The PyTorch validation extension in bindings/ is built separately.
 add_subdirectory(op_host)

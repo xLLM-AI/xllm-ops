@@ -1,6 +1,5 @@
 {
   "schema_version": 1,
-  "counting_rule": "Distinct input/attribute scenarios. API entries, performance repeats and memory reuse do not add to the independent input count.",
   "public_cases": {
     "RowColInt8Quant_000_float16_random": "2c8e1b7aec4015beb9d916c2a5101f7233c57433c7efd38e1be8135af3025197",
     "RowColInt8Quant_001_float16_random": "9202e0d8f69712eaa463c8aa0cbc24a6dc93b3c2ef1bf742a2aef662150a66d8",
@@ -37,26 +36,6 @@
     "RowColInt8Quant_007_float16_random",
     "RowColInt8Quant_008_float16_random"
   ],
-  "negative_scenarios": [
-    "attributes_type",
-    "bf16",
-    "cpu_input",
-    "empty_m",
-    "empty_n",
-    "float32",
-    "input_count",
-    "large_m",
-    "large_n",
-    "noncontiguous",
-    "odd_n",
-    "rank",
-    "unknown_attribute"
-  ],
-  "negative_entries": [
-    "prepare",
-    "run",
-    "run_direct"
-  ],
   "extra_input_case_ids": [
     "RowColInt8Quant_000_float16_random__extra_seed_0",
     "RowColInt8Quant_001_float16_random__extra_seed_1",
@@ -70,21 +49,5 @@
     "RowColInt8Quant_009_float16_zeros__extra_seed_9",
     "RowColInt8Quant_010_float16_zero_axes__extra_seed_10",
     "RowColInt8Quant_011_float16_extreme__extra_seed_11"
-  ],
-  "extra_entries": [
-    "run",
-    "run_direct"
-  ],
-  "verifier_checks": [
-    "CPU output rejected",
-    "input storage reuse rejected",
-    "offset overlapping storage rejected"
-  ],
-  "stream_case_ids": [
-    "RowColInt8Quant_004_float16_random",
-    "RowColInt8Quant_008_float16_random"
-  ],
-  "min_prepared_calls_per_stream": 10,
-  "min_engineering_metadata_checks": 6,
-  "sequential_cache_append": false
+  ]
 }

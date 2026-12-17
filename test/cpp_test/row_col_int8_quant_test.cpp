@@ -13,12 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include <glog/logging.h>
+#include <gtest/gtest.h>
 
 #include <array>
 #include <cstdint>
 #include <memory>
-#include <string>
+#include <stdexcept>
 #include <vector>
 
 #include "acl/acl.h"
@@ -31,14 +31,14 @@ using Descriptor = std::unique_ptr<aclTensor, decltype(&aclDestroyTensor)>;
 class Buffer final {
  public:
   explicit Buffer(size_t bytes) : bytes_(bytes) {
-    if (bytes) {
-      CHECK_EQ(aclrtMalloc(&data_, bytes, ACL_MEM_MALLOC_HUGE_FIRST),
-               ACL_SUCCESS);
+    if (bytes &&
+        aclrtMalloc(&data_, bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
+      throw std::runtime_error("aclrtMalloc failed");
     }
   }
   ~Buffer() {
     if (data_) {
-      CHECK_EQ(aclrtFree(data_), ACL_SUCCESS);
+      EXPECT_EQ(aclrtFree(data_), ACL_SUCCESS);
     }
   }
 
@@ -61,14 +61,16 @@ class Buffer final {
                                       rank,
                                       data_),
                       aclDestroyTensor);
-    CHECK(result);
+    if (!result) {
+      throw std::runtime_error("aclCreateTensor failed");
+    }
     return result;
   }
 
   template <typename T>
   std::vector<T> read() const {
     std::vector<T> values(bytes_ / sizeof(T));
-    CHECK_EQ(
+    EXPECT_EQ(
         aclrtMemcpy(
             values.data(), bytes_, data_, bytes_, ACL_MEMCPY_DEVICE_TO_HOST),
         ACL_SUCCESS);
@@ -80,17 +82,46 @@ class Buffer final {
   size_t bytes_;
 };
 
-void run_example(aclrtStream stream) {
-  // FP16 bit patterns for [[0, 2], [-4, 0]].
-  const std::array<uint16_t, 4> input{0, 0x4000, 0xc400, 0};
+class RowColInt8QuantTest : public testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_EQ(aclInit(nullptr), ACL_SUCCESS);
+    initialized_ = true;
+    ASSERT_EQ(aclrtSetDevice(0), ACL_SUCCESS);
+    device_set_ = true;
+    ASSERT_EQ(aclrtCreateStream(&stream_), ACL_SUCCESS);
+  }
+
+  void TearDown() override {
+    if (stream_) {
+      EXPECT_EQ(aclrtDestroyStream(stream_), ACL_SUCCESS);
+    }
+    if (device_set_) {
+      EXPECT_EQ(aclrtResetDevice(0), ACL_SUCCESS);
+    }
+    if (initialized_) {
+      EXPECT_EQ(aclFinalize(), ACL_SUCCESS);
+    }
+  }
+
+  aclrtStream stream_ = nullptr;
+
+ private:
+  bool initialized_ = false;
+  bool device_set_ = false;
+};
+
+TEST_F(RowColInt8QuantTest, QuantizesEachAxisIndependently) {
+  // FP16 bits for [[0, 2], [-4, 1]]. The last element uses different scales.
+  const std::array<uint16_t, 4> input{0, 0x4000, 0xc400, 0x3c00};
   Buffer x(sizeof(input)), qr(4), qc(4), r(2 * sizeof(float)),
       c(2 * sizeof(float));
-  CHECK_EQ(aclrtMemcpy(x.data(),
-                       sizeof(input),
-                       input.data(),
-                       sizeof(input),
-                       ACL_MEMCPY_HOST_TO_DEVICE),
-           ACL_SUCCESS);
+  ASSERT_EQ(aclrtMemcpy(x.data(),
+                        sizeof(input),
+                        input.data(),
+                        sizeof(input),
+                        ACL_MEMCPY_HOST_TO_DEVICE),
+            ACL_SUCCESS);
   const auto tx = x.tensor(ACL_FLOAT16, /*matrix=*/true);
   const auto tqr = qr.tensor(ACL_INT8, /*matrix=*/true);
   const auto tqc = qc.tensor(ACL_INT8, /*matrix=*/true);
@@ -99,35 +130,22 @@ void run_example(aclrtStream stream) {
 
   uint64_t bytes = 0;
   aclOpExecutor* executor = nullptr;
-  CHECK_EQ(aclnnRowColInt8QuantGetWorkspaceSize(tx.get(),
-                                                tqr.get(),
-                                                tqc.get(),
-                                                tr.get(),
-                                                tc.get(),
-                                                &bytes,
-                                                &executor),
-           0);
+  ASSERT_EQ(aclnnRowColInt8QuantGetWorkspaceSize(tx.get(),
+                                                 tqr.get(),
+                                                 tqc.get(),
+                                                 tr.get(),
+                                                 tc.get(),
+                                                 &bytes,
+                                                 &executor),
+            0);
   Buffer workspace(bytes);
-  CHECK_EQ(aclnnRowColInt8Quant(workspace.data(), bytes, executor, stream), 0);
-  CHECK_EQ(aclrtSynchronizeStream(stream), ACL_SUCCESS);
-  const std::vector<int8_t> expected{0, 127, -127, 0};
-  CHECK(qr.read<int8_t>() == expected);
-  CHECK(qc.read<int8_t>() == expected);
-  CHECK(r.read<float>() == std::vector<float>({2, 4}));
-  CHECK(c.read<float>() == std::vector<float>({4, 2}));
+  ASSERT_EQ(aclnnRowColInt8Quant(workspace.data(), bytes, executor, stream_),
+            0);
+  ASSERT_EQ(aclrtSynchronizeStream(stream_), ACL_SUCCESS);
+  EXPECT_EQ(qr.read<int8_t>(), std::vector<int8_t>({0, 127, -127, 32}));
+  EXPECT_EQ(qc.read<int8_t>(), std::vector<int8_t>({0, 127, -127, 64}));
+  EXPECT_EQ(r.read<float>(), std::vector<float>({2, 4}));
+  EXPECT_EQ(c.read<float>(), std::vector<float>({4, 2}));
 }
 
 }  // namespace
-
-int main(int argc, char** argv) {
-  const int32_t device = argc > 1 ? std::stoi(argv[1]) : 0;
-  aclrtStream stream = nullptr;
-  CHECK_EQ(aclInit(nullptr), ACL_SUCCESS);
-  CHECK_EQ(aclrtSetDevice(device), ACL_SUCCESS);
-  CHECK_EQ(aclrtCreateStream(&stream), ACL_SUCCESS);
-  run_example(stream);
-  CHECK_EQ(aclrtDestroyStream(stream), ACL_SUCCESS);
-  CHECK_EQ(aclrtResetDevice(device), ACL_SUCCESS);
-  CHECK_EQ(aclFinalize(), ACL_SUCCESS);
-  return 0;
-}

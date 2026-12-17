@@ -12,10 +12,4 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
-add_custom_target(row_col_int8_quant_reference
-    COMMAND "${Python3_EXECUTABLE}" -m pytest -q test_reference.py
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    VERBATIM
-)
+"""Reference data and ACLNN tests for RowColInt8Quant."""

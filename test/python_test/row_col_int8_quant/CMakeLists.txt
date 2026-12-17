@@ -12,14 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Load this operator by path, as the standalone task runner does."""
-
-from importlib.util import module_from_spec, spec_from_file_location
-from pathlib import Path
-
-_path = Path(__file__).resolve().parents[1] / "solution.py"
-_spec = spec_from_file_location("row_col_int8_quant_solution", _path)
-if _spec is None or _spec.loader is None:
-    raise ImportError(f"Cannot load {_path}")
-solution = module_from_spec(_spec)
-_spec.loader.exec_module(solution)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_custom_target(row_col_int8_quant_reference
+    COMMAND "${Python3_EXECUTABLE}" -m pytest -q test_reference.py
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    VERBATIM
+)
