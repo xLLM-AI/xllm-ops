@@ -85,17 +85,41 @@ For each selected token `i`, the Slots input column is
 | (125230, 124678) | 15620 | 15624 | 31239 |
 | (125230,) | 7827 | 7832 | 15654 |
 
-## Test the installed Router
+## Test the installed operators independently
 
-Build the repository's Python test extension on an Ascend A3 host and run
-the single-device test.
+Source the installed vendor and use the same CATCCOS and SHMEM versions
+as the build. On one Ascend A3 host, run the following from the repository
+root. No xLLM build, model weights or xLLM export library are required.
 
 ```bash
 cd test/python_test
+export LD_LIBRARY_PATH="$SHMEM_HOME_PATH/shmem/lib:${LD_LIBRARY_PATH:-}"
 python3 setup.py build_ext --inplace
-python3 -m pytest -q test_mega_moe_ec.py
+export TASK_QUEUE_ENABLE=0
+torchrun --standalone --nproc-per-node=16 -m pytest -q -x test_mega_moe_ec.py
 ```
 
-The test checks BF16 router scores and published tokens exactly for ND and
-NZ weights at the EP16 production, distilled and three-sample row counts.
-The distributed integration tests exercise all four operators in xLLM.
+Append `-k router`, `-k scores`, `-k slots` or `-k experts` to select one
+operator. For example, use `-k 'experts and NZ and distilled'` to run one
+case in isolation. Each distributed case broadcasts a fresh SHMEM ID
+over Gloo, fills its own symmetric window and calls only the selected
+ACLNN operator. The test extension containing SHMEM bindings is optional
+and loads only for the distributed cases.
+
+| Operator | Positive cases | CPU reference | Rejected input |
+| --- | ---: | --- | --- |
+| Router | 6 | Exact scores and published tokens from one-hot inputs | Unknown weight layout |
+| Scores | 3 | Exact BF16 shards in rank order | Extra expert column |
+| Slots | 3 | One-based FP32 addresses for this owner, including zero padding | Unaligned owner slice |
+| Experts | 6 | Synthetic dispatch, SwiGLU, routed and shared FC2, gate and weighted combine, BF16 with rtol 0.01 and atol 0 | Unpadded shared gate |
+
+At EP16 the positive cases use the two requests above and a third request
+of lengths (1, 65539, 65543) with top-p 0.25 and shared width 16384. Router
+and Experts each run in ND and NZ. Each negative case checks for a failure
+from the corresponding ACLNN workspace query. All 22 tests run on each rank.
+
+For a single NPU or a build without SHMEM, run
+`python3 -m pytest -q test_mega_moe_ec.py -k router`. Plain pytest skips
+the multi-rank tests. The Experts test generates token choices and weights
+directly. To check the four operators together through the framework, see
+`tests/core/kernels/npu/test_mega_moe_ec.py` in xLLM.
