@@ -6,7 +6,7 @@
 - 实现：Ascend C kernel + ACLNN host 工程（op_def / infershape / tiling / CMake）
 - 支持 dtype：`BFLOAT16`、`FLOAT16`、`FLOAT32`；`a_log`、`dt_bias` 固定 `FLOAT32`
 - 支持 `kernel_size ∈ [1, 8]`、`cache_hist ≥ kernel_size - 1`、动态 shape、变长打包批处理
-- 自验：66 条精度用例（396 输出）+ 16 条性能用例；另含 compute_gate=false 单测与 7 条评审回归用例（见私仓自测包）；性能用例如下，全部达标
+- 自验：66 条精度用例（396 输出）+ 16 条性能用例；另含 compute_gate=false 单测与 6 条评审回归用例（见私仓自测包）；性能用例如下，全部达标
 
 ## 接口
 
@@ -83,7 +83,7 @@ host tiling 在以下条件全部成立时选择 `mode=1`：
 - `cache_stride`、`cache_col_offset` 通过 `CachedOffset` 进入读写地址；
 - 每个 q/k/v 输出由卷积结果直接写出，gate 在 channel 0 block 内计算，避免额外 kernel 与中间 HBM；
 - FN 路径启用共享 `hasInitStateWorkspace` 快照：workspace = 16MB 保留区 + `blockDim * 32`（`GetBlockNum()*INIT_STATE_SYNCALL_NEED_SIZE*sizeof(int32_t)`）sync 前缀 + `numCacheSlots * cacheHist * cacheStride * sizeof(T)`；快照布局按目标 `cacheStride`/`cacheColOffset`（通过 `CacheOffset`）而不是 packed `[slots, hist, dim]`；`SyncAll` 后再处理各 token tile。
-- 任务书 §2.4 约定：批内有效写槽位互异，且不得与其他序列的读槽位冲突；同序列允许 `read == write`。fast FN 对同序列 `read==write`（以及防御性跨槽重叠）使用快照；`reg_fn_inplace` 与 `reg_fn_overlap` 覆盖两种情形。`reg_fn_overlap` 是针对 out-of-contract 跨序列重叠的防御性回归，generic/UPDATE 不扩展该超契约输入；目标 FN 入口先 `GetUserWorkspace`，再传入共享内核。
+- 任务书 §2.4 约定：批内有效写槽位互异，且不得与其他序列的读槽位冲突；同序列允许 `read == write`。fast FN 仅对同序列 `read==write` 使用快照；`reg_fn_inplace` 覆盖该情形。目标 FN 入口先 `GetUserWorkspace`，再传入共享内核。
 
 ### 对共享 `causal_conv1d` 的兼容性改动
 
@@ -113,7 +113,7 @@ source /usr/local/Ascend/cann-9.2.2/opp/vendors/custom_xllm_math/bin/set_env.bas
 - `op.json`、`case.json`、`generate_data.py`、`golden.py`
 - 66 条完整用例清单与 `inputs/`、`golden/`
 - 16 条性能用例结果 `perf/`（含每例 `OpBasicInfo.csv`）
-- `compute_gate=false` 单测、7 条评审回归用例（FN in-place 多序列 / FN 跨序列 read-write 槽重叠 / Hv=128 / ring 尾部 16/17 / 193-382 非对齐 split BF16/FP16/FP32）及结果
+- `compute_gate=false` 单测、6 条评审回归用例（FN in-place 多序列 / Hv=128 / ring 尾部 16/17 / 193-382 非对齐 split BF16/FP16/FP32）及结果
 - `facts.json`、`readme.md`（完整命令、环境、AscendOpTest 兼容处理、复现步骤）
 
 本仓库 `tests/` 提供同一组测试脚本与接口文件；完整输入/参考输出见私仓包。AscendOpTest 兼容性说明见 `tests/README.md`。
