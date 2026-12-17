@@ -110,7 +110,7 @@ __aicore__ inline int32_t CAUSAL_CONV1D_CLASS::FindVarlenSeqByToken(int32_t toke
     int32_t right = static_cast<int32_t>(tilingData_->batch);
     while (left < right) {
         const int32_t mid = left + ((right - left) >> 1);
-        const int32_t endVal = static_cast<int32_t>(queryStartLocGm.GetValue(mid + 1));
+        const int32_t endVal = SeqEnd(mid);
         if (tokenIdx < endVal) {
             right = mid;
         } else {
@@ -137,7 +137,6 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::InitRingSeqSplit(int32_t cacheIdx, b
                                                              int32_t tileStart, int32_t tileLen,
                                                              int32_t channelStart, int32_t baseDim, int32_t dim)
 {
-    const int32_t stateLen = tilingData_->stateLen;
     const int32_t width = static_cast<int32_t>(tilingData_->width);
     const int32_t historyCount = width - 1;
     const int32_t ringStart = MAX_WIDTH - width;
@@ -145,7 +144,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::InitRingSeqSplit(int32_t cacheIdx, b
     LocalTensor<T> ring = inBuf.Get<T>();
     bool hasGmHistoryCopy = false;
     bool hasVectorInit = false;
-    const int64_t stateBaseOffset = static_cast<int64_t>(cacheIdx) * stateLen * dim + channelStart;
+    const int64_t stateBaseOffset = CacheOffset(cacheIdx, 0, channelStart);
     int64_t xHistoryOffset = static_cast<int64_t>(historyStartTok) * dim + channelStart;
 
     for (int32_t i = 0; i < ringStart; ++i) {
@@ -160,7 +159,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::InitRingSeqSplit(int32_t cacheIdx, b
             hasGmHistoryCopy = true;
         } else if (hasInit) {
             const int32_t statePos = srcTok - seqStart + historyCount;
-            const int64_t stateOffset = stateBaseOffset + static_cast<int64_t>(statePos) * dim;
+            const int64_t stateOffset = stateBaseOffset + static_cast<int64_t>(statePos) * cacheStride_;
             if (tilingData_->hasInitStateWorkspace != 0) {
                 DataCopy(histSlot, initStateWorkspaceGm_[stateOffset], baseDim);
             } else {
@@ -215,6 +214,9 @@ CAUSAL_CONV1D_CLASS::MaybeWriteBackSeqSplitTailChunk(int32_t chunkStart, int32_t
                                                      int32_t seqLen, int32_t cacheIdx, int32_t channelStart,
                                                      int32_t baseDim, int32_t dim)
 {
+    if (cacheIdx < 0) {
+        return;
+    }
     if (chunkStart + chunkLen != seqStart + seqLen) {
         return;
     }
@@ -315,16 +317,24 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessVarlenTokenTiled()
             continue;
         }
 
-        int32_t cacheIdx = 0;
-        if (!ResolveSeqCacheIndex(seq, hasCacheIndices, cacheIdx)) {
+        int32_t cacheReadIdx = 0;
+        int32_t cacheWriteIdx = 0;
+        if (!ResolveSeqCacheIndex(seq, hasCacheIndices, cacheReadIdx, false)) {
             cursor = tileEnd;
             ++seq;
             continue;
         }
-
-        const bool hasInit = ResolveSeqHasInit(seq, hasInitialStateMode);
-        ProcessFnChunk(cacheIdx, cacheIdx, hasInit, seqStart, curSeqLen, cursor, tileLen, blockTask.channelStart,
-                       blockTask.baseDimSize, dim);
+        if (!ResolveSeqCacheIndex(seq, hasCacheIndices, cacheWriteIdx, true)) {
+            cursor = tileEnd;
+            ++seq;
+            continue;
+        }
+        bool hasInit = ResolveSeqHasInit(seq, hasInitialStateMode);
+        if (fusedGdn_ && cacheReadIdx < 0) {
+            hasInit = false;
+        }
+        ProcessFnChunk(cacheReadIdx, cacheWriteIdx, hasInit, seqStart, curSeqLen, cursor, tileLen,
+                       blockTask.channelStart, blockTask.baseDimSize, dim);
 
         cursor = tileEnd;
         ++seq;
