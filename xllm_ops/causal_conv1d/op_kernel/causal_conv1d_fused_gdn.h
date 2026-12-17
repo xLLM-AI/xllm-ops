@@ -56,7 +56,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::SetFusedGdn(
     GM_ADDR qOut, GM_ADDR kOut, GM_ADDR vOut, GM_ADDR gOut, GM_ADDR betaOut,
     GM_ADDR a, GM_ADDR b, GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR cacheOut,
     int64_t keyDim, int64_t valueDim, int64_t numHeads, int64_t cacheStride,
-    int64_t cacheColOffset, bool computeGate)
+    int64_t cacheColOffset, bool computeGate, GM_ADDR workspace)
 {
     this->fusedGdn_ = true;
     this->fusedComputeGate_ = computeGate;
@@ -81,6 +81,20 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::SetFusedGdn(
     this->fusedALogGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(aLog));
     this->fusedDtBiasGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(dtBias));
     this->convStatesOutGm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(cacheOut));
+
+    // Target cache layout: the shared FN snapshot uses [slots, hist, cacheStride]
+    // with cacheColOffset, not the packed [slots, hist, dim] layout.
+    if (this->tilingData_->hasInitStateWorkspace != 0 && workspace != nullptr) {
+        const uint64_t syncElems =
+            static_cast<uint64_t>(GetBlockNum()) * INIT_STATE_SYNCALL_NEED_SIZE;
+        const uint64_t syncBytes = syncElems * sizeof(int32_t);
+        const uint64_t workspaceElems = static_cast<uint64_t>(this->tilingData_->numCacheLines) *
+                                        this->tilingData_->stateLen * cacheStride;
+        this->initStateSyncGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(workspace), syncElems);
+        auto* workspaceBytes = reinterpret_cast<__gm__ uint8_t*>(workspace);
+        this->initStateWorkspaceGm_.SetGlobalBuffer(
+            reinterpret_cast<__gm__ T*>(workspaceBytes + syncBytes), workspaceElems);
+    }
 
     this->pipe.InitBuffer(this->fusedGateInBuf,
                           static_cast<uint32_t>(4 * FusedGdnDetail::kMaxHv * sizeof(T)));

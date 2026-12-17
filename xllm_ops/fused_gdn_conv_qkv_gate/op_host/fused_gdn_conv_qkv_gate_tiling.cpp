@@ -72,6 +72,7 @@ static ge::graphStatus FusedGdnConvQkvGateTilingFunc(gert::TilingContext* contex
     }
 
     FusedGdnConvQkvGateTilingData data{};
+    int64_t workspaceSize = 0;
     data.dim = convDim;
     data.kernelSize = kernelSize;
     data.hist = kernelSize - 1;
@@ -164,6 +165,9 @@ static ge::graphStatus FusedGdnConvQkvGateTilingFunc(gert::TilingContext* contex
                                          ? CAUSAL_CONV1D_TPL_FN_PLAN_CUTBS
                                          : CAUSAL_CONV1D_TPL_FN_PLAN_CUTBSD;
                     data.mode = 1;
+                    ct.hasInitStateWorkspace = 1;
+                    workspaceSize = causal_conv1d_host::ASCENDC_RESERVED_WORKSPACE_SIZE +
+                                    numCacheSlots * cacheHist * cacheStride * static_cast<int64_t>(2);
                 }
             }
         }
@@ -182,7 +186,12 @@ static ge::graphStatus FusedGdnConvQkvGateTilingFunc(gert::TilingContext* contex
     raw->SetDataSize(sizeof(FusedGdnConvQkvGateTilingData));
     memcpy(raw->GetData(), &data, sizeof(FusedGdnConvQkvGateTilingData));
     context->SetBlockDim(data.blockDim);
-    context->GetWorkspaceSizes(1)[0] = 0;
+    if (data.mode == 1 && data.optRunMode == CAUSAL_CONV1D_TPL_RUN_MODE_FN) {
+        if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
+            return ge::GRAPH_FAILED;
+        }
+    }
+    context->GetWorkspaceSizes(1)[0] = static_cast<size_t>(workspaceSize);
     return ge::GRAPH_SUCCESS;
 }
 

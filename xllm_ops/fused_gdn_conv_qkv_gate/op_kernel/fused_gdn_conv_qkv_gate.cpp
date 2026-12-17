@@ -110,13 +110,13 @@ __aicore__ inline void RunGeneric(
 
     TPipe pipe;
     TBuf<QuePosition::VECCALC> inBuf;
-    TBuf<QuePosition::VECCALC> outBuf;
+    TBuf<QuePosition::VECCALC> stageBuf;
     TBuf<QuePosition::VECCALC> calcBuf;
     const int64_t inSize = (3 * baseDim + 4 * MAX_HV) * sizeof(T);
-    const int64_t outSize = (baseDim + 2 * MAX_HV) * sizeof(T);
+    const int64_t stageSize = baseDim * sizeof(T);
     const int64_t calcSize = (2 * kernelSize * baseDim + 3 * baseDim + 12 * MAX_HV) * sizeof(float);
     pipe.InitBuffer(inBuf, inSize);
-    pipe.InitBuffer(outBuf, outSize);
+    pipe.InitBuffer(stageBuf, stageSize);
     pipe.InitBuffer(calcBuf, calcSize);
 
     LocalTensor<T> inT = inBuf.Get<T>();
@@ -127,15 +127,14 @@ __aicore__ inline void RunGeneric(
     LocalTensor<T> bT = inT[3 * baseDim + MAX_HV];
     LocalTensor<T> gT = inT[3 * baseDim + 2 * MAX_HV];
     LocalTensor<T> betaT = inT[3 * baseDim + 3 * MAX_HV];
-    LocalTensor<T> outT = outBuf.Get<T>()[0];
+    LocalTensor<T> stageT = stageBuf.Get<T>();
 
     LocalTensor<float> calcF = calcBuf.Get<float>();
     LocalTensor<float> weightF = calcF[0];
     LocalTensor<float> ringF = calcF[kernelSize * baseDim];
     LocalTensor<float> accF = calcF[2 * kernelSize * baseDim];
     LocalTensor<float> outF = calcF[2 * kernelSize * baseDim + baseDim];
-    LocalTensor<float> tmpF = calcF[2 * kernelSize * baseDim + 2 * baseDim];
-    LocalTensor<float> aF = calcF[2 * kernelSize * baseDim + 3 * baseDim];
+    LocalTensor<float> aF = calcF[2 * kernelSize * baseDim + 2 * baseDim];
     LocalTensor<float> bF = aF[MAX_HV];
     LocalTensor<float> aLogF = aF[2 * MAX_HV];
     LocalTensor<float> dtBiasF = aF[3 * MAX_HV];
@@ -152,7 +151,8 @@ __aicore__ inline void RunGeneric(
         const int64_t baseIdx = task % baseDimCnt;
         const int64_t seqStart = static_cast<int64_t>(cuGm.GetValue(seq));
         const int64_t seqEnd = static_cast<int64_t>(cuGm.GetValue(seq + 1));
-        if (seqEnd <= seqStart) {
+        const int64_t seqLen = seqEnd - seqStart;
+        if (seqLen <= 0) {
             continue;
         }
         const int64_t channelStart = baseIdx * baseDim;
@@ -164,159 +164,163 @@ __aicore__ inline void RunGeneric(
         const int64_t writeIdx = static_cast<int64_t>(writeGm.GetValue(seq));
         const bool hasInit = initGm.GetValue(seq) != 0;
 
-        // weights: [K, dim]
-        for (int64_t k = 0; k < kernelSize; ++k) {
-            GmToUb(weightT, weightGm, k * dim + channelStart, curBaseDim);
-            PipeBarrier<PIPE_ALL>();
-            ToFloat(weightF[k * baseDim], weightT, curBaseDim);
-            PipeBarrier<PIPE_ALL>();
-        }
+        const int64_t segStart[3] = {0, keyDim, 2 * keyDim};
+        const int64_t segEnd[3] = {keyDim, 2 * keyDim, 2 * keyDim + valueDim};
+        const int64_t segDim[3] = {keyDim, keyDim, valueDim};
 
-        // prefix into ring rows [0, hist)
-        for (int64_t row = 0; row < hist; ++row) {
-            if (hasInit && readIdx >= 0) {
-                const int64_t cacheOffset = readIdx * cacheHist * cacheStride + row * cacheStride +
-                                            cacheColOffset + channelStart;
-                GmToUb(cacheT, cacheGm, cacheOffset, curBaseDim);
-                PipeBarrier<PIPE_ALL>();
-                ToFloat(ringF[row * baseDim], cacheT, curBaseDim);
-                PipeBarrier<PIPE_ALL>();
-            } else {
-                Duplicate(ringF[row * baseDim], 0.0f, curBaseDim);
-                PipeBarrier<PIPE_ALL>();
+        // Process Q/K/V channel segments independently. This keeps every UB source/dest
+        // 32B aligned even when key_dim/value_dim are not 8/16-element aligned, and the
+        // per-segment ring advance copies the rounded tail instead of dropping channels.
+        for (int64_t s = 0; s < 3; ++s) {
+            const int64_t lo = (segStart[s] > channelStart) ? segStart[s] : channelStart;
+            const int64_t hi = (segEnd[s] < channelStart + curBaseDim) ? segEnd[s] :
+                                                                        (channelStart + curBaseDim);
+            if (hi <= lo) {
+                continue;
             }
-        }
+            const int64_t len = hi - lo;
 
-        if (channelStart == 0) {
-            GmToUb(aLogF, aLogGm, 0, numValueHeads);
-            GmToUb(dtBiasF, dtBiasGm, 0, numValueHeads);
-            PipeBarrier<PIPE_ALL>();
-        }
-
-        const int64_t seqLen = seqEnd - seqStart;
-        for (int64_t t = 0; t < seqLen; ++t) {
-            const int64_t token = seqStart + t;
-            // current token into ring row K-1
-            GmToUb(qkvT, qkvGm, token * dim + channelStart, curBaseDim);
-            PipeBarrier<PIPE_ALL>();
-            ToFloat(ringF[(kernelSize - 1) * baseDim], qkvT, curBaseDim);
-            PipeBarrier<PIPE_ALL>();
-
-            Duplicate(accF, 0.0f, curBaseDim);
-            PipeBarrier<PIPE_ALL>();
+            // weights: [K, dim], segment-local aligned rows
             for (int64_t k = 0; k < kernelSize; ++k) {
-                MulAddDst(accF, ringF[k * baseDim], weightF[k * baseDim], curBaseDim);
+                GmToUb(weightT, weightGm, k * dim + lo, len);
+                PipeBarrier<PIPE_ALL>();
+                ToFloat(weightF[k * baseDim], weightT, len);
+                PipeBarrier<PIPE_ALL>();
             }
-            PipeBarrier<PIPE_ALL>();
-            Silu(outF, accF, curBaseDim);
-            PipeBarrier<PIPE_ALL>();
 
-            FromFloat(outT, outF, curBaseDim);
-            PipeBarrier<PIPE_ALL>();
-
-            // q/k/v split
-            const int64_t segStart[3] = {0, keyDim, 2 * keyDim};
-            const int64_t segEnd[3] = {keyDim, 2 * keyDim, 2 * keyDim + valueDim};
-            const int64_t segDim[3] = {keyDim, keyDim, valueDim};
-            for (int64_t s = 0; s < 3; ++s) {
-                const int64_t lo = (segStart[s] > channelStart) ? segStart[s] : channelStart;
-                const int64_t hi = (segEnd[s] < channelStart + curBaseDim) ? segEnd[s] :
-                                                                              (channelStart + curBaseDim);
-                if (hi <= lo) {
-                    continue;
+            // prefix into ring rows [0, hist)
+            for (int64_t row = 0; row < hist; ++row) {
+                if (hasInit && readIdx >= 0) {
+                    const int64_t cacheOffset = readIdx * cacheHist * cacheStride + row * cacheStride +
+                                                cacheColOffset + lo;
+                    GmToUb(cacheT, cacheGm, cacheOffset, len);
+                    PipeBarrier<PIPE_ALL>();
+                    ToFloat(ringF[row * baseDim], cacheT, len);
+                    PipeBarrier<PIPE_ALL>();
+                } else {
+                    Duplicate(ringF[row * baseDim], 0.0f, len);
+                    PipeBarrier<PIPE_ALL>();
                 }
-                const int64_t localOff = lo - channelStart;
-                const int64_t len = hi - lo;
+            }
+
+            for (int64_t t = 0; t < seqLen; ++t) {
+                const int64_t token = seqStart + t;
+                GmToUb(qkvT, qkvGm, token * dim + lo, len);
+                PipeBarrier<PIPE_ALL>();
+                ToFloat(ringF[(kernelSize - 1) * baseDim], qkvT, len);
+                PipeBarrier<PIPE_ALL>();
+
+                Duplicate(accF, 0.0f, len);
+                PipeBarrier<PIPE_ALL>();
+                for (int64_t k = 0; k < kernelSize; ++k) {
+                    MulAddDst(accF, ringF[k * baseDim], weightF[k * baseDim], len);
+                }
+                PipeBarrier<PIPE_ALL>();
+                Silu(outF, accF, len);
+                PipeBarrier<PIPE_ALL>();
+                FromFloat(stageT, outF, len);
+                PipeBarrier<PIPE_ALL>();
+
                 const int64_t outOffset = token * segDim[s] + (lo - segStart[s]);
                 if (s == 0) {
-                    UbToGm(qOutGm, outT[localOff], outOffset, len);
+                    UbToGm(qOutGm, stageT, outOffset, len);
                 } else if (s == 1) {
-                    UbToGm(kOutGm, outT[localOff], outOffset, len);
+                    UbToGm(kOutGm, stageT, outOffset, len);
                 } else {
-                    UbToGm(vOutGm, outT[localOff], outOffset, len);
+                    UbToGm(vOutGm, stageT, outOffset, len);
                 }
                 PipeBarrier<PIPE_ALL>();
-            }
 
-            if (channelStart == 0) {
-                if (computeGate != 0) {
-                    GmToUb(aT, aGm, token * numValueHeads, numValueHeads);
-                    GmToUb(bT, bGm, token * numValueHeads, numValueHeads);
-                    PipeBarrier<PIPE_ALL>();
-                    ToFloat(aF, aT, numValueHeads);
-                    ToFloat(bF, bT, numValueHeads);
-                    PipeBarrier<PIPE_ALL>();
-                    Add(aF, aF, dtBiasF, numValueHeads);
-                    PipeBarrier<PIPE_ALL>();
-                    Abs(tmp1F, aF, numValueHeads);
-                    PipeBarrier<PIPE_ALL>();
-                    Muls(tmp1F, tmp1F, -1.0f, numValueHeads);
-                    PipeBarrier<PIPE_ALL>();
-                    Exp(tmp1F, tmp1F, numValueHeads);
-                    PipeBarrier<PIPE_ALL>();
-                    Adds(tmp1F, tmp1F, 1.0f, numValueHeads);
-                    PipeBarrier<PIPE_ALL>();
-                    Ln(tmp1F, tmp1F, numValueHeads);
-                    PipeBarrier<PIPE_ALL>();
-                    Maxs(tmp2F, aF, 0.0f, numValueHeads);
-                    PipeBarrier<PIPE_ALL>();
-                    Add(tmp1F, tmp1F, tmp2F, numValueHeads);
-                    PipeBarrier<PIPE_ALL>();
-                    Exp(tmp2F, aLogF, numValueHeads);
-                    PipeBarrier<PIPE_ALL>();
-                    Muls(tmp2F, tmp2F, -1.0f, numValueHeads);
-                    PipeBarrier<PIPE_ALL>();
-                    Mul(gF, tmp2F, tmp1F, numValueHeads);
-                    PipeBarrier<PIPE_ALL>();
-                    Sigmoid(betaF, bF, numValueHeads);
-                    PipeBarrier<PIPE_ALL>();
-                } else {
-                    Duplicate(gF, 0.0f, numValueHeads);
-                    Duplicate(betaF, 0.0f, numValueHeads);
+                const int64_t ringCopyDim = (len + 7) & ~static_cast<int64_t>(7);
+                for (int64_t i = 0; i + 1 < kernelSize; ++i) {
+                    DataCopy(ringF[i * baseDim], ringF[(i + 1) * baseDim], ringCopyDim);
                     PipeBarrier<PIPE_ALL>();
                 }
-                FromFloat(gT, gF, numValueHeads);
-                FromFloat(betaT, betaF, numValueHeads);
-                PipeBarrier<PIPE_ALL>();
-                UbToGm(gOutGm, gT, token * numValueHeads, numValueHeads);
-                UbToGm(betaOutGm, betaT, token * numValueHeads, numValueHeads);
-                PipeBarrier<PIPE_ALL>();
             }
 
-            // shift ring left for next token
-            for (int64_t i = 0; i + 1 < kernelSize; ++i) {
-                DataCopy(ringF[i * baseDim], ringF[(i + 1) * baseDim], curBaseDim);
-                PipeBarrier<PIPE_ALL>();
+            // cache write: last hist tokens are ring rows [0, hist), tail rows zeroed
+            if (writeIdx >= 0) {
+                for (int64_t row = 0; row < hist; ++row) {
+                    FromFloat(stageT, ringF[row * baseDim], len);
+                    PipeBarrier<PIPE_ALL>();
+                    const int64_t cacheOffset = writeIdx * cacheHist * cacheStride + row * cacheStride +
+                                                cacheColOffset + lo;
+                    UbToGm(cacheOutGm, stageT, cacheOffset, len);
+                    PipeBarrier<PIPE_ALL>();
+                }
+                for (int64_t row = hist; row < cacheHist; ++row) {
+                    Duplicate(stageT, static_cast<T>(0), len);
+                    PipeBarrier<PIPE_ALL>();
+                    const int64_t cacheOffset = writeIdx * cacheHist * cacheStride + row * cacheStride +
+                                                cacheColOffset + lo;
+                    UbToGm(cacheOutGm, stageT, cacheOffset, len);
+                    PipeBarrier<PIPE_ALL>();
+                }
             }
         }
 
-        // cache write: last hist tokens are ring rows [1, kernelSize)
-        if (writeIdx >= 0) {
-            for (int64_t row = 0; row < hist; ++row) {
-                FromFloat(cacheT, ringF[row * baseDim], curBaseDim);
+        // gate: chunk by MAX_HV so num_value_heads is not limited to 64 in the generic path.
+        if (channelStart == 0) {
+            for (int64_t h0 = 0; h0 < numValueHeads; h0 += MAX_HV) {
+                const int64_t chunk = (numValueHeads - h0 < MAX_HV) ? (numValueHeads - h0) : MAX_HV;
+                GmToUb(aLogF, aLogGm, h0, chunk);
+                GmToUb(dtBiasF, dtBiasGm, h0, chunk);
                 PipeBarrier<PIPE_ALL>();
-                const int64_t cacheOffset = writeIdx * cacheHist * cacheStride + row * cacheStride +
-                                            cacheColOffset + channelStart;
-                UbToGm(cacheOutGm, cacheT, cacheOffset, curBaseDim);
-                PipeBarrier<PIPE_ALL>();
-            }
-            for (int64_t row = hist; row < cacheHist; ++row) {
-                Duplicate(cacheT, static_cast<T>(0), curBaseDim);
-                PipeBarrier<PIPE_ALL>();
-                const int64_t cacheOffset = writeIdx * cacheHist * cacheStride + row * cacheStride +
-                                            cacheColOffset + channelStart;
-                UbToGm(cacheOutGm, cacheT, cacheOffset, curBaseDim);
-                PipeBarrier<PIPE_ALL>();
+                for (int64_t t = 0; t < seqLen; ++t) {
+                    const int64_t token = seqStart + t;
+                    if (computeGate != 0) {
+                        GmToUb(aT, aGm, token * numValueHeads + h0, chunk);
+                        GmToUb(bT, bGm, token * numValueHeads + h0, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        ToFloat(aF, aT, chunk);
+                        ToFloat(bF, bT, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Add(aF, aF, dtBiasF, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Abs(tmp1F, aF, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Muls(tmp1F, tmp1F, -1.0f, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Exp(tmp1F, tmp1F, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Adds(tmp1F, tmp1F, 1.0f, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Ln(tmp1F, tmp1F, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Maxs(tmp2F, aF, 0.0f, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Add(tmp1F, tmp1F, tmp2F, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Exp(tmp2F, aLogF, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Muls(tmp2F, tmp2F, -1.0f, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Mul(gF, tmp2F, tmp1F, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Sigmoid(betaF, bF, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                    } else {
+                        Duplicate(gF, 0.0f, chunk);
+                        Duplicate(betaF, 0.0f, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                    }
+                    FromFloat(gT, gF, chunk);
+                    FromFloat(betaT, betaF, chunk);
+                    PipeBarrier<PIPE_ALL>();
+                    UbToGm(gOutGm, gT, token * numValueHeads + h0, chunk);
+                    UbToGm(betaOutGm, betaT, token * numValueHeads + h0, chunk);
+                    PipeBarrier<PIPE_ALL>();
+                }
             }
         }
     }
 }
 
-#define FUSED_GDN_SET_OP(op)                                                                          \
+#define FUSED_GDN_SET_OP(op, workspace)                                                                \
     (op).SetFusedGdn(cu_seqlens, conv_read_indices, conv_write_indices, initial_state, q_out, k_out,   \
                      v_out, g_out, beta_out, a, b, a_log, dt_bias, conv_cache_out, td->keyDim,          \
                      td->valueDim, td->numValueHeads, td->cacheStride, td->cacheColOffset,              \
-                     td->computeGate != 0)
+                     td->computeGate != 0, workspace)
 
 template <typename T>
 __aicore__ inline void RunOptimized(
@@ -324,28 +328,28 @@ __aicore__ inline void RunOptimized(
     GM_ADDR conv_read_indices, GM_ADDR conv_write_indices, GM_ADDR initial_state,
     GM_ADDR a, GM_ADDR b, GM_ADDR a_log, GM_ADDR dt_bias,
     GM_ADDR q_out, GM_ADDR k_out, GM_ADDR v_out, GM_ADDR g_out, GM_ADDR beta_out,
-    GM_ADDR conv_cache_out, const FusedGdnConvQkvGateTilingData* td)
+    GM_ADDR conv_cache_out, GM_ADDR workspace, const FusedGdnConvQkvGateTilingData* td)
 {
     const CausalConv1dTilingData* causal = &td->causal;
     if (td->optRunMode == CAUSAL_CONV1D_TPL_RUN_MODE_UPDATE) {
         NsCausalConv1d::CausalConv1dUpdate<T> op;
         op.Init(qkv, conv_weight, conv_weight, conv_cache, cu_seqlens, conv_read_indices, initial_state,
-                conv_read_indices, q_out, nullptr, causal);
-        FUSED_GDN_SET_OP(op);
+                conv_read_indices, q_out, workspace, causal);
+        FUSED_GDN_SET_OP(op, workspace);
         op.Process();
     } else if (td->optFnPlan == CAUSAL_CONV1D_TPL_FN_PLAN_CUTBSD) {
         NsCausalConv1d::CausalConv1dFn<T, CAUSAL_CONV1D_TPL_WIDTH_4,
                                       CAUSAL_CONV1D_TPL_FN_PLAN_CUTBSD> op;
         op.Init(qkv, conv_weight, conv_weight, conv_cache, cu_seqlens, conv_read_indices, initial_state,
-                conv_read_indices, q_out, nullptr, causal);
-        FUSED_GDN_SET_OP(op);
+                conv_read_indices, q_out, workspace, causal);
+        FUSED_GDN_SET_OP(op, workspace);
         op.Process();
     } else {
         NsCausalConv1d::CausalConv1dFn<T, CAUSAL_CONV1D_TPL_WIDTH_4,
                                       CAUSAL_CONV1D_TPL_FN_PLAN_CUTBS> op;
         op.Init(qkv, conv_weight, conv_weight, conv_cache, cu_seqlens, conv_read_indices, initial_state,
-                conv_read_indices, q_out, nullptr, causal);
-        FUSED_GDN_SET_OP(op);
+                conv_read_indices, q_out, workspace, causal);
+        FUSED_GDN_SET_OP(op, workspace);
         op.Process();
     }
 }
@@ -364,12 +368,11 @@ __global__ __aicore__ void fused_gdn_conv_qkv_gate(
     REGISTER_TILING_DEFAULT(FusedGdnConvQkvGateTilingData);
     GET_TILING_DATA(tilingData, tiling);
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIV_1_0);
-    (void)workspace;
     if (tilingData.mode == 1) {
         if constexpr (!IsSameType<DTYPE_QKV, float>::value) {
             RunOptimized<DTYPE_QKV>(qkv, conv_weight, conv_cache, cu_seqlens, conv_read_indices, conv_write_indices,
                                     initial_state, a, b, a_log, dt_bias, q_out, k_out, v_out, g_out, beta_out,
-                                    conv_cache_out, &tilingData);
+                                    conv_cache_out, workspace, &tilingData);
             return;
         }
     }

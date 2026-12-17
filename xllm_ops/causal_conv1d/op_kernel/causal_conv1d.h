@@ -124,7 +124,7 @@ public:
         GM_ADDR qOut, GM_ADDR kOut, GM_ADDR vOut, GM_ADDR gOut, GM_ADDR betaOut,
         GM_ADDR a, GM_ADDR b, GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR cacheOut,
         int64_t keyDim, int64_t valueDim, int64_t numHeads, int64_t cacheStride,
-        int64_t cacheColOffset, bool computeGate);
+        int64_t cacheColOffset, bool computeGate, GM_ADDR workspace);
 
 protected:
     static constexpr bool kIsUpdateMode = (runModeKey == CAUSAL_CONV1D_TPL_RUN_MODE_UPDATE);
@@ -233,6 +233,7 @@ protected:
     AscendC::GlobalTensor<T> initStateWorkspaceGm_;
 
     bool fusedGdn_{false};
+    bool useInitStateSnapshot_{false};
     bool fusedGateParamsLoaded_{false};
     bool fusedComputeGate_{false};
     int64_t cacheStride_{0};
@@ -264,6 +265,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ResetRuntimeState(const CausalConv1d
 {
     tilingData_ = tilingData;
     fusedGdn_ = false;
+    useInitStateSnapshot_ = (tilingData != nullptr) ? (tilingData->hasInitStateWorkspace != 0) : false;
     fusedGateParamsLoaded_ = false;
     fusedComputeGate_ = false;
     cacheStride_ = (tilingData != nullptr) ? tilingData->dim : 0;

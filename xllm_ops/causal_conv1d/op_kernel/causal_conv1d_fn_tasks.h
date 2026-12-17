@@ -160,7 +160,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::InitRingSeqSplit(int32_t cacheIdx, b
         } else if (hasInit) {
             const int32_t statePos = srcTok - seqStart + historyCount;
             const int64_t stateOffset = stateBaseOffset + static_cast<int64_t>(statePos) * cacheStride_;
-            if (tilingData_->hasInitStateWorkspace != 0) {
+            if (useInitStateSnapshot_) {
                 DataCopy(histSlot, initStateWorkspaceGm_[stateOffset], baseDim);
             } else {
                 DataCopy(histSlot, convStatesGm[stateOffset], baseDim);
@@ -232,14 +232,15 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::PrefetchInitStatesToWorkspace(int32_
         return;
     }
 
-    const int32_t dim = tilingData_->dim;
     const int32_t stateLen = tilingData_->stateLen;
     const int32_t numCacheLines = tilingData_->numCacheLines;
     LocalTensor<T> tmpBuf = inBuf.Get<T>()[0 * MAX_BLOCK_DIM];
 
     const int64_t totalRows = static_cast<int64_t>(numCacheLines) * stateLen;
     for (int64_t row = 0; row < totalRows; ++row) {
-        const int64_t rowOffset = row * dim + channelStart;
+        const int32_t slot = static_cast<int32_t>(row / stateLen);
+        const int32_t statePos = static_cast<int32_t>(row % stateLen);
+        const int64_t rowOffset = CacheOffset(slot, statePos, channelStart);
         DataCopy(tmpBuf, convStatesGm[rowOffset], baseDimSize);
         SetFlag<HardEvent::MTE2_MTE3>(initSnapshotMte2ToMte3Event_);
         WaitFlag<HardEvent::MTE2_MTE3>(initSnapshotMte2ToMte3Event_);
@@ -273,7 +274,23 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessVarlenTokenTiled()
                                                              static_cast<int32_t>(tilingData_->packedVDim))
                                : ResolveFnDirectBlockTask(blockIdx, tokenBlockCnt, tokenBlockSize, cuSeqlen,
                                                           baseDimCnt, baseDim, dim);
-    if (tilingData_->hasInitStateWorkspace != 0) {
+    bool needInitStateSnapshot = true;
+    if (fusedGdn_) {
+        needInitStateSnapshot = false;
+        for (int32_t s = 0; s < batch; ++s) {
+            if (targetInitialStateGm_.GetValue(s) == 0) {
+                continue;
+            }
+            const int32_t readIdx = targetReadIndicesGm_.GetValue(s);
+            const int32_t writeIdx = targetWriteIndicesGm_.GetValue(s);
+            if (readIdx >= 0 && writeIdx >= 0 && readIdx == writeIdx) {
+                needInitStateSnapshot = true;
+                break;
+            }
+        }
+    }
+    useInitStateSnapshot_ = needInitStateSnapshot;
+    if (tilingData_->hasInitStateWorkspace != 0 && needInitStateSnapshot) {
         if (IsFnInitStateSnapshotOwnerBlock(blockTask)) {
             PrefetchInitStatesToWorkspace(blockTask.channelStart, blockTask.baseDimSize);
         }
