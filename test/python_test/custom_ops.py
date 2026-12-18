@@ -331,6 +331,13 @@ def split_qkv_norm_rope_npu(qkv, q_gamma, k_gamma, cos, sin, num_q_heads,
         gqa_expand, layout_bnsd, kv_interleaved, rope_dim)
 
 
+# qkv_part_rmsnorm_rope: per-part QKV projection + post-processing.
+# x [1,rows,6144] bf16, weight [nCols,6144] bf16, gamma [128] bf16,
+# rope [rows,128] fp32 (0:64=cos, 64:128=sin), part 0=Q 1=K 2=V 3=gate.
+def qkv_part_rmsnorm_rope_npu(x, weight, gamma, rope, part):
+    return custom_ops_lib.qkv_part_rmsnorm_rope(x, weight, gamma, rope, part)
+
+
 def hc_pre_va_npu(
     hidden: torch.Tensor,
     hc_fn: torch.Tensor,

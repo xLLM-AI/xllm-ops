@@ -182,6 +182,7 @@ elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
         "ecr_expert_selection_threshold"
         "ecr_token_routing_statistics"
         "sigmoid_mul"
+        "qkv_part_rmsnorm_rope"
         "xllm_chunk_kda_fwd_prepare"
         "pre_process_fwd_kernel_merged"
         "merge_fwd_bwd_kernel"
@@ -286,6 +287,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "laser_attention"
         "ring_attention_merge"
         "qkv_projection_rmsnorm_rope_gate"
+        "qkv_part_rmsnorm_rope"
         "layer_norm_fwd"
         "ecr_routing_normalize_compact"
         "ecr_expert_selection_threshold"
@@ -387,6 +389,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "merge_fwd_bwd_kernel"
         "cross_attention"
         "split_qkv_norm_rope"
+        "qkv_part_rmsnorm_rope"
     )
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend950"
