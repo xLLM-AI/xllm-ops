@@ -6,9 +6,9 @@ metadata. **Experts** runs the unchanged expert and combine kernel.
 Router, Scores and Slots remain available for split-path comparisons.
 
 As in `mc2`, each operator has its own `op_host` and `op_kernel`.
-The OPP build discovers
-`mega_moe_ec/*/op_host/CMakeLists.txt` through `op_add_subdirectory`.
-Directory-based builds use the category and per-operator CMake files.
+The OPP build discovers `mega_moe_ec/op_host/CMakeLists.txt`. This entry
+delegates to the same category CMake file as directory-based builds.
+Only the selected child operators are included in the package.
 Each host entry registers a public ACLNN operator and its kernel options.
 
 ## Build and install

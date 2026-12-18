@@ -123,6 +123,12 @@ if (BUILD_OPEN_PROJECT)
 
         include(../cmake/third_party/makeself-fetch.cmake)
         include(../cmake/opbuild.cmake)
+        # The package scanner filters top-level op_host entries by directory name.
+        # Include the EC group for a named child, keeping the original selection.
+        if(NOT ENABLE_EXPERIMENTAL AND "ascend910_93" IN_LIST ASCEND_COMPUTE_UNIT
+           AND "${ASCEND_OP_NAME}" MATCHES "(^|;)mega_moe_ec_")
+            list(APPEND ASCEND_OP_NAME mega_moe_ec)
+        endif()
         include(../cmake/custom_build.cmake)
         message(STATUS "End building custom package.")
         if (ENABLE_OPS_HOST)
