@@ -9,12 +9,12 @@ PyTorch 2.9 and torch_npu 2.9. Source the CANN environment and activate the
 matching Python environment before configuring.
 
 ```bash
-cmake -S experimental/xvae_a3 -B build/xvae_a3 -DCMAKE_BUILD_TYPE=Release \
+cmake -S xllm_ops/xvae_a3 -B build/xllm_ops/xvae_a3 -DCMAKE_BUILD_TYPE=Release \
     -DPython3_EXECUTABLE="$(command -v python)"
-cmake --build build/xvae_a3 -j 6
-cmake --install build/xvae_a3 --prefix "$PWD/build/xvae_modules"
+cmake --build build/xllm_ops/xvae_a3 -j 6
+cmake --install build/xllm_ops/xvae_a3 --prefix "$PWD/build/xvae_modules"
 export PYTHONPATH="$PWD/build/xvae_modules:${PYTHONPATH:-}"
-python -m pytest -q experimental/xvae_a3/test_xvae_a3.py
+python -m pytest -q test/python_test/test_xvae_a3.py
 ```
 
 Keep the Python extension and the device library in the same directory.
