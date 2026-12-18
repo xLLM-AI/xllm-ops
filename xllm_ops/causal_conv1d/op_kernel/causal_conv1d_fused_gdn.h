@@ -166,6 +166,14 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteFusedGdnOutput(const LocalTenso
     FusedGdnDetail::ToFloat(bF, bT, numHeads);
     PipeBarrier<PIPE_V>();
 
+    // g = -exp(a_log) * (max(x, 0) + log1p(exp(-|x|))), x = a + dt_bias.
+    // Native Ln(1 + t) loses every mantissa bit once 1 + t rounds to 1 (t < 1e-7),
+    // which zeroes the extreme negative tail (e.g. a=-20, dt_bias=0, a_log=20).
+    // Blend to the asymptotic log1p(t) ~= t with weight exp(-1e5*t): the weight is
+    // negligible for t >= 1e-4 where Ln(1 + t) is accurate, and keeps log1p below
+    // 0.6% relative error down to t -> 0 (bf16/fp16/fp32 tolerances are 10%/5%/1%).
+    Sigmoid(betaF, bF, numHeads);
+    PipeBarrier<PIPE_V>();
     Add(aF, aF, dtBiasF, numHeads);
     PipeBarrier<PIPE_V>();
     Abs(tmp1F, aF, numHeads);
@@ -174,21 +182,29 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteFusedGdnOutput(const LocalTenso
     PipeBarrier<PIPE_V>();
     Exp(tmp1F, tmp1F, numHeads);
     PipeBarrier<PIPE_V>();
-    Adds(tmp1F, tmp1F, 1.0f, numHeads);
+    Adds(tmp2F, tmp1F, 1.0f, numHeads);
     PipeBarrier<PIPE_V>();
-    Ln(tmp1F, tmp1F, numHeads);
+    Ln(tmp2F, tmp2F, numHeads);
     PipeBarrier<PIPE_V>();
-    Maxs(tmp2F, aF, 0.0f, numHeads);
+    Maxs(gF, aF, 0.0f, numHeads);
     PipeBarrier<PIPE_V>();
-    Add(tmp1F, tmp1F, tmp2F, numHeads);
+    Exp(bF, aLogF, numHeads);
     PipeBarrier<PIPE_V>();
-    Exp(tmp2F, aLogF, numHeads);
+    Sub(aF, tmp1F, tmp2F, numHeads);
     PipeBarrier<PIPE_V>();
-    Muls(tmp2F, tmp2F, -1.0f, numHeads);
+    Muls(tmp1F, tmp1F, -1.0e5f, numHeads);
     PipeBarrier<PIPE_V>();
-    Mul(gF, tmp2F, tmp1F, numHeads);
+    Exp(tmp1F, tmp1F, numHeads);
     PipeBarrier<PIPE_V>();
-    Sigmoid(betaF, bF, numHeads);
+    Mul(aF, aF, tmp1F, numHeads);
+    PipeBarrier<PIPE_V>();
+    Add(aF, aF, tmp2F, numHeads);
+    PipeBarrier<PIPE_V>();
+    Add(aF, aF, gF, numHeads);
+    PipeBarrier<PIPE_V>();
+    Muls(bF, bF, -1.0f, numHeads);
+    PipeBarrier<PIPE_V>();
+    Mul(gF, bF, aF, numHeads);
     PipeBarrier<PIPE_V>();
 
     FusedGdnDetail::FromFloat(gT, gF, numHeads);

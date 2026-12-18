@@ -7,7 +7,7 @@
 - `generate_data.py`：生成 66 条精度输入及 16 条固定性能输入
 - `golden.py`：参考实现（float64 参考，按目标 dtype 舍入）
 
-完整自验包（含 `inputs/`、`golden/`、`perf/`、`facts.json` 和完整 `readme.md`，以及 `compute_gate=false` 单测与 6 条评审回归用例）位于私仓 `KCN258/xllm-fused-gdn` 的 `task_submission/selftest/`。本仓库的 `tests/` 用于随代码审阅测试入口和脚本；完整数据不重复提交到代码仓。
+完整自验包（含 `inputs/`、`golden/`、`perf/`、`facts.json` 和完整 `readme.md`，以及 `compute_gate=false` 单测与 8 条评审回归用例）位于私仓 `KCN258/xllm-fused-gdn` 的 `task_submission/selftest/`。本仓库的 `tests/` 用于随代码审阅测试入口和脚本；完整数据不重复提交到代码仓。
 
 ## 环境
 
@@ -80,7 +80,7 @@ python3 /workspace/AscendOpTest/run_test.py \
 
 - 精度：66/66 用例通过（396/396 输出）。
 - 额外单测：`compute_gate=false`（g_out/beta_out 全零，q/k/v/cache 与 golden 一致）。
-- 评审回归：6/6 用例通过（FN in-place 多序列、Hv=128、ring 尾部 16/17、193-382 非对齐 split BF16/FP16/FP32）。无测试专用 cross 模式；任务书 §2.4 要求批内写槽位互异且不与其他序列读槽位冲突，快照判断为线性同序列 `read==write`。
+- 评审回归：8/8 用例通过（FN in-place 多序列、Hv=128、ring 尾部 16/17、gate 负尾 fast+generic、193-382 非对齐 split BF16/FP16/FP32）。无测试专用 cross 模式；任务书 §2.4 要求批内写槽位互异且不与其他序列读槽位冲突，快照判断为线性同序列 `read==write`。
 - 性能：16/16 固定性能用例通过（`msprof op`，warm-up 15，launch-count 30，详见 `3.1/3.2` 报告与私仓 `selftest/perf/`）。
 - 内存：UPDATE 与通用路径 `GetWorkspaceSize` 为 0；fast FN 路径为共享 init-state 快照返回 `16MB + blockDim*32 + numCacheSlots*cacheHist*cacheStride*2`；无 qkv 同尺度 HBM 中间缓冲。
 

@@ -275,6 +275,14 @@ __aicore__ inline void RunGeneric(
                         ToFloat(aF, aT, chunk);
                         ToFloat(bF, bT, chunk);
                         PipeBarrier<PIPE_ALL>();
+                        // g = -exp(a_log) * (max(x, 0) + log1p(exp(-|x|))), x = a + dt_bias.
+                        // Native Ln(1 + t) loses every mantissa bit once 1 + t rounds to 1
+                        // (t < 1e-7), which zeroes the extreme negative tail. Blend to the
+                        // asymptotic log1p(t) ~= t with weight exp(-1e5*t): the weight is
+                        // negligible for t >= 1e-4 where Ln(1 + t) is accurate, and keeps
+                        // log1p below 0.6% relative error down to t -> 0.
+                        Sigmoid(betaF, bF, chunk);
+                        PipeBarrier<PIPE_ALL>();
                         Add(aF, aF, dtBiasF, chunk);
                         PipeBarrier<PIPE_ALL>();
                         Abs(tmp1F, aF, chunk);
@@ -283,21 +291,29 @@ __aicore__ inline void RunGeneric(
                         PipeBarrier<PIPE_ALL>();
                         Exp(tmp1F, tmp1F, chunk);
                         PipeBarrier<PIPE_ALL>();
-                        Adds(tmp1F, tmp1F, 1.0f, chunk);
+                        Adds(tmp2F, tmp1F, 1.0f, chunk);
                         PipeBarrier<PIPE_ALL>();
-                        Ln(tmp1F, tmp1F, chunk);
+                        Ln(tmp2F, tmp2F, chunk);
                         PipeBarrier<PIPE_ALL>();
-                        Maxs(tmp2F, aF, 0.0f, chunk);
+                        Maxs(gF, aF, 0.0f, chunk);
                         PipeBarrier<PIPE_ALL>();
-                        Add(tmp1F, tmp1F, tmp2F, chunk);
+                        Exp(bF, aLogF, chunk);
                         PipeBarrier<PIPE_ALL>();
-                        Exp(tmp2F, aLogF, chunk);
+                        Sub(aF, tmp1F, tmp2F, chunk);
                         PipeBarrier<PIPE_ALL>();
-                        Muls(tmp2F, tmp2F, -1.0f, chunk);
+                        Muls(tmp1F, tmp1F, -1.0e5f, chunk);
                         PipeBarrier<PIPE_ALL>();
-                        Mul(gF, tmp2F, tmp1F, chunk);
+                        Exp(tmp1F, tmp1F, chunk);
                         PipeBarrier<PIPE_ALL>();
-                        Sigmoid(betaF, bF, chunk);
+                        Mul(aF, aF, tmp1F, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Add(aF, aF, tmp2F, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Add(aF, aF, gF, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Muls(bF, bF, -1.0f, chunk);
+                        PipeBarrier<PIPE_ALL>();
+                        Mul(gF, bF, aF, chunk);
                         PipeBarrier<PIPE_ALL>();
                     } else {
                         Duplicate(gF, 0.0f, chunk);
