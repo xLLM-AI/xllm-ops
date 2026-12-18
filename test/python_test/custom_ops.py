@@ -644,6 +644,16 @@ def moe_grouped_matmul_npu(x, weight, group_list, transpose_weight=False):
     return custom_ops_lib.moe_grouped_matmul(x, weight, group_list, transpose_weight)
 
 
+# grouped_matmul_weight_nz_qwen: bf16 grouped matmul over a single FRACTAL_NZ
+# weight tensor, split_item=2 / group_type=0.
+# x:(M,K) bf16 ND, weight:(E,K,N) bf16 logical view of the NZ pack
+# (E,N/16,K/16,16,16), group_list:(G,) int64 (cumsum when group_list_type=0,
+# per-group token count when 1), y:(M,N) bf16.
+def grouped_matmul_weight_nz_qwen_npu(x, weight, group_list, group_list_type=0):
+    return custom_ops_lib.grouped_matmul_weight_nz_qwen(
+        x, weight, group_list, group_list_type)
+
+
 # index_group_matmul: int8 grouped matmul + dequant.
 # a:(M,K) int8, b:(G,K,N) int8, scale:(G,N) bf16, per_token_scale:(M,) float,
 # group_list:(G,) int64 cumulative offset. Output c:(M,N) bf16.
