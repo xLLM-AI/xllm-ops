@@ -941,6 +941,16 @@ std::tuple<at::Tensor, at::Tensor> ecr_token_routing_statistics_impl_npu(
   return std::make_tuple(sums, cnts);
 }
 
+std::tuple<at::Tensor, at::Tensor> mega_moe_ec_router_impl_npu(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    int64_t weight_nz) {
+  auto scores = at::empty({x.size(0), weight.size(0)}, x.options());
+  auto published = at::empty_like(x);
+  EXEC_NPU_CMD(aclnnMegaMoeEcRouter, x, weight, weight_nz, scores, published);
+  return std::make_tuple(scores, published);
+}
+
 std::tuple<at::Tensor, at::Tensor> moe_fused_add_topk_impl_npu(
     const at::Tensor& x,
     const at::Tensor& add_num,
@@ -3098,6 +3108,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ecr_token_routing_statistics",
         &ecr_token_routing_statistics_impl_npu,
         "ecr_token_routing_statistics");
+  m.def(
+      "mega_moe_ec_router", &mega_moe_ec_router_impl_npu, "mega_moe_ec_router");
   m.def("moe_fused_add_topk", &moe_fused_add_topk_impl_npu, "moe_fused_add_topk");
   m.def("moe_fused_reducesum_div", &moe_fused_reducesum_div_impl_npu, "moe_fused_reducesum_div");
   m.def("replace_token", &replace_token_impl_npu, "replace_token");
