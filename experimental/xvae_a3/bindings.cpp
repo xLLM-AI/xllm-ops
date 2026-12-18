@@ -223,10 +223,9 @@ uint8_t* history(const Maybe& old, int64_t plane) {
 }
 
 bool valid_grid(int h, int w, int scale) {
-  if (w == 30 * scale) return h == 17 * scale;
-  if (w != 15 * scale || h % scale) return false;
-  const int rows = h / scale;
-  return rows == 17 || rows == 12 || rows == 11;
+  // RGB and halo kernels specialize the width. Height is a runtime stride.
+  return (w == 15 * scale || w == 30 * scale) && h % scale == 0 &&
+         h >= 8 * scale && h <= 34 * scale;
 }
 
 bool geometry(int c, int h, int w, int r) {
@@ -406,6 +405,10 @@ void conv24(const Tensor& x,
   TORCH_CHECK(x.dim() == 5 && x.size(2) == 26,
               "Expected 24 frames and two history planes");
   const int c = x.size(1), h = x.size(3), width = x.size(4);
+  const int scale = c == 160 ? 8 : 4;
+  TORCH_CHECK((c == 160 || c == 320) && (valid_grid(h - 2, width - 2, scale) ||
+                                         valid_grid(h - 4, width - 4, scale)),
+              "Unsupported packed convolution geometry");
   auto tile = xvae_tile(c, h, width);
   enqueue_ppact(ptr(x, 26 * c * h * width, at::kBFloat16, 32),
                 ptr(w, c * c * 27, at::kBFloat16, 33),
@@ -416,6 +419,7 @@ void conv24(const Tensor& x,
 }  // namespace
 
 PYBIND11_MODULE(xllm_xvae_a3, m) {
+  m.def("supports_tile", [](int h, int w) { return valid_grid(h, w, 1); });
   m.attr("supports_4x8") = true;
   m.attr("supports_multihost_rows") = true;
   m.def("residual_halo", &residual_halo);

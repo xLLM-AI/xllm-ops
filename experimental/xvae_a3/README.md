@@ -22,11 +22,14 @@ The device library uses the Ascend linker for kernel registration. Tiling is
 computed from the installed CANN headers and platform API. No offline
 tiling files, model weights or prebuilt libraries are required.
 
-Use the same build on every rank. The 4×4, 4×8 and 6×8 grids use
-16, 32 and 48 ranks respectively. The caller exchanges spatial stripes.
-For 6×8, require `xllm_xvae_a3.supports_multihost_rows`. The 68 rows
-after the first upsample split as 12, 12, 11, 11, 11, 11. The six
-tile rows retain these proportions as height doubles at each stage.
+Use the same build on every rank. Check `supports_tile(h, w)` for every
+tile after balancing the first spatial upsample (68×120). Height is a
+runtime stride from 8 to 34. Width is 30 or 15 because the halo and RGB
+kernels specialize on the row width. For example, 2×4 gives 34×30,
+4×4 gives 17×30, 4×8 gives 17×15, 6×8 gives 12×15 or 11×15, and
+8×8 gives 9×15 or 8×15. The caller decides the communication groups
+and selects the framework decoder for unsupported devices or shapes.
+Conv3D descriptors are cached by channel count and padded dimensions.
 
 ## Caller contract
 
@@ -39,11 +42,11 @@ for on-chip gathers contain int32 byte offsets.
 
 | Entry | Contract |
 |---|---|
-| residual_halo, fill_halo | Prepare residual, RMS normalization and SiLU, write separate edge strips, then fill exchanged edges. Tiles are 640×34×60, 320×68×120 or 160×136×240 on 4×4, and 640×34×30, 320×68×60 or 160×136×120 on 4×8. On 6×8 the corresponding heights are 24/22, 48/44 and 96/88. Retain two history planes. |
+| residual_halo, fill_halo | Prepare residual, RMS normalization and SiLU, write separate edge strips, then fill exchanged edges. For a base tile h×w, use 640×2h×2w, 320×4h×4w or 160×8h×8w. Retain two history planes. |
 | masked_norm | Normalize and activate the second convolution input. A float mask zeros padding outside the full image. |
 | conv24 | Valid 3×3×3 convolution. Use 26 input frames including history, 24 output frames, FRACTAL_Z_3D weights and FP32 bias. Supports 160 and 320 channels. |
-| repeat_rows, phase_add | Spatial 2× expansion and phase-ordered shortcut addition. Supported widths before expansion are 30, 60 and 120 on 4×4, and 15, 30 and 60 on 4×8. |
-| pack_rgb | Convert 12 logical channels in a padded 16-lane tile to interleaved uint8 RGB. Output is [T,272,480,3] on 4×4 or [T,272,240,3] on 4×8. For 6×8 the RGB tile height is 192 or 176 with width 240. |
+| repeat_rows, phase_add | Spatial 2× expansion and phase-ordered shortcut addition. Input widths are w, 2w and 4w. |
+| pack_rgb | Convert 12 logical channels in a padded 16-lane tile to interleaved uint8 RGB. Output is [T,16h,16w,3]. |
 | copy_planes, residual_add | Move consecutive time planes or add packed activations directly into a larger time range. |
 
 Scope these operators to the supported geometry and validate generated index

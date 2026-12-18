@@ -1,8 +1,10 @@
 // Copyright 2026 The xLLM Authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <map>
+#include <mutex>
 #include <stdexcept>
-#include <vector>
+#include <tuple>
 
 #include "adv_api/conv/conv3d/conv3d_tiling.h"
 namespace {
@@ -64,22 +66,14 @@ Tile build_tile(int c, int h, int w) {
 
 // RunOpApi may read the descriptor after the Python call has returned.
 const void* xvae_tile(int c, int h, int w) {
-  static const std::vector<Tile> tiles = [] {
-    std::vector<Tile> result;
-    result.reserve(16);
-    // Local tiles after the first spatial upsample, before convolution padding.
-    for (int rows : {17, 12, 11})
-      for (int width : {15, 30}) {
-        if (width == 30 && rows != 17) continue;
-        for (int ch : {320, 160})
-          for (int pad : {2, 4})
-            result.emplace_back(build_tile(
-                ch, rows * (1280 / ch) + pad, width * (1280 / ch) + pad));
-      }
-    return result;
-  }();
-  for (const auto& tile : tiles) {
-    if (tile.orgCi == c && tile.orgHi == h && tile.orgWi == w) return &tile;
+  // Build only the shapes this rank uses. Map insertions preserve addresses.
+  static std::map<std::tuple<int, int, int>, Tile> tiles;
+  static std::mutex mutex;
+  const std::lock_guard<std::mutex> guard(mutex);
+  const auto key = std::make_tuple(c, h, w);
+  const auto it = tiles.find(key);
+  if (it != tiles.end()) {
+    return &it->second;
   }
-  throw std::invalid_argument("Unsupported packed convolution geometry");
+  return &tiles.emplace(key, build_tile(c, h, w)).first->second;
 }
