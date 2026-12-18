@@ -880,3 +880,18 @@ def lightning_indexer_quant_metadata_npu(aslq, aslk,
         batch_size, max_seq_q, max_seq_k,
         layout_query, layout_key,
         sparse_count, sparse_mode, is_fd, pre_token, next_token, cmp_ratio)
+
+
+# fused_gated_inject_group_rms_norm: gated multi-stream residual update plus
+# per-stream RMSNorm.
+#   residual:[..., S*G]  output:[..., G]  gate:[..., S]  weight:[S*G]
+#   combined = residual + gate * output
+#   normed = combined * rsqrt(mean(combined^2, group dim) + eps)
+#            * (weight + 1 if add_gamma_offset else weight)
+#   returns (normed, residual_out) with residual_out == combined, both shaped
+#   like residual and keeping its dtype.
+def fused_gated_inject_group_rms_norm_npu(residual, output, gate, weight,
+                                          eps=1e-6,
+                                          add_gamma_offset=True):
+    return custom_ops_lib.fused_gated_inject_group_rms_norm(
+        residual, output, gate, weight, eps, add_gamma_offset)

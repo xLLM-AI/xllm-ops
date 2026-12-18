@@ -3039,6 +3039,75 @@ std::tuple<at::Tensor, at::Tensor> smla_va(
 
 } // namespace xllm_ops
 
+std::tuple<at::Tensor, at::Tensor> fused_gated_inject_group_rms_norm_impl_npu(
+    const at::Tensor& residual,
+    const at::Tensor& output,
+    const at::Tensor& gate,
+    const at::Tensor& weight,
+    double epsilon,
+    bool add_gamma_offset) {
+  // combined    = residual + gate * output          (gate broadcast per stream)
+  // normed      = combined * rstd * (weight + offset)
+  // rstd        = 1 / sqrt(mean(combined^2, stream dim) + epsilon)
+  // residual_out = combined
+  TORCH_CHECK(residual.dim() >= 2, "residual must be at least 2D");
+  TORCH_CHECK(output.dim() == residual.dim(),
+              "output must have the same rank as residual");
+  TORCH_CHECK(gate.dim() == residual.dim(),
+              "gate must have the same rank as residual");
+  TORCH_CHECK(weight.dim() == 1, "weight must be 1D");
+  TORCH_CHECK(residual.is_privateuseone() && output.is_privateuseone() &&
+                  gate.is_privateuseone() && weight.is_privateuseone(),
+              "residual/output/gate/weight must be on NPU");
+  for (int64_t i = 0; i + 1 < residual.dim(); ++i) {
+    TORCH_CHECK(
+        output.size(i) == residual.size(i) && gate.size(i) == residual.size(i),
+        "leading dimensions of residual/output/gate must match");
+  }
+  const int64_t group_size = output.size(-1);
+  const int64_t num_streams = gate.size(-1);
+  TORCH_CHECK(group_size > 0, "group_size must be positive");
+  TORCH_CHECK(num_streams > 0, "num_streams must be positive");
+  TORCH_CHECK(residual.size(-1) == num_streams * group_size,
+              "residual last dim must equal num_streams * group_size");
+  TORCH_CHECK(weight.size(0) == residual.size(-1),
+              "weight numel must equal residual last dim");
+  TORCH_CHECK(residual.scalar_type() == output.scalar_type() &&
+                  residual.scalar_type() == gate.scalar_type() &&
+                  residual.scalar_type() == weight.scalar_type(),
+              "residual/output/gate/weight must share the same dtype");
+  const at::ScalarType dtype = residual.scalar_type();
+  TORCH_CHECK(dtype == at::ScalarType::Half ||
+                  dtype == at::ScalarType::BFloat16 ||
+                  dtype == at::ScalarType::Float,
+              "dtype must be BFLOAT16, FLOAT16 or FLOAT32");
+  TORCH_CHECK(std::isfinite(epsilon) && epsilon > 0.0 &&
+                  std::isfinite(static_cast<float>(epsilon)) &&
+                  static_cast<float>(epsilon) > 0.0f,
+              "epsilon must remain finite and > 0 after conversion to FP32");
+
+  // AutoContiguous: the ACLNN fast path expects contiguous ND inputs.
+  at::Tensor residual_c = residual.contiguous();
+  at::Tensor output_c = output.contiguous();
+  at::Tensor gate_c = gate.contiguous();
+  at::Tensor weight_c = weight.contiguous();
+
+  at::Tensor normed = at::empty(residual_c.sizes(), residual_c.options());
+  at::Tensor residual_out = at::empty(residual_c.sizes(), residual_c.options());
+  if (residual_c.numel() != 0) {
+    EXEC_NPU_CMD(aclnnFusedGatedInjectGroupRmsNorm,
+                 residual_c,
+                 output_c,
+                 gate_c,
+                 weight_c,
+                 epsilon,
+                 add_gamma_offset,
+                 normed,
+                 residual_out);
+  }
+  return std::make_tuple(normed, residual_out);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   register_mega_kda_ops(m);
   m.def("select_unshared_kv", &select_unshared_kv_impl_npu, "select_unshared_kv");
@@ -3184,6 +3253,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("sparse_attn_sharedkv_metadata", &sparse_attn_sharedkv_metadata_impl_npu, "sparse_attn_sharedkv_metadata");
   m.def("quant_lightning_indexer_metadata", &quant_lightning_indexer_metadata_impl_npu, "quant_lightning_indexer_metadata");
   m.def("lightning_indexer_quant_metadata", &lightning_indexer_quant_metadata_impl_npu, "lightning_indexer_quant_metadata");
+  m.def("fused_gated_inject_group_rms_norm",
+        &fused_gated_inject_group_rms_norm_impl_npu,
+        "fused_gated_inject_group_rms_norm");
 }
 
 TORCH_LIBRARY_FRAGMENT(xllm_ops, ops) {
