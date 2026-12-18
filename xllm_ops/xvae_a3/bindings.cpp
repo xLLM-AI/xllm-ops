@@ -13,6 +13,15 @@
 
 const void* xvae_tile(int c, int h, int w);
 namespace {
+int prepare_history(uint8_t* dst,
+                    const uint8_t* history,
+                    size_t bytes,
+                    aclrtStream stream) {
+  if (!history) return aclrtMemsetAsync(dst, bytes, 0, bytes, stream);
+  return aclrtMemcpyAsync(
+      dst, bytes, history, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, stream);
+}
+
 extern "C" void launch_norm(void*,
                             uint8_t*,
                             uint8_t*,
@@ -34,15 +43,8 @@ void enqueue_norm(uint8_t* x,
   // Both output and history are allocated on the calling PyTorch stream.
   auto s = c10_npu::getCurrentNPUStream().stream(false);
   at_npu::native::OpCommand::RunOpApi("PackedXvaeNorm", [=]() -> int {
-    const size_t bytes = size_t(c) * hw * 4;
-    if (hist) {
-      auto status = aclrtMemcpyAsync(
-          y, bytes, hist, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, s);
-      if (status != 0) return int(status);
-    } else {
-      auto status = aclrtMemsetAsync(y, bytes, 0, bytes, s);
-      if (status != 0) return int(status);
-    }
+    const int status = prepare_history(y, hist, size_t(c) * hw * 4, s);
+    if (status != 0) return status;
     launch_norm(s, x, y, gamma, mask, c, t, hw, 1, 2);
     return 0;
   });
@@ -88,11 +90,8 @@ void enqueue_rim(uint8_t* x,
   auto s = c10_npu::getCurrentNPUStream().stream(false);
   at_npu::native::OpCommand::RunOpApi("PackedRim", [=]() -> int {
     size_t bytes = 4 * size_t(c) * (w + 2 * r) * (h + 2 * r);
-    auto status =
-        hist ? aclrtMemcpyAsync(
-                   y, bytes, hist, bytes, ACL_MEMCPY_DEVICE_TO_DEVICE, s)
-             : aclrtMemsetAsync(y, bytes, 0, bytes, s);
-    if (status != 0) return int(status);
+    const int status = prepare_history(y, hist, bytes, s);
+    if (status != 0) return status;
     launch_rim(s, x, y, prev, saved, gamma, lr, tb, c, t, h, w, r);
     return 0;
   });
@@ -389,8 +388,8 @@ void residual_add(const Tensor& x,
                   const Tensor& out,
                   int64_t offset) {
   const auto n = x.numel();
-  TORCH_CHECK(n > 0 && n <= INT32_MAX && n % 16 == 0 && offset >= 0 &&
-                  offset <= out.numel() - n,
+  TORCH_CHECK(x.sizes() == y.sizes() && n > 0 && n <= INT32_MAX &&
+                  n % 16 == 0 && offset >= 0 && offset <= out.numel() - n,
               "Invalid residual range");
   enqueue_merge(ptr(x, n, at::kBFloat16, 32),
                 ptr(y, n, at::kBFloat16, 32),
@@ -402,13 +401,17 @@ void conv24(const Tensor& x,
             const Tensor& w,
             const Tensor& b,
             const Tensor& y) {
-  TORCH_CHECK(x.dim() == 5 && x.size(2) == 26,
+  TORCH_CHECK(x.dim() == 5 && x.size(0) == 1 && x.size(2) == 26,
               "Expected 24 frames and two history planes");
   const int c = x.size(1), h = x.size(3), width = x.size(4);
   const int scale = c == 160 ? 8 : 4;
   TORCH_CHECK((c == 160 || c == 320) && (valid_grid(h - 2, width - 2, scale) ||
                                          valid_grid(h - 4, width - 4, scale)),
               "Unsupported packed convolution geometry");
+  TORCH_CHECK(w.sizes() == at::IntArrayRef({c, c, 3, 3, 3}) &&
+                  b.sizes() == at::IntArrayRef({c}) &&
+                  y.sizes() == at::IntArrayRef({1, c, 24, h - 2, width - 2}),
+              "Invalid packed convolution weight, bias or output shape");
   auto tile = xvae_tile(c, h, width);
   enqueue_ppact(ptr(x, 26 * c * h * width, at::kBFloat16, 32),
                 ptr(w, c * c * 27, at::kBFloat16, 33),

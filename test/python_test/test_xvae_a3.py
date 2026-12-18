@@ -137,3 +137,60 @@ def test_large_tile_strides_match_narrow_transfers():
         outputs.append(npu.npu_format_cast(out, 30)[:, :, 2:])
     ref = outputs[0][:, :, :, :1, :1].expand_as(outputs[1])
     torch.testing.assert_close(outputs[1], ref, rtol=0, atol=0)
+
+
+def test_conv24_rejects_equal_numel_with_wrong_shape():
+    c, h, w = 160, 66, 122
+    x = tile(c, 26, h, w)
+    weight = npu.npu_format_cast(
+        torch.randn(c, c, 3, 3, 3, device="npu", dtype=x.dtype), 33
+    )
+    bias = torch.zeros(c, device="npu")
+    with pytest.raises(RuntimeError, match="output shape"):
+        ops.conv24(x, weight, bias, tile(c, 24, w - 2, h - 2))
+    with pytest.raises(RuntimeError, match="bias"):
+        ops.conv24(x, weight, bias.view(2, -1), tile(c, 24, h - 2, w - 2))
+
+
+def test_tile_boundaries():
+    for h in (8, 9, 11, 12, 17, 34):
+        for w in (15, 30):
+            assert ops.supports_tile(h, w)
+            assert not ops.supports_tile(h, w + 1)
+    assert not ops.supports_tile(7, 15)
+    assert not ops.supports_tile(35, 30)
+
+
+@pytest.mark.parametrize(
+    "c,h,w,r", [(1280, 17, 15, 2), (640, 34, 60, 2), (320, 136, 120, 1)]
+)
+def test_upsample_and_shortcut(c, h, w, r):
+    # Repeat the halo as well as the image, then compare the phase order
+    # against a dense channel-to-space rearrangement.
+    t = 2
+    src = tile(c, t, h + 2, w + 2)
+    dense = npu.npu_format_cast(src, 30)
+    packed = (
+        dense.view(c // 16, 16, t, h + 2, w + 2).permute(2, 0, 3, 4, 1).contiguous()
+    )
+    out = tile(c, t, 2 * h + 4, 2 * w + 4)
+    rows = torch.arange((w + 2) * 16, dtype=torch.int32).view(-1, 16)
+    offsets = rows.repeat_interleave(2, 0).repeat(2, 1) * 2
+    ops.repeat_rows(packed, out, offsets.npu())
+    expected = dense.repeat_interleave(2, 3).repeat_interleave(2, 4)
+    torch.testing.assert_close(npu.npu_format_cast(out, 30), expected, rtol=0, atol=0)
+
+    x = tile(c, t, h, w)
+    y = tile(c // 2, r + 1, 2 * h + 2, 2 * w + 2)
+    z = tile(c // 2, r + 1, 2 * h, 2 * w)
+    col = torch.arange(2 * w, dtype=torch.int32)
+    row = torch.arange(2, dtype=torch.int32)[:, None]
+    lanes = torch.arange(2 * r * 16, dtype=torch.int32).view(2 * r, 1, 1, 16)
+    pixels = (2 * row + col % 2) * w + col // 2
+    indices = (pixels[None, :, :, None] * 16 + lanes // (2 * r)) * 2
+    ops.phase_add(x, y, z, indices.npu(), c, t, h, w, r)
+    shortcut = npu.npu_format_cast(x, 30).view(r, 2, 2, -1, t, h, w)
+    shortcut = shortcut.permute(3, 4, 0, 5, 1, 6, 2).reshape(1, -1, t * r, 2 * h, 2 * w)
+    shortcut = shortcut[:, :, r - 1 :].repeat_interleave(2 * r, 1)
+    expected = shortcut + npu.npu_format_cast(y, 30)[:, :, :, 1:-1, 1:-1]
+    torch.testing.assert_close(npu.npu_format_cast(z, 30), expected, rtol=0, atol=0)
