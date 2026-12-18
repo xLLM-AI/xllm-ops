@@ -95,6 +95,7 @@ def test_packed_rgb(height, width):
         (640, 34, 60, 1),
         (320, 68, 120, 2),
         (160, 136, 240, 2),
+        (160, 272, 240, 2),
         (640, 34, 30, 1),
         (320, 68, 60, 2),
         (160, 136, 120, 2),
@@ -120,3 +121,19 @@ def test_residual_history(c, h, w, r):
         npu.npu_format_cast(saved, 30), npu.npu_format_cast(x, 30) * 2, rtol=0, atol=0
     )
     assert dense[:, :, 2, :r].count_nonzero().item() == 0
+
+
+def test_large_tile_strides_match_narrow_transfers():
+    # The VAE8 padded plane exceeds the 16-bit DMA stride. Identical
+    # channel vectors must still normalize identically to a smaller plane.
+    c = 160
+    x = torch.randn(1, c, 1, 1, 1, device="npu", dtype=torch.bfloat16)
+    gamma = torch.ones(c, 8, device="npu")
+    outputs = []
+    for h in (136, 272):
+        src = npu.npu_format_cast(x.expand(1, c, 1, h + 2, 242).contiguous(), 32)
+        out = tile(c, 3, h + 2, 242)
+        ops.masked_norm(src, out, gamma, None, None)
+        outputs.append(npu.npu_format_cast(out, 30)[:, :, 2:])
+    ref = outputs[0][:, :, :, :1, :1].expand_as(outputs[1])
+    torch.testing.assert_close(outputs[1], ref, rtol=0, atol=0)
