@@ -60,7 +60,7 @@ fused_gated_inject_group_rms_norm/
 # 仓库根目录
 bash build.sh --pkg --ops="fused_gated_inject_group_rms_norm" --soc="ascend910_93"
 ./build_out/cann-ops-xllm-custom_linux-aarch64.run --quiet --nox11 --force
-source /usr/local/Ascend/cann-9.1.0/opp/vendors/custom_xllm_math/bin/set_env.bash
+source <CANN安装目录>/opp/vendors/custom_xllm_math/bin/set_env.bash   # 本次实测环境 CANN 9.2.1
 
 # 另需在 test/python_test/RegisterOps.cpp 与 custom_ops.py 追加如下绑定（PR 时一并提交）：
 #   std::tuple<at::Tensor, at::Tensor> fused_gated_inject_group_rms_norm_impl_npu(
