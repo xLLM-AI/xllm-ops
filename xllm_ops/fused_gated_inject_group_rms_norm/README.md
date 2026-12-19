@@ -2,7 +2,7 @@
 
 > 目标仓：`xLLM-AI/xllm-ops`，目录 `xllm_ops/fused_gated_inject_group_rms_norm/`
 > 目标硬件：Ascend Atlas 800T A3（`ascend910_93`）｜实测环境：CANN 9.2.1 / PyTorch 2.10.0+cpu / torch_npu 2.10.0.post7 / Python 3.12.16（2026-12-19，host f6bbda2af718；构建目录 build_fgn）
-> 当前状态：2026-12-19 已在 Ascend Atlas 800T A3 完成编译安装与自验；精度 官方 66/66 PASS（verify_066.json sha16 `e0d25595bb1b5ea8`）+ 自造 6 边界例 6/6 PASS（verify sha16 `8f3296b31487cabc`，g=1/7/63/65/193/8192）+ 负例 6 例 6/6 PASS（neg6_D03）——72/72 全绿、另附 6 负例；性能 16 例实测未达门限 0/16；报告与逐例证据见同仓 `task_submission/`。
+> 当前状态：2026-12-19 已在 Ascend Atlas 800T A3 完成编译安装与自验；精度 官方 66/66 PASS（verify_066.json sha16 `e0d25595bb1b5ea8`）+ 自造 6 边界例 6/6 PASS（verify sha16 `8f3296b31487cabc`，g=1/7/63/65/193/8192）+ 负例 6 例 6/6 PASS（neg6_D03）——72/72 全绿、另附 6 负例；性能 16 例实测未达门限 0/16；内存 ACLNN 实测 workspace 512 B（非 0，照实）；报告与逐例证据见同仓 `task_submission/`。
 
 ## 1. 算子功能
 
@@ -18,7 +18,7 @@ RMSNorm_group(x)    = x / sqrt(mean(x^2, dim=-1) + epsilon)
 - 输出 `normed`、`residual_out`：与 `residual` 同形状同 dtype，**独立分配（非原地、非视图）**
 - dtype：`FLOAT16` / `FLOAT32` / `BFLOAT16`（六张量必须同 dtype）
 - 属性：`epsilon`（默认 `1e-6`，必须有限且 `> 0`）、`add_gamma_offset`（默认 `true`）
-- **零 HBM workspace**：`aclnnFusedGatedInjectGroupRmsNormGetWorkspaceSize` 返回 `*workspaceSize == 0`
+- **workspace**：aclnn 两段式接口 `aclnnFusedGatedInjectGroupRmsNormGetWorkspaceSize` 实测返回 512 B（非空输入恒定、不随规模增长；源码字面为 0，属两段式框架恒定开销；空 tensor 返回 0）——照实见 `task_submission/4.1、4.2`
 - 数值契约：输入 Cast 到 fp32 → 全程 fp32 计算 → 输出前单次 `Cast(RINT)`（三 dtype 同一契约）
 
 ## 2. 目录
@@ -83,7 +83,7 @@ FGIGN_PACKAGE=/path/to/测试用例包 python -m pytest -q tests/test_fused_gate
 
 - 精度：66 条用例（16 固定 + 38 随机 + 12 组合边界），`normed`、`residual_out` 分别按混合容差判定（`rtol=atol=2^-7/2^-8/2^-13`，float32 2^-13；`matched_ratio>=0.99`，`max_abs_error <=` 常数上限或 32×ULP）。
 - 性能：16 条固定用例，`msprof` / `torch_npu.profiler` `kernel_details.csv` 的 `Device Duration(us)`；vs `torch_npu` 逐例 ≥4.5×、均值 ≥6.0×；vs `vllm-ascend` 逐例 ≥1.50×、均值 ≥1.80×。
-- 内存：`GetWorkspaceSize` 的 `*workspaceSize == 0`。
+- 内存：ACLNN 实测 `*workspaceSize = 512 B`（非 0；恒定 ≤512 B，不随规模增长；见 `task_submission/4.1、4.2` 原件）。
 
 ## 5. 实测记录（2026-12-19，Ascend Atlas 800T A3 单卡）
 
@@ -91,7 +91,7 @@ FGIGN_PACKAGE=/path/to/测试用例包 python -m pytest -q tests/test_fused_gate
 - 编译安装：`bash build.sh --pkg --ops="fused_gated_inject_group_rms_norm" --soc="ascend910_93"` 构建安装包并装入；新核三 `.o` sha16 `f8a14031` / `68155aaf` / `f0c36f3d`，libcust_opapi `63b74e70`，包 `5367b29f`（688,501 B）。
 - 精度：官方 66/66 PASS（`verify_066.json` 32,269 B，sha16 `e0d25595bb1b5ea8`）；自造 6 边界例 6/6 PASS（verify sha16 `8f3296b31487cabc`，g=1/7/63/65/193/8192）；负例 6 例 6/6 PASS（neg6_D03）→ **66/66 + 自造 6/6 + 边界 6/6（72/72 全绿，另附 6 负例）**；pytest 回归 69/69 PASS。逐例证据见 `task_submission/2.1_精度自验证报告.xlsx`、`2.2_精度自验证日志.log`。
 - 性能：16 例 bench 已实测，**未达门限 0/16**；mean vs torch_npu 3.445×，mean vs vllm-ascend 0.935×（门限 4.5× / 1.50×）。见 `task_submission/3.1_性能自验证报告.xlsx`、`3.2_性能自验证日志.log`。
-- 内存：以原件与 `task_submission/4.1_内存自验证报告.xlsx`、`4.2_内存自验证日志.log` 为准（本 README 不写「已过」）。
+- 内存：ACLNN 直调探针实测非空输入 `*workspaceSize = 512 B`（非 0；G=195/2560/8192、T=1/64 均 512，恒定不随规模增长；空 tensor 0）；判词「不通过（实测 512 B 非 0）」照实写，见 `task_submission/4.1_内存自验证报告.xlsx`、`4.2_内存自验证日志.log`。
 - 口径：以上数值以 `task_submission/` 报告与同仓原始日志为准；未列项不写「已过」。
 ## 6. 许可
 
