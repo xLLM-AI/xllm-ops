@@ -203,8 +203,9 @@ ge::graphStatus CausalConv1dTilingFunc(gert::TilingContext *context)
         constexpr int64_t kDtypeSize = 2;
         constexpr int64_t kSyncBytesPerBlock = 32;
         const int64_t snapshotWorkspaceSize = tiling->numCacheLines * tiling->stateLen * tiling->dim * kDtypeSize;
+        const int64_t syncWorkspaceSize = static_cast<int64_t>(blockDim) * kSyncBytesPerBlock;
         const int64_t workspaceSize =
-            ASCENDC_RESERVED_WORKSPACE_SIZE + snapshotWorkspaceSize;
+            ASCENDC_RESERVED_WORKSPACE_SIZE + syncWorkspaceSize + snapshotWorkspaceSize;
         OP_CHECK_IF(SetWorkspaceSize(context, static_cast<size_t>(workspaceSize)) != ge::GRAPH_SUCCESS,
                     OP_LOGE(context, "SetWorkspaceSize error"), return ge::GRAPH_FAILED);
         OP_CHECK_IF(context->SetScheduleMode(1) != ge::GRAPH_SUCCESS,
