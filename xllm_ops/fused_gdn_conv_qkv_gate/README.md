@@ -42,9 +42,22 @@ g++ -std=c++17 -O2 tests/gdn_runner.cpp \
     -L$ASCEND_HOME_PATH/opp/vendors/custom_xllm_math/op_api/lib \
     -lascendcl -lacl_op_compiler -lnnopbase -lcust_opapi -o tests/gdn_runner
 
+# generate the 66 accuracy cases (and manifest) into tests/generated_data/v1
+python tests/generate_data.py --suite all
+
+# accuracy self-check against golden.py (float64 reference) + extra unit tests
+python tests/run_all.py --all --manifest tests/generated_data/v1/manifest.json
+python tests/extra_tests.py
+
 # python ctypes wrapper + perf profiler (torch_npu.profiler)
 python tests/perf_bench.py --cases dec_b1_d4096 --warmup 20 --iters 100
 ```
+
+`tests/` includes `golden.py`, `generate_data.py`, `case.json`, `case_list.json` and `op.json`
+from the taskbook, so the cases and reference outputs are reproducible from a clean checkout.
+Alternatively set `GDN_TASKBOOK` to an external taskbook directory containing `golden.py` and a
+`generated_data/v1` or `inputs/v1` manifest (the personal repository also archives the full
+`inputs/` and `golden/` via Git LFS). `gdn_runner` and `GDN_RUNNER` override its path.
 
 `tests/gdn_runner.cpp` reads a simple text descriptor (see `tests/gdn_op.py` / self-test scripts)
 and invokes `aclnnFusedGdnConvQkvGateGetWorkspaceSize` / `aclnnFusedGdnConvQkvGate`.

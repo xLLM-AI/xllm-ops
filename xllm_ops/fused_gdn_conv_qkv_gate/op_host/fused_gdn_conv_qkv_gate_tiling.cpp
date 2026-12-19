@@ -11,6 +11,7 @@ namespace optiling {
 namespace {
 
 constexpr int64_t kStripeWidth = 64;
+constexpr int64_t kMaxStripeCols = 256;
 constexpr int64_t kGateMaxElems = 2048;
 constexpr int64_t kUbMargin = 8192;
 
@@ -164,13 +165,17 @@ static ge::graphStatus FusedGdnConvQkvGateTiling(gert::TilingContext* context)
     }
     const int64_t maxBlocksPerCore = CeilDiv(totalColBlocks, blockDim);
     const int64_t maxCoreWidth = std::min<int64_t>(convDim, maxBlocksPerCore * colBlockAlign);
-    const int64_t pwfMax = AlignUp(std::max<int64_t>(1, maxCoreWidth), kStripeWidth);
+    int64_t pwfMax = AlignUp(std::max<int64_t>(1, maxCoreWidth), kStripeWidth);
+    if (pwfMax > kMaxStripeCols) {
+        // ProcessStripes works on at most kMaxStripeCols columns at a time.
+        pwfMax = kMaxStripeCols;
+    }
 
     const int64_t hist = kernelSize - 1;
     const int64_t gateHeadPadded = AlignUp(numVHeads, 16);
     const int64_t gateTt = std::max<int64_t>(1, kGateMaxElems / gateHeadPadded);
     const int64_t gateElems = gateTt * gateHeadPadded;
-    const int64_t gateBytes = 5 * gateElems * 4 + 2 * gateElems * dtypeSize +
+    const int64_t gateBytes = 6 * gateElems * 4 + 2 * gateElems * dtypeSize +
                               3 * gateHeadPadded * 4;
     const int64_t ubBudget = static_cast<int64_t>(ubSize) - kUbMargin;
 
@@ -185,13 +190,19 @@ static ge::graphStatus FusedGdnConvQkvGateTiling(gert::TilingContext* context)
         return inF32 + inNative + acc + outNative + weight + cacheStg;
     };
 
-    int64_t tokenTile = 4;
+    int64_t tokenTile = 0;
     const int64_t candidates[] = {128, 96, 64, 48, 32, 16, 8, 4};
     for (int64_t cand : candidates) {
         if (convBytes(cand) + gateBytes <= ubBudget) {
             tokenTile = cand;
             break;
         }
+    }
+    if (tokenTile == 0) {
+        OP_LOGE(context,
+                "FusedGdnConvQkvGate: UB budget exceeded (ub=%lu, budget=%ld, convBytes(4)=%ld, gateBytes=%ld)",
+                static_cast<unsigned long>(ubSize), ubBudget, convBytes(4), gateBytes);
+        return ge::GRAPH_FAILED;
     }
 
     FusedGdnConvQkvGateTilingData tiling;

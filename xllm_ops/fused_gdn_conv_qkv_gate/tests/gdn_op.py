@@ -26,6 +26,8 @@ _lib_nnopbase.aclCreateTensor.argtypes = [
     ctypes.POINTER(ctypes.c_int64), ctypes.c_int64, ctypes.c_int,
     ctypes.POINTER(ctypes.c_int64), ctypes.c_uint64, ctypes.c_void_p,
 ]
+_lib_nnopbase.aclDestroyTensor.restype = ctypes.c_int
+_lib_nnopbase.aclDestroyTensor.argtypes = [ctypes.c_void_p]
 
 _get_ws = _lib_opapi.aclnnFusedGdnConvQkvGateGetWorkspaceSize
 _get_ws.restype = ctypes.c_int
@@ -53,6 +55,15 @@ class _TensorHolder:
             self._shape, len(shape), _ACL_DTYPE[tensor.dtype],
             None, 0, 2, self._shape, len(shape), tensor.data_ptr())
 
+    def destroy(self):
+        ptr = getattr(self, "_ptr", None)
+        if ptr:
+            _lib_nnopbase.aclDestroyTensor(ptr)
+            self._ptr = None
+
+    def __del__(self):
+        self.destroy()
+
 
 def run_op(qkv, conv_weight, conv_cache, cu_seqlens, conv_read_indices, conv_write_indices,
            initial_state, a, b, a_log, dt_bias, key_dim, value_dim,
@@ -69,33 +80,42 @@ def run_op(qkv, conv_weight, conv_cache, cu_seqlens, conv_read_indices, conv_wri
         outputs = (q_out, k_out, v_out, g_out, beta_out)
     q_out, k_out, v_out, g_out, beta_out = outputs
 
-    holders = [_TensorHolder(t) for t in
-               [qkv, conv_weight, conv_cache, cu_seqlens, conv_read_indices, conv_write_indices,
-                initial_state, a, b, a_log, dt_bias]]
-    out_holders = [_TensorHolder(t) for t in [q_out, k_out, v_out, g_out, beta_out]]
-    cache_holder = holders[2]  # in-place alias for conv_cache_out
+    holders = []
+    out_holders = []
+    try:
+        for t in [qkv, conv_weight, conv_cache, cu_seqlens, conv_read_indices, conv_write_indices,
+                  initial_state, a, b, a_log, dt_bias]:
+            holders.append(_TensorHolder(t))
+        for t in [q_out, k_out, v_out, g_out, beta_out]:
+            out_holders.append(_TensorHolder(t))
+        cache_holder = holders[2]  # in-place alias for conv_cache_out
 
-    ws_size = ctypes.c_uint64(0)
-    executor = ctypes.c_void_p()
-    ret = _get_ws(
-        holders[0]._ptr, holders[1]._ptr, holders[2]._ptr, holders[3]._ptr, holders[4]._ptr,
-        holders[5]._ptr, holders[6]._ptr, holders[7]._ptr, holders[8]._ptr, holders[9]._ptr,
-        holders[10]._ptr, key_dim, value_dim, bool(compute_gate), cache_col_offset,
-        out_holders[0]._ptr, out_holders[1]._ptr, out_holders[2]._ptr, out_holders[3]._ptr,
-        out_holders[4]._ptr, cache_holder._ptr,
-        ctypes.byref(ws_size), ctypes.byref(executor))
-    if ret != 0:
-        raise RuntimeError(f"GetWorkspaceSize failed ret={ret}")
-    ws_buf = None
-    if ws_size.value > 0:
-        ws_buf = torch.empty(ws_size.value, dtype=torch.uint8, device=qkv.device)
-    stream = torch.npu.current_stream().npu_stream
-    ret = _exec(ws_buf.data_ptr() if ws_buf is not None else None, ws_size.value,
-                executor, ctypes.c_void_p(stream))
-    if ret != 0:
-        raise RuntimeError(f"aclnnFusedGdnConvQkvGate failed ret={ret}")
-    return {
-        "q_out": q_out, "k_out": k_out, "v_out": v_out, "g_out": g_out,
-        "beta_out": beta_out, "conv_cache_out": conv_cache,
-        "workspace_size": ws_size.value,
-    }
+        ws_size = ctypes.c_uint64(0)
+        executor = ctypes.c_void_p()
+        ret = _get_ws(
+            holders[0]._ptr, holders[1]._ptr, holders[2]._ptr, holders[3]._ptr, holders[4]._ptr,
+            holders[5]._ptr, holders[6]._ptr, holders[7]._ptr, holders[8]._ptr, holders[9]._ptr,
+            holders[10]._ptr, key_dim, value_dim, bool(compute_gate), cache_col_offset,
+            out_holders[0]._ptr, out_holders[1]._ptr, out_holders[2]._ptr, out_holders[3]._ptr,
+            out_holders[4]._ptr, cache_holder._ptr,
+            ctypes.byref(ws_size), ctypes.byref(executor))
+        if ret != 0:
+            raise RuntimeError(f"GetWorkspaceSize failed ret={ret}")
+        ws_buf = None
+        if ws_size.value > 0:
+            ws_buf = torch.empty(ws_size.value, dtype=torch.uint8, device=qkv.device)
+        stream = torch.npu.current_stream().npu_stream
+        ret = _exec(ws_buf.data_ptr() if ws_buf is not None else None, ws_size.value,
+                    executor, ctypes.c_void_p(stream))
+        if ret != 0:
+            raise RuntimeError(f"aclnnFusedGdnConvQkvGate failed ret={ret}")
+        return {
+            "q_out": q_out, "k_out": k_out, "v_out": v_out, "g_out": g_out,
+            "beta_out": beta_out, "conv_cache_out": conv_cache,
+            "workspace_size": ws_size.value,
+        }
+    finally:
+        for h in holders:
+            h.destroy()
+        for h in out_holders:
+            h.destroy()

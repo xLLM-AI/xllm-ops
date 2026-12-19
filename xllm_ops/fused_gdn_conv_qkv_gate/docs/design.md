@@ -12,7 +12,7 @@
 3. `acc[t,c] = Σ_{k=0..K-1} full[t+k, c] * weight[k, c]`（FP32 累加）；`conv_out = acc * sigmoid(acc)`（FP32 SiLU）。
 4. `q_out/k_out/v_out` = `conv_out` 按 `[key_dim, key_dim, value_dim]` 列切分后舍入到 qkv dtype。
 5. 写缓存（`wi[s]>=0`）：`hist>0` 时 `cache_out[wi, 0:hist, off:off+C] = full[L:L+hist]`（即 `full[-hist:]`）；`H>hist` 时 `cache_out[wi, hist:H, off:off+C] = 0`；`wi<0` 跳过。
-6. 门控（`compute_gate=true`）：`x = fp32(a)+dt_bias`，`softplus(x)` 数值稳定（`x>0 ? x+log1p(exp(-x)) : log1p(exp(x))`），`g_out = -exp(a_log)*softplus(x)`，`beta_out = sigmoid(fp32(b))`，舍入到 qkv dtype；`false` 时跳过。
+6. 门控（`compute_gate=true`）：`x = fp32(a)+dt_bias`，`softplus(x) = max(x,0) + log1p(exp(-|x|))`，其中 `log1p(u)` 采用补偿计算 `ln(1+u) + r/(1+u)`、`r = u - (fl(1+u)-1)`，在 `u` 极小时仍保留负半轴尾部；`g_out = -exp(a_log)*softplus(x)`，`beta_out = sigmoid(fp32(b))`，舍入到 qkv dtype；`false` 时跳过。
 7. 空输入（`num_tokens==0` 或 `num_seqs==0`）安全返回。
 
 ## 2. 接口设计

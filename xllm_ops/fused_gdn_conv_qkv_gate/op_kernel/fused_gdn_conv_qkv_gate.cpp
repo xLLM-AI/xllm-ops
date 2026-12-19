@@ -8,6 +8,7 @@ using namespace AscendC;
 namespace {
 
 constexpr int32_t kStripeW = 64;
+constexpr int32_t kMaxStripeCols = 256;
 
 __aicore__ inline int32_t AlignUp32(int32_t v)
 {
@@ -82,7 +83,10 @@ public:
         if (maxCoreWidth > t.conv_dim) {
             maxCoreWidth = t.conv_dim;
         }
-        const int64_t pwfMax = (maxCoreWidth + kStripeW - 1) / kStripeW * kStripeW;
+        int64_t pwfMax = (maxCoreWidth + kStripeW - 1) / kStripeW * kStripeW;
+        if (pwfMax > kMaxStripeCols) {
+            pwfMax = kMaxStripeCols;
+        }
         const int64_t gateElems = t.gate_tile_elems;
         const int64_t smallElems = (t.num_v_heads + 15) / 16 * 16;
 
@@ -100,6 +104,7 @@ public:
         pipe.InitBuffer(bGateX, static_cast<uint32_t>(gateElems * 4));
         pipe.InitBuffer(bGateT1, static_cast<uint32_t>(gateElems * 4));
         pipe.InitBuffer(bGateT2, static_cast<uint32_t>(gateElems * 4));
+        pipe.InitBuffer(bGateT3, static_cast<uint32_t>(gateElems * 4));
         pipe.InitBuffer(bGateInNative, static_cast<uint32_t>(gateElems * sizeof(T)));
         pipe.InitBuffer(bGateOutNative, static_cast<uint32_t>(gateElems * sizeof(T)));
         pipe.InitBuffer(bHead0, static_cast<uint32_t>(smallElems * 4));
@@ -120,6 +125,7 @@ public:
         gateX = bGateX.Get<float>();
         gateT1 = bGateT1.Get<float>();
         gateT2 = bGateT2.Get<float>();
+        gateT3 = bGateT3.Get<float>();
         gateInNative = bGateInNative.Get<T>();
         gateOutNative = bGateOutNative.Get<T>();
         head0 = bHead0.Get<float>();
@@ -195,8 +201,8 @@ private:
             }
             const int32_t segStart = bounds[seg];
             const int32_t segLen = bounds[seg + 1] - bounds[seg];
-            for (int32_t cs = a; cs < b; cs += 256) {
-                const int32_t ce = MinInt(b, cs + 256);
+            for (int32_t cs = a; cs < b; cs += kMaxStripeCols) {
+                const int32_t ce = MinInt(b, cs + kMaxStripeCols);
                 const int32_t cw = ce - cs;
                 const int32_t pwf = (cw + kStripeW - 1) / kStripeW * kStripeW;
                 ProcessStripe(cs, cw, seg, cs - segStart, segLen, hist, pwf);
@@ -582,19 +588,29 @@ private:
             }
             Add(gateX, gateX, gateBias, n);
             PipeBarrier<PIPE_V>();
+            Relu(gateT2, gateX, n);
+            PipeBarrier<PIPE_V>();
             Abs(gateT1, gateX, n);
             PipeBarrier<PIPE_V>();
             Muls(gateT1, gateT1, -1.0f, n);
             PipeBarrier<PIPE_V>();
             Exp(gateT1, gateT1, n);
             PipeBarrier<PIPE_V>();
-            Adds(gateT1, gateT1, 1.0f, n);
+            // Compensated log1p(u): log1p(u) = ln(1+u) + r/(1+u), r = u - (fl(1+u)-1),
+            // preserving the negative softplus tail when u = exp(-|x|) is tiny.
+            Adds(gateT3, gateT1, 1.0f, n);
             PipeBarrier<PIPE_V>();
-            Ln(gateT1, gateT1, n);
+            Adds(gateX, gateT3, -1.0f, n);
             PipeBarrier<PIPE_V>();
-            Relu(gateT2, gateX, n);
+            Sub(gateT1, gateT1, gateX, n);
             PipeBarrier<PIPE_V>();
-            Add(gateT1, gateT1, gateT2, n);
+            Ln(gateX, gateT3, n);
+            PipeBarrier<PIPE_V>();
+            Div(gateT1, gateT1, gateT3, n);
+            PipeBarrier<PIPE_V>();
+            Add(gateX, gateX, gateT1, n);
+            PipeBarrier<PIPE_V>();
+            Add(gateT1, gateX, gateT2, n);
             PipeBarrier<PIPE_V>();
             Mul(gateT1, gateT1, gateNegExp, n);
             PipeBarrier<PIPE_V>();
@@ -693,6 +709,7 @@ private:
     TBuf<TPosition::VECCALC> bGateX;
     TBuf<TPosition::VECCALC> bGateT1;
     TBuf<TPosition::VECCALC> bGateT2;
+    TBuf<TPosition::VECCALC> bGateT3;
     TBuf<TPosition::VECCALC> bGateInNative;
     TBuf<TPosition::VECCALC> bGateOutNative;
     TBuf<TPosition::VECCALC> bHead0;
@@ -712,6 +729,7 @@ private:
     LocalTensor<float> gateX;
     LocalTensor<float> gateT1;
     LocalTensor<float> gateT2;
+    LocalTensor<float> gateT3;
     LocalTensor<T> gateInNative;
     LocalTensor<T> gateOutNative;
     LocalTensor<float> head0;

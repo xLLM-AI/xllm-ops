@@ -59,7 +59,7 @@ def run_case(case_name, manifest_path=None, iters=1, warmup=0):
         ws_line = next((l for l in proc.stdout.splitlines() if l.startswith("workspace_size=")), "")
         ws = int(ws_line.split("=")[1]) if ws_line else None
         # compare
-        sys.argv = ["check_case.py", "--case", case_name, "--outdir", tmp]
+        sys.argv = ["check_case.py", "--case", case_name, "--outdir", tmp, "--manifest", manifest_path]
         import io
         from contextlib import redirect_stdout
         buf = io.StringIO()
