@@ -1,8 +1,8 @@
 # fused_gated_inject_group_rms_norm（xllm-ops 自定义算子）
 
 > 目标仓：`xLLM-AI/xllm-ops`，目录 `xllm_ops/fused_gated_inject_group_rms_norm/`
-> 目标硬件：Ascend Atlas 800T A3（`ascend910_93`）｜实测环境：CANN 9.2.1 / PyTorch 2.10.0+cpu / torch_npu 2.10.0.post7 / Python 3.12.16（2026-12-19，host f6bbda2af718）
-> 当前状态：2026-12-19 已在 Atlas 800T A3 完成编译安装与自验；精度 66 条新 verify 66/66 PASS（verify_066.json sha16 `e0d25595bb1b5ea8`），性能/内存报告与逐例证据见同仓 `task_submission/`（待验收方抽检）。
+> 目标硬件：Ascend Atlas 800T A3（`ascend910_93`）｜参考环境：CANN 9.1.0 / PyTorch 2.10.0 / torch_npu 2.10.0 / Python 3.12
+> 当前状态：**2026-12-19 已上 A3 编译并全量自验：66/66 精度用例 PASS（A3 新核 .o sha16 f8a14031/68155aaf/f0c36f3d，lib 63b74e70）；性能与内存报告见 task_submission**。
 
 ## 1. 算子功能
 
@@ -85,13 +85,14 @@ FGIGN_PACKAGE=/path/to/测试用例包 python -m pytest -q tests/test_fused_gate
 - 性能：16 条固定用例，`msprof` / `torch_npu.profiler` `kernel_details.csv` 的 `Device Duration(us)`；vs `torch_npu` 逐例 ≥4.5×、均值 ≥6.0×；vs `vllm-ascend` 逐例 ≥1.50×、均值 ≥1.80×。
 - 内存：`GetWorkspaceSize` 的 `*workspaceSize == 0`。
 
-## 5. 实测记录（2026-12-19，Ascend Atlas 800T A3 单卡）
+## 5. 首次上机检查清单（未完成项，不虚报）
 
-- 编译安装：`bash build.sh --pkg --ops="fused_gated_inject_group_rms_norm" --soc="ascend910_93"` 构建安装包并装入；`aclnnFusedGatedInjectGroupRmsNorm` 接口可用。
-- 精度：全 66 条用例（16 固定 + 38 随机 + 12 组合边界）`verify_066.json` total 66 / passed 66 / failed 0（sha16 `e0d25595bb1b5ea8`）；逐例证据见 `task_submission/2.1_精度自验证报告.xlsx`、`2.2_精度自验证日志.log`。
-- 性能：16 条固定用例，报告见 `task_submission/3.1_性能自验证报告.xlsx`、`3.2_性能自验证日志.log`。
-- 内存：`aclnnFusedGatedInjectGroupRmsNormGetWorkspaceSize` 的 `*workspaceSize == 0`，见 `task_submission/4.1_内存自验证报告.xlsx`、`4.2_内存自验证日志.log`。
-- 口径：以上数值以 `task_submission/` 报告与同仓原始日志为准；未列项不写「已过」。
+1. `bisheng` 编译通过性：`TQue<QuePosition::VECIN, 2>` 与 `AllocTensor/DeQue<T>()` 模板写法、`WholeReduceSum<float,false>` 在 910_93（`__CCE_AICORE__ == 220`）下的实例化、`kernel` 侧 tiling 结构体可见性（参考 `add_gamma_add_rms_norm` 的构建方式，若报缺 tiling 头，按参考算子同样方式引入）。
+2. `ReduceSumRow` 的 `work` 工作区大小与 `WholeReduceSum` 输出槽：首编后用 64/256/2560/8192 各 G 校验结果（`ComputeInvRms` 的 1-lane `Sqrt+Div`）。
+3. `DataCopyPadExtParams` 右侧填充元素数上限：G=195（bf16 390 B）与 G=195（fp32 780 B）尾块行为。
+4. 双缓冲流水（`double_buffer=1`）：v0.1 kernel 先按顺序 EnQue/DeQue 执行；首测后把 `(t,h)` 的 MTE2 预取与 V 计算重叠（软件流水）再测性能，以防首版即写流水线引入同步错误。
+5. 性能达标若与 roofline 预估偏差大（>2×），优先排查：标量 `GetValue` 读 UB 的 `V_S` 同步开销（`ReduceSumRow` 部分和标量累加）、`weight` 重读是否命中 L2、PAIR 模式小 T 的表现。
+
 ## 6. 许可
 
 CANN Open Software License Agreement Version 2.0（同 xllm-ops 仓库）。
