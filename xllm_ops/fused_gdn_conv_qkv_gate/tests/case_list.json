@@ -1,0 +1,1932 @@
+[
+  {
+    "case_name": "dec_b1_d4096",
+    "config": {
+      "seq_lens": [
+        1
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "dec_b4_d4096",
+    "config": {
+      "seq_lens": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "dec_b8_d4096",
+    "config": {
+      "seq_lens": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "dec_b16_d4096",
+    "config": {
+      "seq_lens": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "mtp_b4_w4_d4096",
+    "config": {
+      "seq_lens": [
+        4,
+        4,
+        4,
+        4
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "mtp_b16_w4_d4096",
+    "config": {
+      "seq_lens": [
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4,
+        4
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "prefill_b1_t256",
+    "config": {
+      "seq_lens": [
+        256
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "prefill_b1_t1024",
+    "config": {
+      "seq_lens": [
+        1024
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "prefill_b1_t1024_cont",
+    "config": {
+      "seq_lens": [
+        1024
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "prefill_b1_t2048",
+    "config": {
+      "seq_lens": [
+        2048
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "prefill_b1_t4096",
+    "config": {
+      "seq_lens": [
+        4096
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "varlen_b4_mixed",
+    "config": {
+      "seq_lens": [
+        1,
+        3,
+        512,
+        1024
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        true,
+        false,
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "varlen_b8_t2048",
+    "config": {
+      "seq_lens": [
+        64,
+        128,
+        256,
+        512,
+        128,
+        256,
+        384,
+        320
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false,
+        true,
+        false,
+        true,
+        false,
+        true,
+        false,
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "tp1_d8192_t1024",
+    "config": {
+      "seq_lens": [
+        1024
+      ],
+      "key_dim": 2048,
+      "value_dim": 4096,
+      "num_value_heads": 32,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 8192,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "stride_offset_t1024",
+    "config": {
+      "seq_lens": [
+        1024
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 16388,
+      "cache_col_offset": 4096,
+      "initial_state": [
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "fp16_b1_t1024",
+    "config": {
+      "seq_lens": [
+        1024
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 32,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_00",
+    "config": {
+      "seq_lens": [
+        2
+      ],
+      "key_dim": 256,
+      "value_dim": 512,
+      "num_value_heads": 8,
+      "kernel_size": 4,
+      "cache_hist": 4,
+      "cache_stride": 1408,
+      "cache_col_offset": 128,
+      "initial_state": [
+        true
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_01",
+    "config": {
+      "seq_lens": [
+        1
+      ],
+      "key_dim": 256,
+      "value_dim": 512,
+      "num_value_heads": 8,
+      "kernel_size": 2,
+      "cache_hist": 1,
+      "cache_stride": 1024,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_02",
+    "config": {
+      "seq_lens": [
+        111,
+        119,
+        8,
+        105,
+        111,
+        28,
+        97,
+        62
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 32,
+      "kernel_size": 3,
+      "cache_hist": 2,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false,
+        false,
+        true,
+        true,
+        false,
+        true,
+        true,
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 20,
+      "slot_mode": "inplace",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_03",
+    "config": {
+      "seq_lens": [
+        192,
+        1,
+        64,
+        1,
+        192,
+        17,
+        512,
+        384
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false,
+        true,
+        true,
+        true,
+        true,
+        false,
+        true,
+        true
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 20,
+      "slot_mode": "inplace",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_04",
+    "config": {
+      "seq_lens": [
+        55,
+        53,
+        34,
+        93
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 32,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4608,
+      "cache_col_offset": 512,
+      "initial_state": [
+        false,
+        true,
+        true,
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "inplace",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_05",
+    "config": {
+      "seq_lens": [
+        3,
+        4,
+        3,
+        1
+      ],
+      "key_dim": 256,
+      "value_dim": 512,
+      "num_value_heads": 8,
+      "kernel_size": 3,
+      "cache_hist": 2,
+      "cache_stride": 1024,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        false,
+        true,
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_06",
+    "config": {
+      "seq_lens": [
+        3,
+        4,
+        4,
+        3,
+        2,
+        2
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 3,
+      "cache_hist": 3,
+      "cache_stride": 2048,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "inplace",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_07",
+    "config": {
+      "seq_lens": [
+        67,
+        75,
+        40,
+        78,
+        118,
+        128,
+        9,
+        95
+      ],
+      "key_dim": 256,
+      "value_dim": 512,
+      "num_value_heads": 8,
+      "kernel_size": 3,
+      "cache_hist": 2,
+      "cache_stride": 1024,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        true,
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 20,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_08",
+    "config": {
+      "seq_lens": [
+        3,
+        2,
+        2,
+        3
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 2560,
+      "cache_col_offset": 512,
+      "initial_state": [
+        true,
+        true,
+        false,
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "inplace",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_09",
+    "config": {
+      "seq_lens": [
+        1
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 2048,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_10",
+    "config": {
+      "seq_lens": [
+        3,
+        17
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 2048,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false,
+        true
+      ],
+      "dtype": "float32",
+      "num_cache_slots": 16,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_11",
+    "config": {
+      "seq_lens": [
+        17,
+        64
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 3,
+      "cache_hist": 2,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false,
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_12",
+    "config": {
+      "seq_lens": [
+        2,
+        1,
+        1,
+        1
+      ],
+      "key_dim": 256,
+      "value_dim": 512,
+      "num_value_heads": 8,
+      "kernel_size": 4,
+      "cache_hist": 4,
+      "cache_stride": 1792,
+      "cache_col_offset": 512,
+      "initial_state": [
+        true,
+        true,
+        true,
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_13",
+    "config": {
+      "seq_lens": [
+        192,
+        64
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 2048,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        false
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_14",
+    "config": {
+      "seq_lens": [
+        60
+      ],
+      "key_dim": 256,
+      "value_dim": 512,
+      "num_value_heads": 8,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 1024,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_15",
+    "config": {
+      "seq_lens": [
+        118
+      ],
+      "key_dim": 256,
+      "value_dim": 512,
+      "num_value_heads": 8,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 1024,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_16",
+    "config": {
+      "seq_lens": [
+        4,
+        2,
+        1,
+        4,
+        1,
+        1,
+        1,
+        1
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 32,
+      "kernel_size": 2,
+      "cache_hist": 1,
+      "cache_stride": 4864,
+      "cache_col_offset": 512,
+      "initial_state": [
+        true,
+        true,
+        false,
+        false,
+        false,
+        true,
+        false,
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 20,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_17",
+    "config": {
+      "seq_lens": [
+        256,
+        96,
+        192,
+        192,
+        32,
+        1
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        false,
+        true,
+        true,
+        true,
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_18",
+    "config": {
+      "seq_lens": [
+        116,
+        31,
+        16,
+        84,
+        16,
+        94
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 2,
+      "cache_hist": 2,
+      "cache_stride": 2048,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        false,
+        true,
+        true,
+        true,
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_19",
+    "config": {
+      "seq_lens": [
+        3,
+        2,
+        3,
+        4,
+        2,
+        3,
+        4,
+        3
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        true,
+        false,
+        true,
+        true,
+        true,
+        false,
+        true
+      ],
+      "dtype": "float32",
+      "num_cache_slots": 20,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_20",
+    "config": {
+      "seq_lens": [
+        77,
+        98
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 3,
+      "cache_hist": 2,
+      "cache_stride": 4608,
+      "cache_col_offset": 512,
+      "initial_state": [
+        false,
+        true
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_21",
+    "config": {
+      "seq_lens": [
+        2,
+        3
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 2,
+      "cache_hist": 1,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false,
+        true
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_22",
+    "config": {
+      "seq_lens": [
+        1,
+        1,
+        384,
+        64
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 32,
+      "kernel_size": 3,
+      "cache_hist": 2,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false,
+        true,
+        true,
+        false
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_23",
+    "config": {
+      "seq_lens": [
+        62,
+        79,
+        9,
+        22
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 2048,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        true,
+        true,
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_24",
+    "config": {
+      "seq_lens": [
+        127,
+        109,
+        118,
+        13,
+        123,
+        53
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 2,
+      "cache_hist": 2,
+      "cache_stride": 2176,
+      "cache_col_offset": 128,
+      "initial_state": [
+        true,
+        true,
+        true,
+        false,
+        false,
+        true
+      ],
+      "dtype": "float32",
+      "num_cache_slots": 16,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_25",
+    "config": {
+      "seq_lens": [
+        256,
+        32,
+        256,
+        192,
+        256,
+        192
+      ],
+      "key_dim": 256,
+      "value_dim": 512,
+      "num_value_heads": 8,
+      "kernel_size": 3,
+      "cache_hist": 2,
+      "cache_stride": 1024,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        false,
+        true,
+        true,
+        false,
+        true
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_26",
+    "config": {
+      "seq_lens": [
+        512,
+        3
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 32,
+      "kernel_size": 3,
+      "cache_hist": 2,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        true
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "inplace",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_27",
+    "config": {
+      "seq_lens": [
+        17,
+        17,
+        384,
+        192
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false,
+        false,
+        true,
+        true
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "inplace",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_28",
+    "config": {
+      "seq_lens": [
+        52,
+        101
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 2,
+      "cache_hist": 1,
+      "cache_stride": 4480,
+      "cache_col_offset": 128,
+      "initial_state": [
+        false,
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_29",
+    "config": {
+      "seq_lens": [
+        1,
+        96,
+        256,
+        96,
+        192,
+        192,
+        192,
+        192
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 3,
+      "cache_hist": 2,
+      "cache_stride": 2048,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        true,
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 20,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_30",
+    "config": {
+      "seq_lens": [
+        2,
+        2,
+        4,
+        4,
+        2,
+        3
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 4,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false,
+        true,
+        false,
+        false,
+        true,
+        false
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_31",
+    "config": {
+      "seq_lens": [
+        192,
+        64,
+        512,
+        512
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 32,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        true,
+        false,
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_32",
+    "config": {
+      "seq_lens": [
+        1,
+        2,
+        4,
+        1
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 2176,
+      "cache_col_offset": 128,
+      "initial_state": [
+        false,
+        false,
+        true,
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_33",
+    "config": {
+      "seq_lens": [
+        384
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 32,
+      "kernel_size": 3,
+      "cache_hist": 2,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "disjoint",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_34",
+    "config": {
+      "seq_lens": [
+        75
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 32,
+      "kernel_size": 2,
+      "cache_hist": 1,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        false
+      ],
+      "dtype": "float32",
+      "num_cache_slots": 16,
+      "slot_mode": "inplace",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_35",
+    "config": {
+      "seq_lens": [
+        122,
+        28,
+        103,
+        118,
+        68,
+        65,
+        41,
+        104
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 32,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        false,
+        false,
+        true,
+        false,
+        false,
+        true,
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 20,
+      "slot_mode": "inplace",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_36",
+    "config": {
+      "seq_lens": [
+        2,
+        2,
+        1,
+        4
+      ],
+      "key_dim": 256,
+      "value_dim": 512,
+      "num_value_heads": 8,
+      "kernel_size": 2,
+      "cache_hist": 2,
+      "cache_stride": 1536,
+      "cache_col_offset": 512,
+      "initial_state": [
+        false,
+        false,
+        false,
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "inplace",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "random_37",
+    "config": {
+      "seq_lens": [
+        8,
+        256,
+        32,
+        256,
+        256,
+        32,
+        96,
+        192
+      ],
+      "key_dim": 1024,
+      "value_dim": 2048,
+      "num_value_heads": 32,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 4096,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        false,
+        true,
+        false,
+        false,
+        false,
+        true,
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 20,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "k2_bfloat16_inplace_short_s7",
+    "config": {
+      "seq_lens": [
+        1,
+        2,
+        5,
+        19
+      ],
+      "key_dim": 256,
+      "value_dim": 512,
+      "num_value_heads": 8,
+      "kernel_size": 2,
+      "cache_hist": 1,
+      "cache_stride": 1024,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        true,
+        false,
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "inplace",
+      "compute_gate": true,
+      "seed": 7
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "k2_float16_histpad_offset_s7",
+    "config": {
+      "seq_lens": [
+        3,
+        64,
+        129
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 2,
+      "cache_hist": 2,
+      "cache_stride": 2816,
+      "cache_col_offset": 256,
+      "initial_state": [
+        true,
+        false,
+        true
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "disjoint",
+      "compute_gate": true,
+      "seed": 7
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "k2_float32_unaligned_neg_s7",
+    "config": {
+      "seq_lens": [
+        1,
+        7,
+        33,
+        257
+      ],
+      "key_dim": 192,
+      "value_dim": 384,
+      "num_value_heads": 12,
+      "kernel_size": 2,
+      "cache_hist": 1,
+      "cache_stride": 1024,
+      "cache_col_offset": 128,
+      "initial_state": [
+        false,
+        true,
+        true,
+        false
+      ],
+      "dtype": "float32",
+      "num_cache_slots": 16,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true,
+      "seed": 7
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "k3_bfloat16_long_single_s7",
+    "config": {
+      "seq_lens": [
+        768
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 3,
+      "cache_hist": 3,
+      "cache_stride": 2048,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "inplace",
+      "compute_gate": true,
+      "seed": 7
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "k3_float16_inplace_short_s7",
+    "config": {
+      "seq_lens": [
+        1,
+        2,
+        5,
+        19
+      ],
+      "key_dim": 256,
+      "value_dim": 512,
+      "num_value_heads": 8,
+      "kernel_size": 3,
+      "cache_hist": 2,
+      "cache_stride": 1024,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        true,
+        false,
+        true
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "inplace",
+      "compute_gate": true,
+      "seed": 7
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "k3_float32_histpad_offset_s7",
+    "config": {
+      "seq_lens": [
+        3,
+        64,
+        129
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 3,
+      "cache_hist": 3,
+      "cache_stride": 2816,
+      "cache_col_offset": 256,
+      "initial_state": [
+        true,
+        false,
+        true
+      ],
+      "dtype": "float32",
+      "num_cache_slots": 16,
+      "slot_mode": "disjoint",
+      "compute_gate": true,
+      "seed": 7
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "k4_bfloat16_unaligned_neg_s7",
+    "config": {
+      "seq_lens": [
+        1,
+        7,
+        33,
+        257
+      ],
+      "key_dim": 192,
+      "value_dim": 384,
+      "num_value_heads": 12,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 1024,
+      "cache_col_offset": 128,
+      "initial_state": [
+        false,
+        true,
+        true,
+        false
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true,
+      "seed": 7
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "k4_float16_long_single_s7",
+    "config": {
+      "seq_lens": [
+        768
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 4,
+      "cache_hist": 4,
+      "cache_stride": 2048,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "inplace",
+      "compute_gate": true,
+      "seed": 7
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "k4_float32_inplace_short_s7",
+    "config": {
+      "seq_lens": [
+        1,
+        2,
+        5,
+        19
+      ],
+      "key_dim": 256,
+      "value_dim": 512,
+      "num_value_heads": 8,
+      "kernel_size": 4,
+      "cache_hist": 3,
+      "cache_stride": 1024,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true,
+        true,
+        false,
+        true
+      ],
+      "dtype": "float32",
+      "num_cache_slots": 16,
+      "slot_mode": "inplace",
+      "compute_gate": true,
+      "seed": 7
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "k5_bfloat16_histpad_offset_s7",
+    "config": {
+      "seq_lens": [
+        3,
+        64,
+        129
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 5,
+      "cache_hist": 5,
+      "cache_stride": 2816,
+      "cache_col_offset": 256,
+      "initial_state": [
+        true,
+        false,
+        true
+      ],
+      "dtype": "bfloat16",
+      "num_cache_slots": 16,
+      "slot_mode": "disjoint",
+      "compute_gate": true,
+      "seed": 7
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "k5_float16_unaligned_neg_s7",
+    "config": {
+      "seq_lens": [
+        1,
+        7,
+        33,
+        257
+      ],
+      "key_dim": 192,
+      "value_dim": 384,
+      "num_value_heads": 12,
+      "kernel_size": 5,
+      "cache_hist": 4,
+      "cache_stride": 1024,
+      "cache_col_offset": 128,
+      "initial_state": [
+        false,
+        true,
+        true,
+        false
+      ],
+      "dtype": "float16",
+      "num_cache_slots": 16,
+      "slot_mode": "mixed_neg",
+      "compute_gate": true,
+      "seed": 7
+    },
+    "seed": 7
+  },
+  {
+    "case_name": "k5_float32_long_single_s7",
+    "config": {
+      "seq_lens": [
+        768
+      ],
+      "key_dim": 512,
+      "value_dim": 1024,
+      "num_value_heads": 16,
+      "kernel_size": 5,
+      "cache_hist": 5,
+      "cache_stride": 2048,
+      "cache_col_offset": 0,
+      "initial_state": [
+        true
+      ],
+      "dtype": "float32",
+      "num_cache_slots": 16,
+      "slot_mode": "inplace",
+      "compute_gate": true,
+      "seed": 7
+    },
+    "seed": 7
+  }
+]

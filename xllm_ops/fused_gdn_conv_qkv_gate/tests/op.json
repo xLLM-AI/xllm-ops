@@ -1,0 +1,226 @@
+[
+  {
+    "op": "FusedGdnConvQkvGate",
+    "language": "cpp",
+    "input_desc": [
+      {
+        "name": "qkv",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "bfloat16",
+          "float16",
+          "float32"
+        ]
+      },
+      {
+        "name": "conv_weight",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "bfloat16",
+          "float16",
+          "float32"
+        ]
+      },
+      {
+        "name": "conv_cache",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "bfloat16",
+          "float16",
+          "float32"
+        ]
+      },
+      {
+        "name": "cu_seqlens",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "int32"
+        ]
+      },
+      {
+        "name": "conv_read_indices",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "int32"
+        ]
+      },
+      {
+        "name": "conv_write_indices",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "int32"
+        ]
+      },
+      {
+        "name": "initial_state",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "bool"
+        ]
+      },
+      {
+        "name": "a",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "bfloat16",
+          "float16",
+          "float32"
+        ]
+      },
+      {
+        "name": "b",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "bfloat16",
+          "float16",
+          "float32"
+        ]
+      },
+      {
+        "name": "a_log",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "float32"
+        ]
+      },
+      {
+        "name": "dt_bias",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "float32"
+        ]
+      }
+    ],
+    "output_desc": [
+      {
+        "name": "q_out",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "bfloat16",
+          "float16",
+          "float32"
+        ]
+      },
+      {
+        "name": "k_out",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "bfloat16",
+          "float16",
+          "float32"
+        ]
+      },
+      {
+        "name": "v_out",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "bfloat16",
+          "float16",
+          "float32"
+        ]
+      },
+      {
+        "name": "g_out",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "bfloat16",
+          "float16",
+          "float32"
+        ]
+      },
+      {
+        "name": "beta_out",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "bfloat16",
+          "float16",
+          "float32"
+        ]
+      },
+      {
+        "name": "conv_cache_out",
+        "param_type": "required",
+        "format": [
+          "ND"
+        ],
+        "type": [
+          "bfloat16",
+          "float16",
+          "float32"
+        ]
+      }
+    ],
+    "attr_desc": [
+      {
+        "name": "key_dim",
+        "param_type": "required",
+        "type": "int"
+      },
+      {
+        "name": "value_dim",
+        "param_type": "required",
+        "type": "int"
+      },
+      {
+        "name": "compute_gate",
+        "param_type": "optional",
+        "type": "bool",
+        "default_value": true
+      },
+      {
+        "name": "cache_col_offset",
+        "param_type": "optional",
+        "type": "int",
+        "default_value": 0
+      }
+    ]
+  }
+]
