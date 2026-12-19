@@ -274,6 +274,8 @@ private:
     __aicore__ __inline__ void form_diagmat(__ubuf__ float * diagmataddr, __ubuf__ float * vecaddr,
         __gm__ float * gm_addr, int step, int rowsPerDiag, int32_t local_section_start_line_offset,
         int32_t ping_pong_flag, int type);
+    __aicore__ __inline__ void StoreLogSumExpFp32(__gm__ float *dst, __ubuf__ float *rowSum,
+        __ubuf__ float *rowMaxFp32, __ubuf__ float *logSum, int32_t rows);
     __aicore__ __inline__ void StoreLogSumExp(__gm__ float *dst, __ubuf__ float *rowSum,
         __ubuf__ INPUT_T *rowMax, __ubuf__ float *scratch, int32_t rows);
 
@@ -660,6 +662,9 @@ VectorForward<INPUT_T, IF_BF16, WORKSPACE_T>::RunBfloat16() {
                   1,
                   8,
                   8);
+            // The final section includes the rescaled sum from all preceding K/V blocks.
+            StoreLogSumExpFp32(log_sum_max_gm + section.rowmaxOffset[index] + row,
+                               sums, maxima, temporary, rows);
           }
           set_flag(PIPE_MTE3, PIPE_V, EVENT_ID1);
           __set_mask(64);
@@ -1903,6 +1908,14 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
     }
     set_flag(PIPE_S, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
+    StoreLogSumExpFp32(dst, rowSum, rowMaxFp32, logSum, rows);
+    }
+}
+
+template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inline__ void VectorForward<INPUT_T,
+    IF_BF16, WORKSPACE_T>::StoreLogSumExpFp32(__gm__ float *dst, __ubuf__ float *rowSum,
+    __ubuf__ float *rowMaxFp32, __ubuf__ float *logSum, int32_t rows)
+{
     __set_mask(rows);
     vln(logSum, rowSum, 1, 1, 1, 8, 8);
     pipe_barrier(PIPE_V);
@@ -1914,7 +1927,6 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
     copy_ubuf_to_gm(dst, logSum, 0, 1, rows * SIZE_FP32 / BYTES_PER_BLOCK, 0, 0);
     set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-    }
 }
 
 template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inline__ void VectorForward<INPUT_T,
