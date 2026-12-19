@@ -75,6 +75,9 @@ and invokes `aclnnFusedGdnConvQkvGateGetWorkspaceSize` / `aclnnFusedGdnConvQkvGa
   (64-column vector chunks, multiple chunks per stripe).
 - In-place safety: cache writes touch only `write_idx` slot, `[cache_col_offset, cache_col_offset+conv_dim)`
   columns and rows `[0, hist)` (plus `[hist, H)` zeroing); prefix is loaded before write-back.
+  Input contract (taskbook §2.1): valid write slots are pairwise distinct and must not overlap any
+  other sequence's read slot; only same-sequence `read == write` is allowed, so sequential in-place
+  updates never clobber a prefix still needed by a later sequence.
 - Gate: padded row layout (`HG = align_up(HV, 16)`) with vectorized tiled `dt_bias` / `-exp(a_log)`
   buffers (no scalar UB loops); numerically stable `softplus = max(x,0) + log(1+exp(-|x|))`;
   `sigmoid` via `Div` for FP32 accuracy.

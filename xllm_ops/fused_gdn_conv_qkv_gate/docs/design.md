@@ -15,6 +15,8 @@
 6. 门控（`compute_gate=true`）：`x = fp32(a)+dt_bias`，`softplus(x) = max(x,0) + log1p(exp(-|x|))`，其中 `log1p(u)` 采用补偿计算 `ln(1+u) + r/(1+u)`、`r = u - (fl(1+u)-1)`，在 `u` 极小时仍保留负半轴尾部；`g_out = -exp(a_log)*softplus(x)`，`beta_out = sigmoid(fp32(b))`，舍入到 qkv dtype；`false` 时跳过。
 7. 空输入（`num_tokens==0` 或 `num_seqs==0`）安全返回。
 
+输入约束（任务书 §2.1）：批内不同序列的有效写槽位须互异，且不得与其他序列的读槽位冲突；仅允许同一序列 `read == write`。kernel 按序列顺序先读 prefix 再写回，依赖该契约保证后续序列读取的仍是调用前的原始历史；跨序列共享读槽位并同时被其他序列写入属于调用方违约输入。
+
 ## 2. 接口设计
 
 11 个输入、6 个输出、4 个属性，顺序与 op.json / 任务书 §2.3 一致：
