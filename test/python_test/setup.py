@@ -24,6 +24,25 @@ ext = NpuExtension(
 )
 exts.append(ext)
 
+# Keep libshmem out of the regular test module, including the Router test.
+# Only the distributed EC fixtures import this optional extension.
+shmem_home = os.getenv("SHMEM_HOME_PATH")
+if not shmem_home and os.getenv("CATCCOS_PATH"):
+    shmem_home = os.path.join(os.environ["CATCCOS_PATH"], "3rdparty/shmem/install")
+if shmem_home and os.path.isfile(os.path.join(shmem_home, "shmem/include/shmem.h")):
+    shmem = os.path.join(shmem_home, "shmem")
+    exts.append(NpuExtension(
+        name="mega_moe_ec_test_lib",
+        sources=[os.path.join(BASE_DIR, "mega_moe_ec_ops.cpp")],
+        include_dirs=[
+            os.path.join(PYTORCH_NPU_INSTALL_PATH, "include/third_party/acl/inc"),
+            os.path.join(shmem, "include"),
+            os.path.join(BASE_DIR, "../../xllm_ops/mega_moe_ec/common"),
+        ],
+        library_dirs=[os.path.join(shmem, "lib")],
+        libraries=["shmem"],
+    ))
+
 setup(
     name="custom_ops",
     version='1.0',
