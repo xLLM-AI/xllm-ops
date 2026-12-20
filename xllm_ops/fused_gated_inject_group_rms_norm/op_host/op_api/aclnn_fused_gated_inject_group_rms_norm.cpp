@@ -207,7 +207,8 @@ aclnnStatus aclnnFusedGatedInjectGroupRmsNormGetWorkspaceSize(
     auto viewCopyResidual = l0op::ViewCopy(residualOutResult, residualOutOut, uniqueExecutor.get());
     CHECK_RET(viewCopyResidual != nullptr, ACLNN_ERR_INNER_NULLPTR);
 
-    *workspaceSize = uniqueExecutor->GetWorkspaceSize();
+    // R04: zero extra HBM workspace (kernel uses (void)workspace); was uniqueExecutor->GetWorkspaceSize()
+    *workspaceSize = 0;
     uniqueExecutor.ReleaseTo(executor);
     return ACLNN_SUCCESS;
 }

@@ -126,9 +126,27 @@ __aicore__ inline void ReduceSumRow(const LocalTensor<float>& src, const LocalTe
         repeatTimes = 1;
     }
 #if defined(__CCE_AICORE__) && __CCE_AICORE__ == 220
+    uint32_t P = 8;
+    while (P < repeatTimes) {
+        P <<= 1;
+    }
+    Duplicate(work, 0.0f, P);
+    PipeBarrier<PIPE_V>();
     WholeReduceSum<float, false>(work, src, FP32_LANES_PER_REPEAT, static_cast<int32_t>(repeatTimes), 1, 1,
                                  FP32_PER_BLOCK);
-#endif
+    for (uint32_t step = 8; step < P; step <<= 1) {
+        PipeBarrier<PIPE_V>();
+        Add(work, work, work[step], P - step);
+    }
+    SetFlag<HardEvent::V_S>(EVENT_ID0);
+    WaitFlag<HardEvent::V_S>(EVENT_ID0);
+    float acc = 0.0f;
+    const uint32_t lanes = 8 < repeatTimes ? 8 : repeatTimes;
+    for (uint32_t i = 0; i < lanes; ++i) {
+        acc += work.GetValue(i);
+    }
+    sumOut = acc;
+#else
     SetFlag<HardEvent::V_S>(EVENT_ID0);
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
     float acc = 0.0f;
@@ -136,6 +154,7 @@ __aicore__ inline void ReduceSumRow(const LocalTensor<float>& src, const LocalTe
         acc += work.GetValue(i);
     }
     sumOut = acc;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -173,9 +192,9 @@ __aicore__ inline float ComputeInvRms(const LocalTensor<float>& work, float sumS
 __aicore__ inline void GatedInject(const LocalTensor<float>& combRow, const LocalTensor<float>& outRow,
                                    const LocalTensor<float>& tmpRow, float gateValue, uint32_t count)
 {
-    Muls(tmpRow, outRow, gateValue, count);
-    PipeBarrier<PIPE_V>();
-    Add(combRow, combRow, tmpRow, count);
+    // R10: 单 pass 门控注入 dst = dst + gate * out（Axpy level-2 count 形态）
+    (void)tmpRow;
+    Axpy(combRow, outRow, gateValue, count);
     PipeBarrier<PIPE_V>();
 }
 

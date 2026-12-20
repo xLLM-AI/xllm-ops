@@ -68,6 +68,14 @@ public:
         pipe_->InitBuffer(inGateQ, 1, gateAlign * sizeof(T));
         pipe_->InitBuffer(outResQ, QUEUE_DEPTH, groupAlign * sizeof(T));
         pipe_->InitBuffer(outNormQ, QUEUE_DEPTH, groupAlign * sizeof(T));
+        gammaCacheFloats = static_cast<uint64_t>(numStreams) * groupAlign;
+        {
+            // R11-A: UB 预算按真实固定占用扣减（3 行 fp32 + work 256f + gateFp32 1 行 + 5 条 depth-2 队列 + gate 1 队列 + 1024B 余量），取消 49152 封顶
+            uint64_t fixedExact = 3ull * groupAlign * sizeof(float) + REDUCE_WORK_FLOATS * sizeof(float) + gateAlign * sizeof(float) + (10ull * groupAlign + gateAlign) * sizeof(T) + 1024ull;
+            uint64_t limit = (static_cast<uint64_t>(GAMMA_UB_BUDGET) > fixedExact) ? (static_cast<uint64_t>(GAMMA_UB_BUDGET) - fixedExact) : 0ull;
+            cacheGamma = (gammaCacheFloats * sizeof(float) <= limit);
+        }
+        pipe_->InitBuffer(gammaCacheBuf, cacheGamma ? gammaCacheFloats * sizeof(float) : 32);
     }
 
     __aicore__ inline void Process()
@@ -80,6 +88,9 @@ public:
         LocalTensor<float> wRow = wRowBuf.Get<float>();
         LocalTensor<float> work = workBuf.Get<float>();
         LocalTensor<float> gateF32 = gateFp32Buf.Get<float>();
+        if (cacheGamma) {
+            PreloadGamma();
+        }
 
         for (uint32_t t = 0; t < tokensThisCore; ++t) {
             LoadOutputRow(outRow, t);
@@ -87,13 +98,38 @@ public:
             for (uint32_t h = 0; h < numStreams; ++h) {
                 const float g = gateF32.GetValue(h);
                 ProcessOneStream(outRow, combRow, wRow, work, t, h, g);
-                PipeBarrier<PIPE_ALL>();  // fixC: wait MTE3 out before next stream reuses UB
+                // R07: per-stream PipeBarrier<PIPE_ALL> removed; rely on TQue depth-2 event sync
             }
         }
     }
 
 private:
     static constexpr uint32_t QUEUE_DEPTH = 2;
+    static constexpr uint32_t GAMMA_CACHE_MAX_BYTES = 49152;
+    static constexpr uint32_t GAMMA_UB_BUDGET = 163840;
+
+    // R09: 每核只读一次 weight（按 stream），gamma 驻 UB 供全部 token 复用
+    __aicore__ inline void PreloadGamma()
+    {
+        LocalTensor<float> cache = gammaCacheBuf.Get<float>();
+        for (uint32_t h = 0; h < numStreams; ++h) {
+            LocalTensor<T> wRaw = inWQ.AllocTensor<T>();
+            CopyInRow<T>(wRaw, wGm[h * groupSize], groupSize, groupAlign);
+            inWQ.EnQue(wRaw);
+            wRaw = inWQ.DeQue<T>();
+            LocalTensor<float> gRow = cache[h * groupAlign];
+            if constexpr (std::is_same<T, float>::value) {
+                DataCopy(gRow, wRaw, groupAlign);
+            } else {
+                Cast(gRow, wRaw, RoundMode::CAST_NONE, groupAlign);
+            }
+            PipeBarrier<PIPE_V>();
+            ZeroTail(gRow, groupSize, groupAlign);
+            inWQ.FreeTensor(wRaw);
+            BuildGamma(gRow, addGammaOffset, groupAlign);
+            PipeBarrier<PIPE_V>();
+        }
+    }
 
     __aicore__ inline void LoadOutputRow(const LocalTensor<float>& outRow, uint32_t t)
     {
@@ -147,10 +183,13 @@ private:
         ZeroTail(combRow, groupSize, groupAlign);
         inResQ.FreeTensor(resRaw);
 
-        // 2) weight row -> wRaw (queue), 先在 wRow 上做门控注入临时区
-        LocalTensor<T> wRaw = inWQ.AllocTensor<T>();
-        CopyInRow<T>(wRaw, wGm[h * groupSize], groupSize, groupAlign);
-        inWQ.EnQue(wRaw);
+        // 2) weight row -> wRaw (queue), 先在 wRow 上做门控注入临时区（R09: gamma 已缓存则跳过）
+        LocalTensor<T> wRaw;
+        if (!cacheGamma) {
+            wRaw = inWQ.AllocTensor<T>();
+            CopyInRow<T>(wRaw, wGm[h * groupSize], groupSize, groupAlign);
+            inWQ.EnQue(wRaw);
+        }
 
         // 3) combRow = residual + gate * output
         GatedInject(combRow, outRow, wRow, gateValue, groupAlign);
@@ -174,22 +213,27 @@ private:
         ReduceSumRow(wRow, work, groupAlign, sumSq);
         const float invRms = ComputeInvRms(work, sumSq, invGroupSize, epsilon);
 
-        // 6) gamma = fp32(weight) (+1) -> wRow
-        wRaw = inWQ.DeQue<T>();
-        if constexpr (std::is_same<T, float>::value) {
-            DataCopy(wRow, wRaw, groupAlign);
+        // 6) gamma row: R09 缓存路径直接取 UB 驻留行，否则逐 token 载入
+        LocalTensor<float> gRow = wRow;
+        if (cacheGamma) {
+            gRow = gammaCacheBuf.Get<float>()[h * groupAlign];
         } else {
-            Cast(wRow, wRaw, RoundMode::CAST_NONE, groupAlign);
+            wRaw = inWQ.DeQue<T>();
+            if constexpr (std::is_same<T, float>::value) {
+                DataCopy(wRow, wRaw, groupAlign);
+            } else {
+                Cast(wRow, wRaw, RoundMode::CAST_NONE, groupAlign);
+            }
+            PipeBarrier<PIPE_V>();
+            ZeroTail(wRow, groupSize, groupAlign);
+            inWQ.FreeTensor(wRaw);
+            BuildGamma(wRow, addGammaOffset, groupAlign);
         }
-        PipeBarrier<PIPE_V>();
-        ZeroTail(wRow, groupSize, groupAlign);
-        inWQ.FreeTensor(wRaw);
-        BuildGamma(wRow, addGammaOffset, groupAlign);
 
         // 7) normed = combRow * invRms * gamma -> cast -> GM
         Muls(combRow, combRow, invRms, groupAlign);
         PipeBarrier<PIPE_V>();
-        Mul(combRow, combRow, wRow, groupAlign);
+        Mul(combRow, combRow, gRow, groupAlign);
         PipeBarrier<PIPE_V>();
 
         LocalTensor<T> norm = outNormQ.AllocTensor<T>();
@@ -206,7 +250,9 @@ private:
 
     TPipe* pipe_;
     GlobalTensor<T> resGm, outGm, gateGm, wGm, normGm, resOutGm;
-    TBuf<TPosition::VECCALC> outRowBuf, combRowBuf, wRowBuf, workBuf, gateFp32Buf;
+    TBuf<TPosition::VECCALC> outRowBuf, combRowBuf, wRowBuf, workBuf, gateFp32Buf, gammaCacheBuf;
+    bool cacheGamma = false;
+    uint64_t gammaCacheFloats = 0;
     TQue<QuePosition::VECIN, 2> inOutQ, inResQ, inWQ, inGateQ;
     TQue<QuePosition::VECOUT, 2> outResQ, outNormQ;
 
