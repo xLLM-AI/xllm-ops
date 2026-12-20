@@ -205,6 +205,10 @@ def ecr_token_routing_statistics_npu(prob, tau_val, tau_idx, seq_lengths=()):
         prob, tau_val, tau_idx, seq_lengths)
 
 
+def mega_moe_ec_router_npu(x, weight, weight_nz):
+    return custom_ops_lib.mega_moe_ec_router(x, weight, weight_nz)
+
+
 # moe_fused_add_topk (MoE fused sigmoid + group topk routing)
 def moe_fused_add_topk_npu(x, add_num, group_num, group_topk, top_n, top_k,
                            mapping_num=None, mapping_table=None,

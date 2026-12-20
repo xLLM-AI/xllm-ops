@@ -11,3 +11,6 @@
 [submodule "third_party/ops-transformer"]
 	path = third_party/ops-transformer
 	url = https://gitcode.com/cann/ops-transformer.git
+[submodule "third_party/catccos"]
+	path = third_party/catccos
+	url = https://gitcode.com/cann/catccos.git

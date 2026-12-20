@@ -196,6 +196,31 @@ patch_catlass_compat() {
     echo "[INFO] catlass patch: fixed $((before - after)) occurrence(s) in block_epilogue_dequant.hpp"
 }
 
+# Initialize only missing build inputs. Each operator owns its own optional
+# dependencies. Avoid a recursive checkout of unrelated compiler toolchains.
+prepare_build_submodules() {
+    # An exported source tree can already have all required inputs vendored.
+    [[ -e "${BASE_DIR}/.git" ]] || return 0
+    local -a missing=()
+    local third_party="${BASE_DIR}/third_party"
+    if [[ ! -f "${third_party}/catlass/include/catlass/catlass.hpp" ]]; then
+        missing+=(third_party/catlass)
+    fi
+    if [[ ! -d "${third_party}/pto-isa/include" ]]; then
+        missing+=(third_party/pto-isa)
+    fi
+    if [[ "${BUILD_FLASH}" == true && ! -f "${third_party}/flash-linear-attention-npu/requirements.txt" ]]; then
+        missing+=(third_party/flash-linear-attention-npu)
+    fi
+    if [[ "${BUILD_TRANSFORMER}" == true && ! -f "${third_party}/ops-transformer/requirements.txt" ]]; then
+        missing+=(third_party/ops-transformer)
+    fi
+    if (( ${#missing[@]} )); then
+        echo "[INFO] Initializing build dependencies: ${missing[*]}"
+        git -C "${BASE_DIR}" submodule update --init -- "${missing[@]}"
+    fi
+}
+
 # ============================================================================
 # 环境准备：设置编译器、清理打包产物
 # ============================================================================
@@ -213,6 +238,7 @@ prepare_build_env() {
     $CC --version
     $CXX --version
 
+    prepare_build_submodules
     # 修正 catlass 第三方依赖的宏不兼容问题（仅限单文件、幂等）
     patch_catlass_compat
 
