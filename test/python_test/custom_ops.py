@@ -441,11 +441,12 @@ def hc_pre_inv_rms_npu(x, epsilon=1e-6):
 def laser_attention_npu(query, key, value, scale_value, head_num,
                         input_layout="BNSD", atten_mask=None, alibi_mask=None,
                         drop_mask=None, keep_prob=1.0, pre_tokens=2147483647,
-                        next_tokens=1, is_high_precision=True):
+                        next_tokens=1, is_high_precision=True, return_lse=False):
+    """Return (lse, output). Request FP32 LSE for merging Ring blocks, otherwise lse is None."""
     return custom_ops_lib.laser_attention(
         query, key, value, atten_mask, alibi_mask, drop_mask,
         scale_value, head_num, input_layout, keep_prob, pre_tokens,
-        next_tokens, is_high_precision,
+        next_tokens, is_high_precision, return_lse,
     )
 
 

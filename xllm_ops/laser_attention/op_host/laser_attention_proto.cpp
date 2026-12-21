@@ -26,17 +26,16 @@ static ge::graphStatus LaserAttentionInferShape(gert::InferShapeContext *context
         return ge::GRAPH_FAILED;
     }
     gert::Shape *softmaxOut = context->GetOutputShape(0);
-    if (softmaxOut == nullptr) {
-        return ge::GRAPH_FAILED;
-    }
     int32_t queryDimNum = static_cast<int32_t>(queryShape->GetDimNum());
     if (queryDimNum < 4) { // query dim num is 4
         return ge::GRAPH_FAILED;
     }
-    softmaxOut->SetDimNum(queryDimNum - 1);
-    softmaxOut->SetDim(0, queryShape->GetDim(0));
-    softmaxOut->SetDim(1, queryShape->GetDim(1));
-    softmaxOut->SetDim(2, queryShape->GetDim(2));    // index is 2
+    if (softmaxOut != nullptr) {
+        softmaxOut->SetDimNum(3);
+        for (int32_t i = 0; i < 3; ++i) {
+            softmaxOut->SetDim(i, queryShape->GetDim(i));
+        }
+    }
 
     gert::Shape *attnOut = context->GetOutputShape(1);
     if (attnOut == nullptr) {

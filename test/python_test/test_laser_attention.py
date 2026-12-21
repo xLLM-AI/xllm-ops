@@ -22,7 +22,7 @@ by the wan2.2 model. Inputs query/key/value use the BNSD layout
     scores = query @ key^T * scale_value          # [B, N, Sq, Sk]
     probs  = softmax(scores, dim=-1)
     attention_out = probs @ value                  # [B, N, Sq, D]  (fp32)
-    softmax_log_max_sum = logsumexp(scores, -1)    # [B, N, Sq]      (fp32)
+    softmax_log_max_sum = logsumexp(scores, -1) if return_lse else None    # [B, N, Sq]      (fp32)
 
 Internally the kernel accumulates in fp16, so the golden reference is computed
 in fp16 for the matmuls and softmax to stay close to the device numerics.
@@ -65,6 +65,7 @@ def _laser_attention_golden(query, key, value, scale_value):
         (1, 8, 128, 128, torch.float16),
         (2, 8, 256, 128, torch.float16),
         (1, 16, 512, 128, torch.float16),
+        (1, 3, 1024, 128, torch.bfloat16),
     ],
 )
 def test_laser_attention_npu(batch, head_num, seq_len, head_dim, dtype):
@@ -83,14 +84,11 @@ def test_laser_attention_npu(batch, head_num, seq_len, head_dim, dtype):
 
     exp_lse, exp_out = _laser_attention_golden(query, key, value, scale_value)
 
-    lse_npu, out_npu = custom_ops.laser_attention_npu(
-        query.npu(),
-        key.npu(),
-        value.npu(),
-        scale_value,
-        head_num,
-        input_layout="BNSD",
-    )
+    args = (query.npu(), key.npu(), value.npu(), scale_value, head_num)
+    default_lse, default_out = custom_ops.laser_attention_npu(*args)
+    assert default_lse is None
+    lse_npu, out_npu = custom_ops.laser_attention_npu(*args, return_lse=True)
+    torch.testing.assert_close(default_out.cpu(), out_npu.cpu(), atol=0, rtol=0)
 
     out_npu = out_npu.cpu().to(torch.float32)
     lse_npu = lse_npu.cpu().to(torch.float32)
@@ -101,3 +99,36 @@ def test_laser_attention_npu(batch, head_num, seq_len, head_dim, dtype):
     # Ring attention weighs the partial output of each K/V block with it, so it must be
     # written; the scores are accumulated in fp16, hence the loose absolute tolerance.
     torch.testing.assert_close(lse_npu, exp_lse, atol=5e-2, rtol=1e-2)
+
+
+def test_laser_attention_ring_lse():
+    """Merge two disjoint K/V blocks using only each block's output and LSE."""
+    torch_npu.npu.set_device(int(os.getenv("NPU_DEVICE_ID", os.getenv("ASCEND_DEVICE_ID", "0"))))
+    torch.manual_seed(12345)
+    heads, rows, dim = 3, 512, 128
+    q = (torch.randn(1, heads, rows, dim) * 0.25).bfloat16()
+    k = (torch.randn(2, 1, rows, dim) * 0.25).bfloat16()
+    v = (torch.randn(2, 1, rows, dim) * 0.25).half()
+    # Unequal softmax masses make an unweighted average fail this test.
+    k[1] += 0.5
+    v[1] += 0.75
+    scale = dim ** -0.5
+    q_npu = q.npu()
+    stats, outputs = [], []
+    for ki, vi in zip(k.split(1), v.split(1)):
+        args = (q_npu, ki.npu(), vi.npu(), scale, heads)
+        absent, plain = custom_ops.laser_attention_npu(*args, return_lse=False)
+        assert absent is None
+        lse, partial = custom_ops.laser_attention_npu(*args, return_lse=True)
+        torch.testing.assert_close(plain.cpu(), partial.cpu(), atol=0, rtol=0)
+        expected_lse, _ = _laser_attention_golden(q, ki, vi, scale)
+        torch.testing.assert_close(lse.cpu(), expected_lse, atol=5e-2, rtol=1e-2)
+        stats.append(lse)
+        outputs.append(partial)
+    # With log(sum(exp(scores))) as the log weight, the multiplicative factor is one.
+    log_weights = torch.cat(stats)
+    merged = custom_ops.ring_attention_merge_npu(
+        torch.cat(outputs), log_weights, torch.ones_like(log_weights))
+    _, expected = _laser_attention_golden(
+        q, k.view(1, 1, -1, dim), v.view(1, 1, -1, dim), scale)
+    torch.testing.assert_close(merged.cpu().float(), expected[0], atol=1e-2, rtol=1e-2)

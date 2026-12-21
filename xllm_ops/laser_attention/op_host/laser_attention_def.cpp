@@ -49,7 +49,7 @@ public:
                 .Format({ge::FORMAT_ND, ge::FORMAT_ND});
         // （qseqlen，1）
         this->Output("softmax_log_max_sum")
-                .ParamType(REQUIRED)
+                .ParamType(OPTIONAL)
                 .DataType({ge::DT_FLOAT, ge::DT_FLOAT})
                 .Format({ge::FORMAT_ND, ge::FORMAT_ND});
         this->Output("attention_out")
@@ -93,7 +93,7 @@ public:
         a3.Input("alibi_mask").ParamType(OPTIONAL).DataType(qk).Format(nd);
         a3.Input("drop_mask").ParamType(OPTIONAL).DataType(
             {ge::DT_UINT8, ge::DT_UINT8, ge::DT_UINT8}).Format(nd);
-        a3.Output("softmax_log_max_sum").ParamType(REQUIRED).DataType(
+        a3.Output("softmax_log_max_sum").ParamType(OPTIONAL).DataType(
             {ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT}).Format(nd);
         a3.Output("attention_out").ParamType(REQUIRED).DataType(out).Format(nd);
         this->AICore().AddConfig("ascend910_93", a3);
