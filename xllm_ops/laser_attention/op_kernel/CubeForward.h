@@ -100,22 +100,35 @@ private:
                N == 3 && G == 1 && D == 128 && !qk_triangle && !sparseMode && ky == 2;
     }
 
-    __aicore__ __inline__ void ComputeQueryPair(__cbuf__ TYPE *k,
-                                               __gm__ WORKSPACE_TYPE *scores) {
+    __aicore__ __inline__ void ComputeQueryPair(__cbuf__ TYPE *k, __gm__ WORKSPACE_TYPE *scores,
+                                               int recycleK, bool firstKey) {
         auto l0b = ping_pong_flag_l0_b_ ? l0_b_pong_ : l0_b_ping_;
         const auto event = ping_pong_flag_l0_b_ + 2;
         wait_flag(PIPE_M, PIPE_MTE1, event);
         load_cbuf_to_cb(l0b, k, 0, 64, 1, 0, 0, false, inc);
+        set_flag(PIPE_MTE1, PIPE_MTE2, recycleK);
         set_flag(PIPE_MTE1, PIPE_M, event);
         wait_flag(PIPE_MTE1, PIPE_M, event);
-        mad(l0_c_ping_, l0_a_ping_, l0b, 128, 128, 128, 3, 0, 0, 1);
-        copy_matrix_cc_to_gm(scores, l0_c_ping_, 0, 128, 128, 128, 128,
-                             3, F322F16, 0, false, true);
-        mad(l0_c_pong_, l0_a_pong_, l0b, 128, 128, 128, 3, 0, 0, 1);
+        // Start the upper query half as soon as K is in L0B. Overlap
+        // the remaining Q load with those MADs on the first key tile.
+        constexpr int panel = 64;
+#pragma unroll
+        for (int i = 0; i < 256; i += panel) {
+            if (i == 128 && firstKey) {
+                auto query = reinterpret_cast<__cbuf__ TYPE *>(192 * 1024);
+                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+                load_cbuf_to_ca(l0_a_ping_, query, 0, 64, 1, 0, 0, false, inc);
+                set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+                wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
+            }
+            const int row = (i + 128) % 256;
+            auto accum = l0_c_ping_ + row * 128;
+            mad(accum, l0_a_ping_ + row * 128, l0b, panel, 128, 128, 3, 0, 0, 1);
+            copy_matrix_cc_to_gm(scores + row * 128, accum, 0, 128, panel, 128, panel,
+                                 3, F322F16, 0, false, true);
+        }
         set_flag(PIPE_M, PIPE_MTE1, event);
         ping_pong_flag_l0_b_ = 1 - ping_pong_flag_l0_b_;
-        copy_matrix_cc_to_gm(scores + 128 * 128, l0_c_pong_, 0, 128, 128, 128, 128,
-                             3, F322F16, 0, false, true);
     }
 
     __aicore__ __inline__ void cube1_base_matmul(
@@ -269,12 +282,82 @@ private:
     int32_t column_remain;
 
     bool panel_acc_ = false;
+    // The two 16 KiB diagonal panels leave [288,384) KiB in L1 for
+    // three V tiles. QK(r) prefetches V for PV(r-1). The final drain
+    // and split sections use the ordinary load when the GM key differs.
+    __gm__ ValueType* upcoming_ = nullptr;
+    __gm__ ValueType* primed_ = nullptr;
+    // Reuse the third V slot for the first tile after a section boundary.
+    // The last drain can miss this prefetch, so match the actual GM address.
+    __gm__ ValueType* nextSection_ = nullptr;
+    __gm__ ValueType* stagedSection_ = nullptr;
+    int32_t upcomingK_ = 0;
+    int32_t primedK_ = 0;
+    int kFirstV = 2;
+    int kSecondV = 12;
+    int kThirdV = 22;
+
+    __aicore__ inline __cbuf__ ValueType* ValueSlot(int slot) {
+        return reinterpret_cast<__cbuf__ ValueType*>((uintptr_t)((288 + slot * 32) * 1024));
+    }
+    __aicore__ inline void LoadValue(__cbuf__ ValueType* dst, __gm__ ValueType* src) {
+        if (packedValue_) {
+            linearTile(dst, src);
+        } else {
+            copy_gm_to_cbuf_multi_nd2nz_b16(dst, src, 0, 8, 16, 128, 2048, 128, 16, 1, 2048);
+        }
+    }
+    __aicore__ inline void StageValue(int idx, int slot) {
+        LoadValue(ValueSlot(slot), upcoming_ + idx * 16384);
+    }
+
+    // Two rounds can be in flight. Even/odd flags for QK are 2/7 and
+    // 9/10 (second section). P uses 6/0 for its first 128 rows, 3/5 for
+    // the first section and 4/1 for an optional second section.
+    int scoreEvent_ = AIC2AIVFLAGID;
+    __aicore__ inline void PublishScores(int64_t round) {
+        ffts_cross_core_sync(PIPE_FIX, 1 | (2 << 4) | (scoreEvent_ << 8));
+        scoreEvent_ = (round & 1) ? AIC2AIVFLAGID : 7;
+    }
+    int halfEvent_ = 6;
+    bool pendingHalf_ = false;
+    int doneEvent_ = AIV2AICFLAGID;
+    __aicore__ inline void FinishP() {
+        if (pendingHalf_) {
+            wait_flag_dev(doneEvent_);
+            doneEvent_ = 8 - doneEvent_;  // 3 <-> 5
+            pendingHalf_ = false;
+        }
+    }
+    __aicore__ inline void BeginP(bool next) {
+        if (paired_scores_) {
+            wait_flag_dev(halfEvent_);
+            halfEvent_ = 6 - halfEvent_;
+            pendingHalf_ = true;
+        } else {
+            wait_flag_dev(AIV2AICFLAGID);
+            if (next) ffts_cross_core_sync(PIPE_FIX, 1 | (2 << 4) | (AIC2AIVFLAGID << 8));
+        }
+    }
+    // Partial PV is written to GM before the next round's QK scores.
+    // Fence that write alone so score writeback can overlap the rescale reads.
+    bool partialPvPending_ = false;
+    bool pvInL1_ = false;
+    __gm__ float* partialPv_ = nullptr;
+    __aicore__ inline void WaitPartialPv() {
+        if (partialPvPending_) {
+            wait_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID6);
+            partialPvPending_ = false;
+        }
+    }
     __gm__ TYPE* cached_query_ = nullptr;
     bool paired_scores_ = false;
-    static constexpr int stripe_ = 8;
+    static constexpr int stripe_ = 6;
+    // Reserve a 5 KiB gap after each pair of half score tiles.
+    // The two score banks use at most 64 pairs per core in total.
+    static constexpr int pad_ = 2560;
     __gm__ uint32_t* table_ = nullptr;
     bool compact_diagonal_ = false;
-    bool deferred_fix_wait_ = false;
     bool isHighPrecision = true;
     bool is_syn = false;
     int32_t last_idx = 0;
@@ -289,10 +372,8 @@ template <bool FIXED_PV, typename T_LEFT, typename T_RIGHT, typename T_OUTPUT>
 __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::cube2_matmul_op(
     const Address::PhyAddrForwardCube2Online<T_LEFT, T_RIGHT, T_OUTPUT> *src,
     int64_t src_len, int64_t vcore_num_per_head, int64_t roundId) {
-    if constexpr (FIXED_PV) {
-        deferred_fix_wait_ = true;
-    }
     panel_acc_ = FIXED_PV && paired_scores_;
+    if (!panel_acc_) FinishP();
     const int pGroup=paired_scores_ ? ((Y*F)%24==0 ? stripe_ : 1) : 1;
     const auto vectorGroups = FIXED_PV ? 1 : vcore_num_per_head;
     int64_t l1_m = CUBE2_LENGTH_M;               // 128
@@ -314,8 +395,12 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>
 
     for (int32_t idx = 0; idx < src_len; ++idx) {
         // 寻址的参数
+        if (panel_acc_ && idx == 1) {
+            wait_flag_dev((roundId & 1) ? 1 : 4);
+        }
         auto left_start_addr = src[idx].left;
         if (pGroup>1) left_start_addr += static_cast<int64_t>(cur_core_index%pGroup)*(32768-(static_cast<int64_t>(Address::MixedDenseBlocksPerRound(S2))*16384))+(pGroup-1)*(left_start_addr-src[0].left);
+        if (paired_scores_) left_start_addr += ((left_start_addr - gm_P) / 32768 - static_cast<int64_t>(Y*F)*64) * pad_;
         auto right_start_addr = src[idx].right;
         auto result_gm = src[idx].out;
         const int32_t Ky = FIXED_PV ? 2 : src[idx].ky;
@@ -328,9 +413,16 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>
         auto curr_rowsum = rowsum_diag + ((roundId % 2)* MAX_SWITCH_TIME+idx)*BASE_BLOCK_SIZE*Ky;
 
         if constexpr (!IF_BF16) {
-          if (!src[idx].onStartSection) {
-            diag_matmul(result_gm, curr_rowmax, 2, false);
-          }
+            if (panel_acc_ || src[idx].onStartSection) WaitPartialPv();
+            pvInL1_ = pvInL1_ && partialPv_ == result_gm && panel_acc_ && !src[idx].onStartSection;
+            if (!src[idx].onStartSection) {
+                if (panel_acc_) {
+                    // Dedicated L1 banks. Issue V/P loads before consuming the two banks.
+                    StageDiagOperands({curr_rowmax, result_gm, result_gm}, 1);
+                } else {
+                    diag_matmul(result_gm, curr_rowmax, 2, false);
+                }
+            }
         }
 
         // 外循环按x方向遍历
@@ -344,19 +436,25 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>
             auto l1_b_buf = reinterpret_cast<__cbuf__ T_RIGHT *>(ping_pong_flag_l1_b_ ? l1_b_pong_ : l1_b_ping_);
 
             // 左矩阵按列的方向一次搬运
+            if (!FIXED_PV || !panel_acc_ || i != 1) {
             wait_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_b_);
             if constexpr (FIXED_PV) {
-                // Eight 16x128 ND matrices, each occupying 2048 half elements.
-                // Pack K1-major in L1 so one transposed Load2D feeds L0B.
-                if (packedValue_) linearTile(l1_b_buf,right_start_addr+i*l1_k*n_); else copy_gm_to_cbuf_multi_nd2nz_b16(l1_b_buf, right_start_addr + i * l1_k * n_,
-                    0, 8, 16, 128, 2048, 128, 16, 1, 2048);
-            set_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_b_);
+                const int slot = i == kFirstV ? 0 : i == kSecondV ? 1 : i == kThirdV ? 2 : -1;
+                if (i == 0 && stagedSection_ == right_start_addr) {
+                    l1_b_buf = ValueSlot(2);
+                } else if (slot >= 0 && !(slot == 2 && stagedSection_) && primed_ && i < primedK_ && primed_ == right_start_addr) {
+                    l1_b_buf = ValueSlot(slot);
+                } else {
+                    LoadValue(l1_b_buf, right_start_addr + i * l1_k * n_);
+                }
+                set_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_b_);
             }
-            wait_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_a_ + 2);
+            }
+            if (!FIXED_PV || !panel_acc_ || i != 1) wait_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_a_ + 2);
 
             if constexpr (FIXED_PV) {
-                copy_gm_to_cbuf_multi_nd2nz_b16(l1_a_buf,
-                    left_start_addr + i * (paired_scores_ ? 2*pGroup : 1) * 128 * 128, 0, 8, 16, 128, 2048, 128, 16, 1, 2048);
+                if (!panel_acc_ || i != 1) copy_gm_to_cbuf_multi_nd2nz_b16(l1_a_buf,
+                    left_start_addr + i * (paired_scores_ ? (32768 + pad_) * pGroup : 16384), 0, 8, 16, 128, 2048, 128, 16, 1, 2048);
             } else {
             if (!l1_skip_flag) {
               copy_gm_to_cbuf_multi_nd2nz_b16(
@@ -379,11 +477,34 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>
 
             }
             if constexpr (FIXED_PV) {
-                set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+                set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID6);
+                if (panel_acc_ && i == 0 && Kx > 1) {
+                    const int nextV = 1 - ping_pong_flag_l1_b_;
+                    wait_flag(PIPE_MTE1, PIPE_MTE2, nextV);
+                    auto v1 = reinterpret_cast<__cbuf__ T_RIGHT *>(nextV ? l1_b_pong_ : l1_b_ping_);
+                    LoadValue(v1,right_start_addr + l1_k * n_);
+                    set_flag(PIPE_MTE2, PIPE_MTE1, nextV);
+                    const int nextP = 1 - ping_pong_flag_l1_a_;
+                    wait_flag(PIPE_MTE1, PIPE_MTE2, nextP + 2);
+                    auto p1 = reinterpret_cast<__cbuf__ T_LEFT *>(nextP ? l1_a_pong_ : l1_a_ping_);
+                    copy_gm_to_cbuf_multi_nd2nz_b16(p1,
+                        left_start_addr + (32768 + pad_) * pGroup, 0,8,16,128,2048,128,16,1,2048);
+                }
+                if (panel_acc_ && i == 0) {
+                    if (!src[idx].onStartSection) {
+                        // Only the second rescale needs the final AIV notification.
+                        matmul_fp32({curr_rowmax, result_gm, result_gm}, 1, false, 0);
+                        FinishP();
+                        StageDiagOperands({curr_rowmax + BASE_BLOCK_SIZE, result_gm + BASE_BLOCK_SIZE,
+                                           result_gm + BASE_BLOCK_SIZE}, 0);
+                        pvInL1_ = false;
+                    } else FinishP();
+                }
+
             }
             if constexpr (FIXED_PV) {
                 copy_gm_to_cbuf_multi_nd2nz_b16(l1_a_buf + 128 * 128,
-                    left_start_addr + i * (paired_scores_ ? 2*pGroup : 1) * 128 * 128 + line_stride, 0, 8, 16, 128, 2048, 128, 16, 1, 2048);
+                    left_start_addr + i * (paired_scores_ ? (32768 + pad_) * pGroup : 16384) + line_stride, 0, 8, 16, 128, 2048, 128, 16, 1, 2048);
             } else {
             copy_gm_to_cbuf_multi_nd2nz_b16(
                 l1_a_buf + SIZE_128 * SIZE_128,
@@ -423,7 +544,12 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>
             }
             set_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_a_ + 2);
             if constexpr (FIXED_PV) {
-            wait_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_b_);
+                if (panel_acc_ && i == 0 && !src[idx].onStartSection) {
+
+                    matmul_fp32({curr_rowmax + BASE_BLOCK_SIZE, result_gm + BASE_BLOCK_SIZE,
+                                 result_gm + BASE_BLOCK_SIZE}, 0, false, 1);
+                }
+                wait_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_b_);
             } else {
             wait_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_a_ + 2);
             }
@@ -451,7 +577,7 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>
                 if constexpr (FIXED_PV) {
                     // V has reached L0B. P can still be arriving in L1.
             set_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_b_);
-            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID6);
                 } else {
                 set_flag(PIPE_MTE1, PIPE_M, ping_pong_flag_l0_b_ + 2);
                 wait_flag(PIPE_MTE1, PIPE_M, ping_pong_flag_l0_b_ + 2);
@@ -539,7 +665,14 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>
                             wait_flag(PIPE_M, PIPE_MTE2, EVENT_ID7);
                         }
                     }
-
+                    }
+                    if constexpr (FIXED_PV) {
+                        if (panel_acc_ && last_k && j == 0 && src[idx].onEndSection) {
+                            set_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
+                            wait_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
+                            // Rescale the first half from L1 while the last PV half drains.
+                            StageDiagOperands({curr_rowsum, result_gm, result_gm}, 1);
+                        }
                     }
                     set_flag(PIPE_M, PIPE_MTE1, ping_pong_flag_l0_a_);
                     ping_pong_flag_l0_a_ = 1 - ping_pong_flag_l0_a_;
@@ -557,14 +690,15 @@ __aicore__ __inline__ void  CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>
             ping_pong_flag_l1_b_ = 1 - ping_pong_flag_l1_b_;
         }
         if constexpr (FIXED_PV) {
-            // Publish the O tile only after all of this section's fixpipe
-            // stores, without draining the QK fixpipe behind it.
+            // Either the QK prefetch or the rescale consumes this fence, never both.
             set_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID6);
+            partialPv_ = result_gm;
+            partialPvPending_ = true;
         }
         if constexpr (!IF_BF16) {
-          if (src[idx].onEndSection) {
-            diag_matmul(src[idx].out, curr_rowsum, src[idx].ky, true);
-          }
+            if (src[idx].onEndSection) {
+                diag_matmul(src[idx].out, curr_rowsum, src[idx].ky, true);
+            }
         }
         last_idx = src_len - 1;
     }
@@ -585,10 +719,20 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
     packed.SetGlobalBuffer(addr.left, DIAG_TILE_ROWS * DIAG_C0);
     AscendC::LocalTensor<float> diagonal(AscendC::TPosition::A1,
         static_cast<uint32_t>(reinterpret_cast<uintptr_t>(l1a_buf)), DIAG_TILE_ELEMS);
-    AscendC::DataCopy(diagonal, packed,
-        AscendC::DataCopyParams{DIAG_TILE_ROWS / DIAG_C0, burst_blocks, 0, dst_gap});
+    if (panel_acc_) {
+        // Four independent 32x32 diagonal panels instead of a dense 128x128 tile.
+        for (int r = 0; r < 4; ++r) {
+            AscendC::DataCopy(diagonal[r * 1024], packed[r * 256],
+                AscendC::DataCopyParams{4, burst_blocks, 0, 32});
+        }
+    } else {
+        AscendC::DataCopy(diagonal, packed,
+            AscendC::DataCopyParams{DIAG_TILE_ROWS / DIAG_C0, burst_blocks, 0, dst_gap});
+    }
     constexpr int R0 = 16;
-    copy_gm_to_cbuf_multi_nd2nz_b32s(l1b_buf, addr.right, 0, 128 / 16, R0, 128, R0 * 128, 128, R0, 1, R0 * 128);
+    if (!pvInL1_) {
+        copy_gm_to_cbuf_multi_nd2nz_b32s(l1b_buf, addr.right, 0, 128 / 16, R0, 128, R0 * 128, 128, R0, 1, R0 * 128);
+    }
     set_flag(PIPE_MTE2, PIPE_MTE1, slot ? EVENT_ID4 : EVENT_ID5);
 }
 
@@ -615,37 +759,44 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
     if (panel_acc_) {
         constexpr int tile = 32;
         constexpr int groups = 128 / tile;
-        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
-        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
-        for (int g=0; g<groups; ++g) {
-            for (int m=0; m<tile/16; ++m) {
-                // L1 is [K/8, M, 8]. L0A is packed as [M/16,K/8,16,8].
-                int row=g*tile+m*16;
-                load_cbuf_to_ca(l0a_diag+g*tile*tile+m*16*tile,
-                    l1a_buf+(g*tile/8)*128*8+row*8,0,tile/8,8,0,0,false,inc);
+        // Pipeline rescaling one 32-row panel at a time. Both halves use the same
+        // L0 locations, so the second half waits only for the panel it overwrites.
+        for (int g = 0; g < groups; ++g) {
+            if (ky_idx == 1) wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID4 + g);
+            else if (g == 0) wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
+            else if (g == 2) wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);
+            for (int r = g * 2; r < (g + 1) * 2; ++r) {
+                load_cbuf_to_cb_transpose(l0b_out + r * 2048, l1b_buf + r * 2048, 0, 8, 1, 0, inc, 7);
+            }
+            if (ky_idx == 0 && g == 0) wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            auto a = l0a_diag + g * tile * tile;
+            for (int m = 0; m < tile / 16; ++m) {
+                load_cbuf_to_ca(a + m * 16 * tile, l1a_buf + g * 1024 + m * 128,
+                                0, tile / 8, 2, 0, 0, false, inc);
+            }
+            set_flag(PIPE_MTE1, PIPE_M, EVENT_ID7);
+            wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID7);
+            // A fully padded panel needs no MAD or Fixpipe, but still returns its slot.
+            if (!copy_out || TileHasOutput(addr, g * tile)) {
+                auto block = l0_c_buf + g * tile * 128;
+                const int32_t flag = copy_out ? (IsPartialOutputTile(addr, g * tile, tile) ? 0 : 3) : 2;
+                mad(block, a, l0b_out + g * tile * 128, tile, tile, 128, flag, 0, 0, 1);
+                if (copy_out) WriteBfloatOutput(addr, block, g * tile, tile, flag);
+            }
+            if (ky_idx == 0) {
+                set_flag(PIPE_M, PIPE_MTE1, EVENT_ID4 + g);
+            } else if (g + 1 == groups / 2) {
+                // The lower half of L0B is free. The diagonal uses only lower L0A.
+                set_flag(PIPE_M, PIPE_MTE1, EVENT_ID2);
             }
         }
-        for (int r=0; r<8; ++r) {
-            load_cbuf_to_cb_transpose(l0b_out+r*2048,l1b_buf+r*2048,0,8,1,0,inc,7);
+        if (ky_idx == 1) {
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);
+            ping_pong_flag_l0_b_ = 0;
+            ping_pong_flag_l0_a_ = 1;
         }
-        if (compact_diagonal_) {
-            set_flag(PIPE_MTE1, PIPE_MTE2, ping_flag ? EVENT_ID4 : EVENT_ID5);
-        }
-        set_flag(PIPE_MTE1,PIPE_M,EVENT_ID7);
-        wait_flag(PIPE_MTE1,PIPE_M,EVENT_ID7);
-        for (int g=0; g<groups; ++g) {
-            // A fully padded tile has no Fixpipe consumer. Skip its MAD
-            // as well so the subsequent tile can reuse the L0C unit flag.
-            if (copy_out && !TileHasOutput(addr, g * tile)) continue;
-            auto block = l0_c_buf + g*tile*128;
-            const int32_t flag = copy_out ? (IsPartialOutputTile(addr, g * tile, tile) ? 0 : 3) : 2;
-            mad(block,l0a_diag+g*tile*tile,l0b_out+g*tile*128,tile,tile,128,flag,0,0,1);
-            if (copy_out) {
-                WriteBfloatOutput(addr, block, g * tile, tile, flag);
-            }
-        }
-        set_flag(PIPE_M,PIPE_MTE1,EVENT_ID7);
-        wait_flag(PIPE_M,PIPE_MTE1,EVENT_ID7);
+        set_flag(PIPE_MTE1, PIPE_MTE2, ping_flag ? EVENT_ID4 : EVENT_ID5);
         return;
     }
     int32_t ca_loops = 128 / 16;
@@ -696,8 +847,8 @@ template <typename TYPE, bool IF_BF16, typename WORKSPACE_TYPE, bool MIXED_QK>
 __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::diag_matmul(
     __gm__ float *gm_base, __gm__ float *gm_diag, int32_t ky, bool copy_out) {
     int32_t ping_flag = 1;
-    if (deferred_fix_wait_) {
-        wait_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID6);
+    if (partialPvPending_) {
+        WaitPartialPv();
     } else {
         set_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
         wait_flag(PIPE_FIX, PIPE_MTE2, EVENT_ID7);
@@ -706,7 +857,7 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
     if (compact_diagonal_) {
         // Each operand pair has its own L1 bank. MTE2 can load the second
         // pair while MTE1/Cube consumes the first.
-        StageDiagOperands({gm_diag, gm_base, gm_base}, 1);
+        if (!panel_acc_) StageDiagOperands({gm_diag, gm_base, gm_base}, 1);
         StageDiagOperands({gm_diag + BASE_BLOCK_SIZE, gm_base + BASE_BLOCK_SIZE,
             gm_base + BASE_BLOCK_SIZE}, 0);
     }
@@ -726,6 +877,14 @@ template <typename T_LEFT, typename T_RIGHT, typename T_OUTPUT>
 __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::cube1_matmul_op(
     const Address::PhyAddrForwardCube1Online<T_LEFT, T_RIGHT, T_OUTPUT> *src, int64_t src_len)
 {
+    primed_ = nullptr;
+    stagedSection_ = nullptr;
+    if (paired_scores_ && upcoming_ && src_len > 0 && src[0].kx > 0) {
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        primed_ = upcoming_;
+        primedK_ = upcomingK_;
+        stagedSection_ = nextSection_;
+    }
     const int pGroup=paired_scores_ ? ((Y*F)%24==0 ? stripe_ : 1) : 1;
     for (int32_t idx = 0; idx < src_len; ++idx) {
         auto kx = src[idx].kx;
@@ -743,6 +902,7 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
         auto gm_b = src[idx].right;
         auto gm_c = src[idx].out;
         if (pGroup>1) gm_c += static_cast<int64_t>(cur_core_index%pGroup)*(32768-(static_cast<int64_t>(Address::MixedDenseBlocksPerRound(S2))*16384))+(pGroup-1)*(gm_c-src[0].out);
+        if (paired_scores_) gm_c += ((gm_c - gm_S) / 32768 - static_cast<int64_t>(Y*F)*64) * pad_;
         bool upper_right = src[idx].upperRight;
         bool lower_left = src[idx].lowerLeft;
 
@@ -785,19 +945,34 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
             }
 
             if (paired_scores_) {
-                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+                // The previous PV consumes the two L0A halves separately.
                 wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
-                load_cbuf_to_ca(l0_a_ping_, l1_a, 0, 128, 1, 0, 0, false, inc);
+                load_cbuf_to_ca(l0_a_pong_, l1_a + 128 * 128, 0, 64, 1, 0, 0, false, inc);
             }
+            // Stagger K reads across cores. Store each score at its original column
+            // so the vector reduction still sees the same order.
+            const int shift = paired_scores_ && n_loop > 0 ? cur_core_index % n_loop : 0;
             for (int n_index = 0; n_index < n_loop; n_index++) {
+                int column = n_index + shift;
+                if (column >= n_loop) column -= n_loop;
                 bool upper_right_flag = (upper_right && n_index == n_loop - 1);
                 auto l1_b = ping_pong_flag_l1_b_ ? l1_b_pong_ : l1_b_ping_;
 
-                wait_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_b_);
+                // Q resides at 192 KiB. Borrow both unused P banks for K.
+                // Event IDs 2/3 track those same banks on the PV side.
+                int recycleK = ping_pong_flag_l1_b_;
+                if (paired_scores_) {
+                    recycleK = n_index & 3;
+                    if (recycleK == 2) l1_b = l1_a_ping_;
+                    if (recycleK == 3) l1_b = l1_a_pong_;
+                    if (recycleK == 0) l1_b = l1_b_ping_;
+                    if (recycleK == 1) l1_b = l1_b_pong_;
+                }
+                wait_flag(PIPE_MTE1, PIPE_MTE2, recycleK);
 
                 // Load B to L1
                 copy_gm_to_cbuf_multi_nd2nz_b16(l1_b,
-                    gm_b + n_index * l1_n_size_ * k_,
+                    gm_b + column * l1_n_size_ * k_,
                     0,           // sid
                     1,           // ndNum
                     l1_k_size_,  // nValue   实际拷贝的行数
@@ -809,21 +984,45 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
                     0            // dstNzMatrixStride, unused
                 );
 
-                set_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_b_);
-                wait_flag(PIPE_MTE2, PIPE_MTE1, ping_pong_flag_l1_b_);
+                set_flag(PIPE_MTE2, PIPE_MTE1, recycleK);
+                wait_flag(PIPE_MTE2, PIPE_MTE1, recycleK);
 
+                // Stagger the V copies around the FP32 prefetch at the midpoint.
+                if (idx == 0 && primed_) {
+                    if (n_index == n_loop / 8) {
+                        // Only overwriting V requires the previous PV consumer to finish.
+                        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+                        if (primedK_ > kFirstV) StageValue(kFirstV, 0);
+                    }
+                    if (n_index == n_loop * 3 / 8 && primedK_ > kSecondV) StageValue(kSecondV, 1);
+                    if (n_index == n_loop * 6 / 8) {
+                        if (stagedSection_) LoadValue(ValueSlot(2), stagedSection_);
+                        else if (primedK_ > kThirdV) StageValue(kThirdV, 2);
+                    }
+                    // The first V prefetch already waited for all previous L1 reads
+                    // (MTE1 -> MTE2, event 7). StageDiagOperands owns events 4/5.
+                    if (partialPvPending_ && n_index == n_loop / 2) {
+                        WaitPartialPv();
+                        copy_gm_to_cbuf_multi_nd2nz_b32s(l1_local_attention_ping_, partialPv_, 0, 8, 16, 128, 2048, 128, 16, 1, 2048);
+                        copy_gm_to_cbuf_multi_nd2nz_b32s(l1_local_attention_pong_, partialPv_ + BASE_BLOCK_SIZE, 0, 8, 16, 128, 2048, 128, 16, 1, 2048);
+                        pvInL1_ = true;
+                    }
+                }
                 if (paired_scores_) {
-                    ComputeQueryPair(l1_b, gm_c);
+                    ComputeQueryPair(l1_b, gm_c + column * ((32768 + pad_) * pGroup), recycleK, n_index == 0);
                 } else {
                     cube1_base_matmul(l1_a, l1_b, gm_c, ky, line_stride, upper_right_flag);
+                    set_flag(PIPE_MTE1, PIPE_MTE2, recycleK);
                 }
-
-                set_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_b_);
                 ping_pong_flag_l1_b_ = 1 - ping_pong_flag_l1_b_;
-                gm_c += paired_scores_ ? 2 * pGroup * SIZE_128 * SIZE_128 : (IF_BF16 ? SIZE_128 : SIZE_128 * SIZE_128);
+                gm_c += paired_scores_ ? 0 : (IF_BF16 ? SIZE_128 : SIZE_128 * SIZE_128);
                 // gm_b +=
             }
 
+            if (paired_scores_ && idx == 0 && src_len == 2) {
+                ffts_cross_core_sync(PIPE_FIX, 1 | (2 << 4) | (scoreEvent_ << 8));
+                scoreEvent_ = scoreEvent_ == AIC2AIVFLAGID ? 9 : 10;
+            }
             if (paired_scores_) {
                 set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
                 set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
@@ -831,6 +1030,13 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
                 set_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_a_ + 2);
                 ping_pong_flag_l1_a_ = 1 - ping_pong_flag_l1_a_;
             }
+        }
+    }
+    if constexpr (MIXED_QK) {
+        if (paired_scores_ && src_len) {
+            upcoming_ = gm_V + (src[0].right - gm_K);
+            upcomingK_ = src[0].kx;
+            nextSection_ = src_len == 2 && src[1].kx > 0 ? gm_V + (src[1].right - gm_K) : nullptr;
         }
     }
 }
@@ -987,6 +1193,14 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
         AscendC::LocalTensor<float> slots(AscendC::TPosition::A1, start, 2 * DIAG_TILE_ELEMS);
         AscendC::InitConstValue<float>(slots, {2, DIAG_TILE_ELEMS * sizeof(float) / 32, 0, 0.0f});
     }
+    if (paired_scores_) {
+        // In the compact mapping only two sections per bank are live.
+        // Keep max in slots 0/1,8/9, sum in 4/5,12/13 and mailbox in 15.
+        // The released rowsum space absorbs score padding from the right.
+        table_ = QueryBalance::Mailbox(rowmax_diag - cur_core_index * 16 * 32768);
+        rowsum_diag = rowmax_diag + 4 * 32768;
+        l1_local_diag_pong_ = l1_local_diag_ping_ + 4096;
+    }
     PresetFlag();
 
     if (Z == 1) {
@@ -999,15 +1213,16 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
             }
             if (is_syn) {
                 mode = 2;
-                sync_config = 1 | (mode << 4) | (AIC2AIVFLAGID << 8);
+                sync_config = 1 | (mode << 4) | (scoreEvent_ << 8);
                 ffts_cross_core_sync(PIPE_FIX, sync_config);
 
-                wait_flag_dev(AIV2AICFLAGID);
+                BeginP(false);
             }
 
             if (address.is_running(roundId)) {
               RunPv(roundId);
             }
+            FinishP();
             if constexpr (IF_BF16) {
               ffts_cross_core_sync(PIPE_FIX,
                                    1 | (2 << 4) | (CUBE_PV_READY_FLAG << 8));
@@ -1023,9 +1238,10 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
                 address.addrMapping_cube1(gm_Q, gm_K, gm_S,  src, src_len, roundId);
                 cube1_matmul_op(src, src_len);
             }
+            if (paired_scores_) PublishScores(roundId);
 
             if (is_syn) {
-                if (roundId == 0) {
+                if (!paired_scores_ && roundId == 0) {
                     mode = 2;  // inner-group aic/aiv sync
                     sync_config = 1 | (mode << 4) | (AIC2AIVFLAGID << 8);
                     ffts_cross_core_sync(PIPE_FIX, sync_config);
@@ -1050,13 +1266,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
             }
 
 
-            if (is_syn) {
-                wait_flag_dev(AIV2AICFLAGID);
-                mode = 2;  // inner-group aic/aiv sync
-                sync_config = 1 | (mode << 4) | (AIC2AIVFLAGID << 8);
-                ffts_cross_core_sync(PIPE_FIX, sync_config);
-            }
-
+            if (is_syn) BeginP(true);
             if constexpr (IF_BF16) {
               // Reuse a PV slot only after the vector consumed it two rounds
               // ago.
@@ -1067,6 +1277,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
             if (address.is_running(roundId - 2)) {
               RunPv(roundId - 2);
             }
+            FinishP();
             if constexpr (IF_BF16) {
               ffts_cross_core_sync(PIPE_FIX,
                                    1 | (2 << 4) | (CUBE_PV_READY_FLAG << 8));
@@ -1078,19 +1289,12 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
                 address.addrMapping_cube1(gm_Q, gm_K, gm_S,  src, src_len, roundId);
                 cube1_matmul_op(src, src_len);
             }
+            if (paired_scores_) PublishScores(roundId);
         }
 
         /**** (cube2 + cube3) * 2 ****/
         for (int64_t roundId = 0; roundId < 2; roundId++) {
-            if (is_syn) {
-                wait_flag_dev(AIV2AICFLAGID);
-                if (roundId == 0) {
-                    mode = 2;  // inner-group aic/aiv sync
-                    sync_config = 1 | (mode << 4) | (AIC2AIVFLAGID << 8);
-                    ffts_cross_core_sync(PIPE_FIX, sync_config);
-                }
-            }
-
+            if (is_syn) BeginP(roundId == 0);
             if constexpr (IF_BF16) {
               if (roundId + Z > 3) {
                 wait_flag_dev(VECTOR_OUTPUT_READY_FLAG);
@@ -1099,6 +1303,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
             if (address.is_running(roundId + Z - 2)) {
               RunPv(roundId + Z - 2);
             }
+            FinishP();
             if constexpr (IF_BF16) {
               ffts_cross_core_sync(PIPE_FIX,
                                    1 | (2 << 4) | (CUBE_PV_READY_FLAG << 8));
@@ -1112,6 +1317,7 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Run
         wait_flag_dev(VECTOR_OUTPUT_READY_FLAG);
       }
     }
+    WaitPartialPv();
     ClearFlag();
 }
 
@@ -1181,6 +1387,9 @@ __aicore__ inline void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>::Ini
     }
 
     cur_core_index = get_block_idx();
+    kThirdV += cur_core_index & 3;
+    kSecondV += cur_core_index & 3;
+    kFirstV += cur_core_index & 3;
     core_group_index = cur_core_index / Y;
     local_block_index = cur_core_index % Y;
     if (N < 0 || L < 0) {
