@@ -24,7 +24,7 @@ The build initializes the top-level dependencies before applying the
 CATLASS compatibility patch. A3 Route, Scores, Slots and Experts use the
 [CATCCOS](https://gitcode.com/cann/catccos) headers in `third_party/catccos`
 and invoke the native CMake install target of its pinned `3rdparty/shmem`.
-CATCCOS is a header-only dependency for these kernels. All five use the
+CATCCOS is a header-only dependency for these kernels. All EC kernels use the
 top-level CATLASS headers. Router alone does not build SHMEM.
 
 The generated vendor includes the SHMEM host headers under
@@ -40,7 +40,7 @@ An external CATCCOS checkout must already have SHMEM installed or use
 The pinned SHMEM revision resolves runtime symbols from `libruntime.so`
 on CANN 9.0 and 9.1.
 
-The four SHMEM kernels compile with `ASCENDC_DUMP=0` to avoid allocating
+The SHMEM kernels compile with `ASCENDC_DUMP=0` to avoid allocating
 and draining device print buffers on every launch. Keep this option the
 same for both paths when measuring the routing speedup.
 For an EC-only build from a plain clone, choose one command below. The root script
@@ -64,7 +64,39 @@ The Experts operator also installs `mega_moe_ec_profile.h` there so that
 xLLM and host tiling use the same window layout. For a non-default
 installation, source the installed vendor's `bin/set_env.bash`.
 
-## Operators
+## Three-kernel inference with replicated experts
+
+Build the three operators together on Ascend A3 with the standard selection.
+
+~~~bash
+bash build.sh -c ascend910_93 --no-build-flash --no-build-transformer \
+    -n 'mega_moe_ec_publish;mega_moe_ec_global_experts;mega_moe_ec_finalize'
+~~~
+
+Use one MTE-addressable SHMEM world of W = E × D ordered ranks. E is
+host-local EP and divides 48. D is EDP (1, 2 or 3). Each contiguous group
+of E ranks owns all 48 experts and lives on one host. For D > 1 use the
+row team from aclshmem_team_split_2d with row width E. Rank attributes
+are world-relative. Cross-host token routing requires direct peer access.
+
+For T real tokens, R = ceil(T / W), L = 48 / E, S = align_up(R, 8),
+P = align_up(R, 16). C is the sum of the per-sample capacities. Use the
+installed mega_moe_ec_world.h and PlanWorld for all byte offsets.
+
+| ACLNN call | Work | Output |
+| --- | --- | --- |
+| aclnnMegaMoeEcPublish | Project router logits and publish the input. Pack expert columns after the dense logits. | Symmetric BF16 scores [R + P, 48] and published input [R, 6144] |
+| aclnnMegaMoeEcGlobalExperts | Fetch only owned columns from all ranks while running shared FC1. Select globally, compact team-local hits and run routed experts. | Symmetric INT32 positions [L, E × S], BF16 bank [L × C, 6144] and private BF16 shared activation [R, J] |
+| aclnnMegaMoeEcFinalize | Exchange positions within the row team, normalize, combine and merge shared FC2 and gate. | Private BF16 output [R, 6144] |
+
+J is the shared intermediate width. All ranks must use the same request,
+sample boundaries, weight layout and stream order. Use contiguous ND views
+of the original symmetric allocation for scores, published input, positions
+and bank. Do not copy or reuse those buffers between calls. Allocate the
+workspace returned by each ACLNN query separately from the symmetric heap.
+Keys 0 and 1 select ND and packed NZ weights. Activations remain ND.
+
+## Single-team operators
 
 Let E be the EP size, L = 48 / E the number of local experts, and T the
 total number of real tokens. Each rank owns R = ceil(T / E) token rows
