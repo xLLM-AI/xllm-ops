@@ -298,6 +298,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "ecr_expert_selection_threshold"
         "ecr_token_routing_statistics"
         "sigmoid_mul"
+        "fused_gdn_conv_qkv_gate"
     )
     CANN_TOOLKIT_VERSION="$(get_cann_toolkit_version || true)"
     if [[ "${CANN_TOOLKIT_VERSION}" =~ ^([0-9]+)\.([0-9]+) ]]; then
