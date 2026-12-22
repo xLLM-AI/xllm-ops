@@ -275,6 +275,27 @@ if(EXISTS "${INCLUDE_BASE_DIR}/base/context_builder/op_infer_shape_context_build
     "${ASCEND_PATH}/lib64/libgraph_base.so"
   )
   gtest_discover_tests(mega_gdn_mtp_decode_varlen_infershape_test)
+
+  # Shape and dtype inference of the two attention all-to-all operators, which the aclnn path never
+  # calls. Same mechanism as above; a plain main() with assertions, like the DSA contract tests.
+  add_executable(alltoall_gate_matmul_infer_test
+    alltoall_gate_matmul_infer_test.cpp
+  )
+  target_include_directories(alltoall_gate_matmul_infer_test PRIVATE
+    "${INCLUDE_BASE_DIR}"
+    "${ASCEND_PATH}/pkg_inc"
+  )
+  target_compile_options(alltoall_gate_matmul_infer_test PRIVATE -UNDEBUG)
+  target_compile_definitions(alltoall_gate_matmul_infer_test PRIVATE
+    XLLM_OPS_PROTO_LIBRARY="${ASCEND_PATH}/opp/vendors/custom_xllm_math/op_proto/lib/linux/${CMAKE_SYSTEM_PROCESSOR}/libcust_opsproto_rt2.0.so"
+  )
+  target_link_libraries(alltoall_gate_matmul_infer_test PRIVATE
+    "${ASCEND_PATH}/lib64/libmetadef.so"
+    "${ASCEND_PATH}/lib64/libopp_registry.so"
+    "${ASCEND_PATH}/lib64/libgraph.so"
+    "${ASCEND_PATH}/lib64/libgraph_base.so"
+  )
+  add_test(NAME alltoall_gate_matmul_infer_test COMMAND alltoall_gate_matmul_infer_test)
 endif()
 
 # Only packages built for Ascend 910C include RowColInt8Quant.
