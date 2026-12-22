@@ -165,21 +165,9 @@ __aicore__ inline void ReduceSumRow(const LocalTensor<float>& src, const LocalTe
 __aicore__ inline float ComputeInvRms(const LocalTensor<float>& work, float sumSq, float invGroupSize,
                                       float epsilon)
 {
-    work.SetValue(0, sumSq);
-    SetFlag<HardEvent::S_V>(EVENT_ID0);
-    WaitFlag<HardEvent::S_V>(EVENT_ID0);
-    Muls(work, work, invGroupSize, FP32_PER_BLOCK);
-    PipeBarrier<PIPE_V>();
-    Adds(work, work, epsilon, FP32_PER_BLOCK);
-    PipeBarrier<PIPE_V>();
-    Sqrt(work, work, FP32_PER_BLOCK);
-    PipeBarrier<PIPE_V>();
-    Duplicate(work[FP32_PER_BLOCK], 1.0f, FP32_PER_BLOCK);
-    PipeBarrier<PIPE_V>();
-    Div(work, work[FP32_PER_BLOCK], work, FP32_PER_BLOCK);
-    SetFlag<HardEvent::V_S>(EVENT_ID0);
-    WaitFlag<HardEvent::V_S>(EVENT_ID0);
-    return work.GetValue(0);
+    // R13 C3-a: sumSq 已在标量寄存器——直接标量求 inv_rms，删 SetValue/S_V/Muls/Adds/Sqrt/Duplicate/Div/4×PipeBarrier/V_S/GetValue
+    (void)work;  // 标量路径不再占用 work 槽（REDUCE_WORK_FLOATS 预算不动）
+    return 1.0f / sqrt(sumSq * invGroupSize + epsilon);
 }
 
 // ---------------------------------------------------------------------------
