@@ -80,12 +80,12 @@ extern "C" __global__ __aicore__ void laser_attention(
         return;
     }
     auto compact = tiling_data->compactMode != 0;
-    const int32_t validRows = tiling_data->bsndOutputRows;
     const bool pairedScores = g == 3 && d == 128 && s1 % 256 == 0 && !qkTriangle && !sparseMode;
     gm_attention_out = reinterpret_cast<__gm__ float *>(
         score_gm + static_cast<int64_t>(aicNum) * 128 * 128 * 32 * 2 * sizeof(float));
 
 #ifdef LASER_ATTENTION_RAW_BSND
+    const int32_t validRows = tiling_data->bsndOutputRows;
     const int32_t kvHeads = n / g;
     const int64_t qBytes = static_cast<int64_t>(b) * n * s1 * d * sizeof(uint16_t);
     const int64_t kvBytes = static_cast<int64_t>(b) * kvHeads * s2 * d * sizeof(uint16_t);
@@ -118,9 +118,9 @@ extern "C" __global__ __aicore__ void laser_attention(
         op.EnableCompactDiagonal(pairedScores);
     }
     op.SetPackedValue(tiling_data->compactMode == 2);
-    if (validRows > 0) {
-        op.SetBsndOutput(validRows, tiling_data->sendPaddingRows);
-    }
+#ifdef LASER_ATTENTION_RAW_BSND
+    op.SetBsndOutput(validRows);
+#endif
     op.Run();
 #elif __DAV_C220_VEC__
     VectorForward<half, false, half> op;
@@ -130,29 +130,10 @@ extern "C" __global__ __aicore__ void laser_attention(
     if (compact) {
         op.EnableCompactDiagonal(pairedScores);
     }
-    if (validRows > 0) {
-        op.SetBsndOutput();
-    }
+#ifdef LASER_ATTENTION_RAW_BSND
+    op.SetBsndOutput();
+#endif
     op.Run();
-    if (validRows > 0 && tiling_data->sendPaddingRows > 0 &&
-        get_block_idx() < b && get_subblockid() == 0) {
-        // Empty peers have one zero transport row each. They follow the
-        // valid prefix and are disjoint from every Cube writeback.
-        const uint32_t count = tiling_data->sendPaddingRows * n * d;
-        const int64_t batchRows = static_cast<int64_t>(validRows) + tiling_data->sendPaddingRows;
-        AscendC::LocalTensor<half> zeros(AscendC::TPosition::VECCALC, 512, count);
-        AscendC::GlobalTensor<half> padding;
-        AscendC::Duplicate(zeros, static_cast<half>(0), count);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        for (int64_t batch = get_block_idx(); batch < b; batch += aicNum) {
-            padding.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(attention_out_gm) +
-                (batch * batchRows + validRows) * n * d, count);
-            AscendC::DataCopy(padding, zeros, count);
-        }
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-    }
 #endif
 #else
     // Keep scores and probabilities separate: QK is FP32; PV keeps the input

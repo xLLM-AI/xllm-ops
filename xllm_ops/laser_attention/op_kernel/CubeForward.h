@@ -62,10 +62,9 @@ public:
                                 __gm__ uint8_t* final_out = nullptr);
     bool packedValue_=false;
     __aicore__ inline void SetPackedValue(bool v){ packedValue_=v; }
-    __aicore__ inline void SetBsndOutput(int32_t validRows, int32_t paddingRows)
+    __aicore__ inline void SetBsndOutput(int32_t validRows)
     {
         bsndOutputRows_ = validRows;
-        bsndBatchRows_ = validRows + paddingRows;
     }
     template<typename T>
     __aicore__ inline void linearTile(__cbuf__ T* dst,__gm__ T* src) {
@@ -202,7 +201,6 @@ private:
     __gm__ float *__restrict__ gm_O;
     __gm__ bfloat16_t *__restrict__ gm_final;
     int32_t bsndOutputRows_ = 0;
-    int32_t bsndBatchRows_ = 0;
     __aicore__ inline int32_t OutputSequenceRow(Addr_Matmul_Fp32 addr, int32_t rowOffset)
     {
         return (addr.out - gm_O) / 128 % S1 + rowOffset;
@@ -235,7 +233,7 @@ private:
                 set_flag(PIPE_M, PIPE_FIX, EVENT_ID7);
                 wait_flag(PIPE_M, PIPE_FIX, EVENT_ID7);
             }
-            copy_matrix_cc_to_gm(gm_final + ((batch * bsndBatchRows_ + row) * N + head) * 128, tile, 0,
+            copy_matrix_cc_to_gm(gm_final + ((batch * bsndOutputRows_ + row) * N + head) * 128, tile, 0,
                                  128, valid, N * 128, rows, flag, F322BF16, 0, false, true);
             if (flag == 0) {
                 set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
