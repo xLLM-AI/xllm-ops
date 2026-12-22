@@ -401,6 +401,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "split_qkv_norm_rope"
         "qkv_part_rmsnorm_rope"
         "fused_qkv_rmsnorm_rope"
+        "segment_aware_ragged_attention"
     )
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend950"
