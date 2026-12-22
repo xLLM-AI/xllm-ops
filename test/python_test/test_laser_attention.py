@@ -28,6 +28,7 @@ Internally the kernel accumulates in fp16, so the golden reference is computed
 in fp16 for the matmuls and softmax to stay close to the device numerics.
 """
 
+import math
 import os
 
 import pytest
@@ -198,3 +199,36 @@ def test_laser_attention_bsnd_scale(a3_device, heads, scale):
     )
     torch.testing.assert_close(lse.cpu(), ref_lse, rtol=0, atol=0.01)
     torch.testing.assert_close(out.cpu().float(), ref_out.transpose(1, 2), rtol=0.01, atol=0.003)
+
+
+@pytest.mark.parametrize("kv_rows", [256, 257, 8192, 8193])
+def test_laser_attention_bsnd_extreme_scores(a3_device, kv_rows):
+    # One positive score overflows FP16 after scaling. The other is below
+    # -60000, so a finite padding sentinel would steal the attention mass.
+    q = torch.zeros(1, 2, 3, 128, dtype=torch.bfloat16)
+    q[:, 0, :, 0] = 256
+    q[:, 1, :, 0] = -248
+    k = torch.zeros(1, kv_rows, 1, 128, dtype=q.dtype)
+    k[..., 0] = 256
+    v = torch.ones_like(k)
+    args = q.npu(), k.npu(), v.npu(), 1.0, 3
+    expected = q[..., 0].float().transpose(1, 2) * 256 + math.log(kv_rows)
+    for return_lse in (False, True):
+        lse, out = custom_ops.laser_attention_npu(
+            *args, input_layout="BSND", return_lse=return_lse
+        )
+        torch.testing.assert_close(out.cpu(), torch.ones_like(q), rtol=0, atol=0)
+        if return_lse:
+            torch.testing.assert_close(lse.cpu(), expected, rtol=0, atol=0.01)
+
+
+def test_laser_attention_mixed_large_scale(a3_device):
+    # The scalar itself must not narrow to infinity before multiplying zero.
+    q = torch.zeros(1, 3, 256, 128, dtype=torch.bfloat16)
+    k = torch.zeros(1, 1, 256, 128, dtype=q.dtype)
+    v = torch.ones_like(k, dtype=torch.float16)
+    lse, out = custom_ops.laser_attention_npu(
+        q.npu(), k.npu(), v.npu(), 65536.0, 3, return_lse=True
+    )
+    torch.testing.assert_close(out.cpu(), torch.ones_like(q), rtol=0, atol=0)
+    torch.testing.assert_close(lse.cpu(), torch.full_like(lse.cpu(), math.log(256)), rtol=0, atol=0.01)

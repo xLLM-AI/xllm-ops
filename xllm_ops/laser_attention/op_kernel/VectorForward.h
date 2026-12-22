@@ -313,7 +313,32 @@ private:
     int32_t maskSeqLength;
     int32_t rowPerTime = 1;
     float SCALE;
-    // INPUT_T SCALE;
+    float scoreSign = 1.0f;
+
+    __aicore__ inline void MultiplyScores(__ubuf__ INPUT_T *scores, int repeats, half factor)
+    {
+        // Vector instructions have an 8-bit repeat count.
+        if (repeats > 255) {
+            vmuls(scores, scores, factor, 128, 1, 1, 8, 8);
+            scores += 128 * BASE_BLOCK_SIDE_LEN;
+            repeats -= 128;
+        }
+        vmuls(scores, scores, factor, repeats, 1, 1, 8, 8);
+        pipe_barrier(PIPE_V);
+    }
+
+    __aicore__ inline void ScaleDelta(__ubuf__ INPUT_T *delta, int repeats)
+    {
+        float factor = SCALE;
+#ifndef LASER_ATTENTION_RAW_BSND
+        // Split a large finite BNSD scale into representable factors.
+        while (factor > 65504.0f) {
+            MultiplyScores(delta, repeats, 32768.0f);
+            factor *= 1.0f / 32768.0f;
+        }
+#endif
+        MultiplyScores(delta, repeats, static_cast<half>(factor));
+    }
     INPUT_T FP16_SMALL_NUM = 5.9604644775390625e-8;
     bool paired_scores_ = false;
     static constexpr int stripe_ = 6;
@@ -380,6 +405,14 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ inlin
     V_num = windows_block_num;
     this->maskSeqLength = maskSeqLength;
     this->SCALE = scale;
+    if constexpr (!IF_BF16) {
+        scoreSign = scale < 0 ? -1.0f : 1.0f;
+        SCALE = scale * scoreSign;
+        if (SCALE < 0x1p-24f) {
+            scoreSign = 0.0f;
+            SCALE = 1.0f;
+        }
+    }
     this->windowLen = windowLen;
 
     // 寻址模块的初始化
@@ -1536,26 +1569,21 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
     }
     wait_flag(PIPE_MTE2, PIPE_V, event_id);
 
-    int32_t scale_repeats = param.section_block_num * rowPerTime;
-    constexpr int32_t repeat_limit = 255;
-    constexpr int32_t half_repeats = 128;
-    if (scale_repeats > repeat_limit) {
-        vmuls(cur_buf_for_attn_score_fp16, cur_buf_for_attn_score_fp16,
-            (INPUT_T)SCALE, half_repeats, 1, 1, 8, 8);
-        auto tail = cur_buf_for_attn_score_fp16 + half_repeats * BASE_BLOCK_SIDE_LEN;
-        vmuls(tail, tail, (INPUT_T)SCALE, scale_repeats - half_repeats, 1, 1, 8, 8);
-    } else {
-        vmuls(cur_buf_for_attn_score_fp16, cur_buf_for_attn_score_fp16,
-            (INPUT_T)SCALE, scale_repeats, 1, 1, 8, 8);
+#ifndef LASER_ATTENTION_RAW_BSND
+    // The max reduction must see the sign of the score. Raw BSND folds
+    // the sign into K during preparation.
+    if (scoreSign != 1.0f) {
+        MultiplyScores(cur_buf_for_attn_score_fp16, param.section_block_num * rowPerTime, scoreSign);
     }
-    pipe_barrier(PIPE_V);
+#endif
 
     if ((is_tail_section) && (windowLen != 0))
     {
         int align_size = 256;
         int tailLen = (align_size - windowLen) % BASE_BLOCK_SIDE_LEN;
         int pad_block_num = 1;
-        half PADDING_VAL = -60000;
+        // Exclude padding even when every valid score is extremely negative.
+        constexpr half PADDING_VAL = -__builtin_inff();
         if (windowLen >= 128) {
             vector_dup(cur_buf_for_attn_score_fp16 + rowPerTime * (param.section_block_num - 1) * BASE_BLOCK_SIDE_LEN,
             (INPUT_T)PADDING_VAL,
@@ -1631,6 +1659,7 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
             8);
         pipe_barrier(PIPE_V);
 
+        ScaleDelta(subMaxValueResultVectorUbAddr, 1);
         vexp(subMaxValueResultVectorUbAddr,  // e^(m_j-1 - m_j)
             subMaxValueResultVectorUbAddr,
             1,
@@ -1739,6 +1768,8 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
         BASE_BLOCK_SIDE_LEN / BLOCK_NUM_8 / data_num_per_blk;
     constexpr int32_t repeat_limit = 255;
     constexpr int32_t half_repeats = 128;
+    // exp(scale * (score - max)) cannot overflow to positive infinity.
+    ScaleDelta(cur_buf_for_attn_score_fp16, exp_repeats);
     if (exp_repeats > repeat_limit) {
         vexp(cur_buf_for_attn_score_fp16, cur_buf_for_attn_score_fp16, half_repeats, 1, 1, 8, 8);
         auto tail = cur_buf_for_attn_score_fp16 + half_repeats * BASE_BLOCK_SIDE_LEN;
@@ -1950,6 +1981,10 @@ template <typename INPUT_T, bool IF_BF16, typename WORKSPACE_T> __aicore__ __inl
         set_flag(PIPE_S, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
     }
+    // Running maxima stay in unscaled units until widened to FP32.
+    __set_mask(rows);
+    vmuls(rowMaxFp32, rowMaxFp32, SCALE, 1, 1, 1, 8, 8);
+    pipe_barrier(PIPE_V);
     WriteLogSumExp(dst, rowSum, rowMaxFp32, logSum, rows);
     }
 }

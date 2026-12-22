@@ -211,8 +211,10 @@ ge::graphStatus LaserAttentionTiling::TileRawBsnd(
     while (std::abs(scale) * compensation > maxHalf) {
         compensation *= 0.5f;
     }
-    tilingData.set_bsndQkScale(1.0f / compensation);
-    tilingData.set_scale(scale * compensation);
+    const float magnitude = std::abs(scale) * compensation;
+    const float sign = scale < 0 ? -1.0f : 1.0f;
+    tilingData.set_bsndQkScale(magnitude < 0x1p-24f ? 0.0f : sign / compensation);
+    tilingData.set_scale(magnitude < 0x1p-24f ? 1.0f : magnitude);
     tilingData.set_isTriangle(false);
     tilingData.set_sparseMode(0);
     tilingData.set_windowLen(sk - kvRows);
@@ -246,6 +248,9 @@ ge::graphStatus LaserAttentionTiling::Tiling4LaserAttention(gert::TilingContext*
         return ge::GRAPH_FAILED;
     }
 
+    if (!std::isfinite(*pScale)) {
+        return ge::GRAPH_FAILED;
+    }
     const auto qkvShape = queryShape->GetStorageShape(); // [batchSize, headNum, seqSize, headDim]
     if (qkvShape.GetDimNum() != 4 || keyShape->GetStorageShape().GetDimNum() != 4 ||
         valueShape->GetStorageShape().GetDimNum() != 4) {
