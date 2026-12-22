@@ -3047,10 +3047,33 @@ std::tuple<at::Tensor, at::Tensor> smla_va(
     return std::tuple<at::Tensor, at::Tensor>(attenOut, softmaxLse);
 }
 
+// fused_gated_inject_group_rms_norm (D-03): fused gated residual injection + group RMSNorm.
+std::vector<at::Tensor> fused_gated_inject_group_rms_norm_impl_npu(
+    const at::Tensor& residual,
+    const at::Tensor& output,
+    const at::Tensor& gate,
+    const at::Tensor& weight,
+    double epsilon,
+    bool add_gamma_offset) {
+  at::Tensor normed = at::empty_like(residual);
+  at::Tensor residual_out = at::empty_like(residual);
+  EXEC_NPU_CMD(aclnnFusedGatedInjectGroupRmsNorm,
+               residual,
+               output,
+               gate,
+               weight,
+               epsilon,
+               add_gamma_offset,
+               normed,
+               residual_out);
+  return {normed, residual_out};
+}
 } // namespace xllm_ops
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   register_mega_kda_ops(m);
+  m.def("fused_gated_inject_group_rms_norm", &xllm_ops::fused_gated_inject_group_rms_norm_impl_npu, "fused_gated_inject_group_rms_norm");
+
   m.def("select_unshared_kv", &select_unshared_kv_impl_npu, "select_unshared_kv");
   m.def("cache_unshared_kv", &cache_unshared_kv_impl_npu, "cache_unshared_kv");
   m.def("x_attention", &x_attention_impl_npu, "x_attention");
