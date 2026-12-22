@@ -4,7 +4,7 @@
 |---|---|
 | 算子名 | `GroupedMatmulWeightNzQwen` |
 | 代码位置 | `xllm_ops/grouped_matmul_weight_nz_qwen/` |
-| 目标硬件 | Ascend A3（`ascend910_93`），def 中同时声明了 `ascend910b` |
+| 目标硬件 | Ascend A3（`ascend910_93`）/ Ascend A2（`ascend910b`） |
 | CANN | 9.2.2 |
 | 对标基线 | CANN `aclnnGroupedMatmulWeightNz`（`split_item=2 / group_type=0` 单 tensor 形态） |
 | 版本 | v1.0（2026-12-11，双 tiling key：Qwen 专用 kernel + 基线回落 kernel） |
@@ -278,7 +278,7 @@ replay 20 次取平均），4 轮交替顺序取最小值；对比基线为
 
 ## 7. 编译与部署
 
-- `xllm_ops/build_aclnn.sh`：在 `ascend910_93` 的算子列表中加入 `grouped_matmul_weight_nz_qwen`；
+- `xllm_ops/build_aclnn.sh`：在 `ascend910b` 与 `ascend910_93` 的算子列表中均加入 `grouped_matmul_weight_nz_qwen`；
 - `op_host/CMakeLists.txt`：
   - `add_ops_tiling_keys(OP_NAME GroupedMatmulWeightNzQwen TILING_KEYS 0 1)`；
   - `add_ops_compile_options(... OPTIONS --cce-auto-sync=on -Wno-deprecated-declarations -Wno-error)`；
@@ -297,6 +297,8 @@ cmake -DBUILD_OPEN_PROJECT=ON \
 cmake --build . --target grouped_matmul_weight_nz_qwen_ascend910_93 -j 16
 cmake --build . --target op_host_aclnn -j 16
 ```
+
+A2 构建时把 `-DASCEND_COMPUTE_UNIT` 与目标名中的 `ascend910_93` 换成 `ascend910b`。
 
 注意事项：
 
@@ -340,7 +342,7 @@ CPU fp32 golden 对比，容差 `max abs err ≤ 5e-3`：
 | weight 必须调用方预转 NZ | 未转换会触发参数校验失败 | 可在调用方封装中统一 `npu_format_cast` |
 | `K % 16 == 0`、`K < 65536`、`N ≤ 10240` | 超界直接报错 | 按模型实际形状收紧即可 |
 | 总 `M > 640` 回落基线 | 大 M 无法享受专用 kernel 收益 | 基线 kernel 已保证与 CANN 打平（+2.5%） |
-| 仅在 A3 验证 | def 中声明了 ascend910b | A2 需重新验证 |
+| A3 已上板验证；A2 已接入构建配置并完成交叉编译，尚未上板验证 | A2 需补上板精度与性能验证 | A2 上板验证 |
 | 未接图模式 | 目前通过 torch_npu 单算子调用 | 需补 GE 融合规则 |
 
 ---
@@ -361,4 +363,4 @@ CPU fp32 golden 对比，容差 `max abs err ≤ 5e-3`：
 | `op_kernel/baseline/grouped_matmul_utils.h` | 基线工具 |
 | `test/python_test/test_grouped_matmul_weight_nz_qwen.py` | pytest 用例 |
 | `test/python_test/RegisterOps.cpp` / `custom_ops.py` | PyTorch 侧绑定与封装 |
-| `xllm_ops/build_aclnn.sh` | 注册到 ascend910_93 算子列表 |
+| `xllm_ops/build_aclnn.sh` | 注册到 `ascend910b` / `ascend910_93` 算子列表 |

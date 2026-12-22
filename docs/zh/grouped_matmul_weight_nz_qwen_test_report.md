@@ -67,3 +67,26 @@ EXIT_KEY1=0
 | 参数校验负例 | reject_N_over_limit、reject_group_list_longer_than_E、reject_weight_k_mismatch | aclnn 拒绝 | 通过 |
 
 > 注：`fallback_single_expert_bigM` 覆盖基线 `MNBlockIdxCompute` 的 `blockDimM > 5` 对角分块路径，本次已在真实 NPU 上验证通过。
+
+## 5. 910B 配置与交叉编译验证
+
+`xllm_ops/build_aclnn.sh` 的 `ascend910b` 与 `ascend910_93` 两个 SOC 分支均已注册
+`grouped_matmul_weight_nz_qwen`；`op_host/grouped_matmul_weight_nz_qwen_def.cpp` 中同时声明
+`ascend910b` 与 `ascend910_93` 的 AICore 配置。
+
+在 dev-server-100 容器内使用 CANN 9.2.2 工具链对 `ascend910b` 做交叉编译：
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+cd /root/laser_test/xllm-ops
+bash build.sh -n grouped_matmul_weight_nz_qwen -c ascend910b \
+  --build-dir=/root/laser_test/xllm-ops/build \
+  --no-build-flash --no-build-transformer
+```
+
+结果：
+
+- `opc` 以 `--soc_version=Ascend910B1 --tiling_key="0,1"` 编译成功；
+- 产物 `GroupedMatmulWeightNzQwen_*.o` 的 `nm` 符号包含 `_0`（基线回落）与 `_1`（Qwen kernel）两个内核；
+- JSON `kernelList` 含两条内核记录；
+- 本环境无 910B 硬件，910B 侧仅完成交叉编译验证，尚未上板做精度与性能测试。

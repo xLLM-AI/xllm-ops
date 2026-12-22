@@ -151,6 +151,7 @@ elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
         "mega_kda_decode"
         "convert_kv_cache_format"
         "beam_search"
+        "grouped_matmul_weight_nz_qwen"
         "index_group_matmul"
         "mla_preprocess"
         "mla_preprocess_v2"
