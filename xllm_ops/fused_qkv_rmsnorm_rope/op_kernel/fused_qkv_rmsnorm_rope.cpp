@@ -4,20 +4,9 @@
 #endif
 #include <cstdint>
 
-// A5(Ascend950/DAV_3510) arch detection, derived before any catlass include
-// (same idiom as qkv_part_rmsnorm_rope). FQRR_ARCH35 gates the arch35 cube
-// path; CATLASS_ARCH selects catlass's arch35(3510) vs arch22(2201) templates.
-#if (defined(__CCE_AICORE__) && __CCE_AICORE__ == 310) || \
-    (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510) || \
-    (defined(CATLASS_ARCH) && CATLASS_ARCH == 3510)
-#define FQRR_ARCH35 1
-#endif
+// A5 (Ascend950 / DAV_3510) target: select catlass arch35 templates.
 #ifndef CATLASS_ARCH
-#ifdef FQRR_ARCH35
 #define CATLASS_ARCH 3510
-#else
-#define CATLASS_ARCH 2201
-#endif
 #endif
 
 #include "kernel_operator.h"
@@ -29,9 +18,7 @@
 #include "catlass/gemm/dispatch_policy.hpp"
 #include "catlass/gemm/gemm_type.hpp"
 #include "catlass/layout/layout.hpp"
-#ifdef FQRR_ARCH35
 #include "kernel_utils/block/block_mmad_pingpong_tla_multi.hpp"
-#endif
 
 namespace {
 struct FqrrLaunchParams {
@@ -54,7 +41,6 @@ struct FqrrLaunchParams {
   int32_t ropeDim;
   int32_t hasBias;
   int32_t columns;
-  int32_t workspaceOffset;
 };
 
 // Tile scheduling: group column tiles into blocks of 8 so the 32 cores working
@@ -89,18 +75,7 @@ CATLASS_DEVICE TaskCoord MapTask(int64_t task, int64_t row_tiles,
 template <int32_t TileM, int32_t TileN, int32_t TileK>
 class FusedQkvCv final {
  public:
-#ifdef FQRR_ARCH35
   using ArchTag = Catlass::Arch::Ascend950;
-#else
-  using ArchTag = Catlass::Arch::AtlasA2;
-#endif
-  using A = Catlass::Gemm::GemmType<bfloat16_t, Catlass::layout::RowMajor>;
-  using B = Catlass::Gemm::GemmType<bfloat16_t, Catlass::layout::ColumnMajor>;
-  using C = Catlass::Gemm::GemmType<bfloat16_t, Catlass::layout::RowMajor>;
-  using L1 = Catlass::GemmShape<TileM, TileN, TileK>;
-  using L0 = Catlass::GemmShape<TileM, TileN, 64>;
-  using Policy = Catlass::Gemm::MmadAtlasA2Pingpong<true>;
-  using Block = Catlass::Gemm::Block::BlockMmad<Policy, L1, L0, A, B, C>;
   struct Params {
     GM_ADDR x;
     GM_ADDR w;
@@ -126,9 +101,7 @@ class FusedQkvCv final {
   CATLASS_DEVICE void operator()(const FqrrLaunchParams& launch) {
     const Params p{
         launch.x, launch.weight, launch.q, launch.k, launch.v,
-        reinterpret_cast<GM_ADDR>(
-            reinterpret_cast<__gm__ uint8_t*>(launch.workspace) +
-            launch.workspaceOffset),
+        launch.workspace,
         launch.rows, launch.qGamma, launch.kGamma, launch.cosSinCache,
         launch.positions, launch.qBias, launch.kBias,
         launch.qHeads, launch.kvHeads, launch.ropeDim, launch.hasBias,
@@ -147,7 +120,6 @@ class FusedQkvCv final {
     cube_tiles<TileN>(p);
   }
 
-#ifdef FQRR_ARCH35
   template <int32_t ComputeN>
   using A5GemmBlock = Catlass::Gemm::Block::BlockMmadTla<
       Catlass::Gemm::MmadPingpongTlaMulti<Catlass::Arch::Ascend950,
@@ -205,13 +177,11 @@ class FusedQkvCv final {
     auto bC = GetTile(tC, tla::MakeCoord(0, 0), tla::MakeShape(shape.m(), shape.n()));
     block(bA, bB, bC, shape);
   }
-#endif
 
   static constexpr int32_t kSlots = fqrr::kWorkspaceSlots;
 
   template <int32_t ComputeN>
   CATLASS_DEVICE void cube_tiles(const Params& p) {
-#ifdef FQRR_ARCH35
     A5GemmBlock<ComputeN> block(resource_);
     block.preSetFlags();
     AscendC::GlobalTensor<bfloat16_t> x, w, workspace;
@@ -267,59 +237,6 @@ class FusedQkvCv final {
           static_cast<uint16_t>(kSlots + slot + 16));
     }
     AscendC::PipeBarrier<PIPE_ALL>();
-#else
-    using NativeL1 = Catlass::GemmShape<TileM, ComputeN, TileK>;
-    using NativeL0 = Catlass::GemmShape<TileM, ComputeN, 64>;
-    using NativeBlock =
-        Catlass::Gemm::Block::BlockMmad<Policy, NativeL1, NativeL0, A, B, C>;
-    NativeBlock block(resource_);
-    AscendC::GlobalTensor<bfloat16_t> x, w, workspace;
-    x.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(p.x));
-    w.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(p.w));
-    workspace.SetGlobalBuffer(
-        reinterpret_cast<__gm__ bfloat16_t*>(p.workspace));
-    const int32_t core = AscendC::GetBlockIdx();
-    const int32_t core_count = AscendC::GetBlockNum();
-    const int64_t row_tiles = p.rows / TileM + (p.rows % TileM != 0);
-    const int32_t column_tiles = (p.projection_columns + TileN - 1) / TileN;
-    const Catlass::layout::RowMajor layout_a(p.rows, p.hidden_size);
-    // weight is [columns, hidden] RowMajor in GM.
-    // Computing x[rows,hidden] @ weight^T[hidden,columns]:
-    // B matrix is [hidden, columns], viewed from weight's [columns, hidden]
-    // RowMajor storage this is ColumnMajor(hidden, columns).
-    // B GM pointer starts at w[start_column * hidden] (matches reference).
-    const Catlass::layout::ColumnMajor layout_b(p.hidden_size, p.projection_columns);
-    const Catlass::layout::RowMajor layout_c(TileM, TileN);
-    int32_t iteration = 0;
-    for (int64_t task = core; task < row_tiles * column_tiles;
-         task += core_count, ++iteration) {
-      const TaskCoord coord = MapTask(task, row_tiles, column_tiles);
-      const int32_t row = coord.row_tile * TileM;
-      const int32_t column = coord.column_tile * TileN;
-      const int32_t valid_rows = (p.rows - row < TileM ? p.rows - row : TileM);
-      const int32_t slot = iteration % 2;
-      AscendC::CrossCoreWaitFlag(2 + slot);
-      for (int32_t inner = 0; inner < TileN; inner += ComputeN) {
-        const int32_t start_column = column + inner;
-        if (start_column >= p.projection_columns) break;
-        const int32_t valid_cols = (p.projection_columns - start_column < ComputeN
-                                        ? p.projection_columns - start_column
-                                        : ComputeN);
-        block(x[static_cast<int64_t>(row) * p.hidden_size],
-              layout_a,
-              w[static_cast<int64_t>(start_column) * p.hidden_size],
-              layout_b,
-              workspace[(core * 2 + slot) * TileM * TileN + inner],
-              layout_c,
-              Catlass::GemmCoord(valid_rows, valid_cols, p.hidden_size),
-              0);
-      }
-      AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(slot);
-    }
-    AscendC::CrossCoreWaitFlag(2);
-    AscendC::CrossCoreWaitFlag(3);
-    AscendC::PipeBarrier<PIPE_ALL>();
-#endif
   }
 
   // UB layout for the vector stage (bytes):
@@ -391,15 +308,10 @@ class FusedQkvCv final {
     const int32_t column_tiles = (p.projection_columns + TileN - 1) / TileN;
     const int64_t row_tiles = p.rows / TileM + (p.rows % TileM != 0);
     const int64_t tasks = row_tiles * column_tiles;
-#ifdef FQRR_ARCH35
     for (int32_t slot = 0; slot < kSlots; ++slot) {
       AscendC::CrossCoreSetFlag<0x4, PIPE_S>(
           static_cast<uint16_t>(kSlots + slot));
     }
-#else
-    AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(2);
-    AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(3);
-#endif
     int32_t iteration = 0;
     SyncState sync{{false, false}, {false, false}, {false, false}};
     for (int64_t task = core; task < tasks; task += core_count, ++iteration) {
@@ -412,12 +324,7 @@ class FusedQkvCv final {
                ? 0
                : (p.rows - row_base < half_rows ? p.rows - row_base : half_rows));
       const int32_t slot = iteration % kSlots;
-#ifdef FQRR_ARCH35
       AscendC::CrossCoreWaitFlag<0x4, PIPE_S>(static_cast<uint16_t>(slot));
-#else
-      AscendC::CrossCoreWaitFlag(slot);
-      AscendC::PipeBarrier<PIPE_ALL>();
-#endif
       if (valid_rows > 0) {
         gather_frequency(p, b, row_base, valid_rows);
         const int32_t batches = (valid_rows + batch - 1) / batch;
@@ -481,13 +388,8 @@ class FusedQkvCv final {
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
       }
-#ifdef FQRR_ARCH35
       AscendC::CrossCoreSetFlag<0x4, PIPE_MTE2>(
           static_cast<uint16_t>(kSlots + slot));
-#else
-      AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(
-          static_cast<uint16_t>(2 + slot));
-#endif
     }
     for (int32_t pidx = 0; pidx < 2; ++pidx) {
       if (sync.tile_vec_pending[pidx]) {
@@ -850,19 +752,13 @@ extern "C" __global__ __aicore__ void fused_qkv_rmsnorm_rope(
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     GET_TILING_DATA(data, tiling);
     using namespace fqrr;
-#ifdef FQRR_ARCH35
     // A5: GetUserWorkspace() already skips the libApi reserved area.
     GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
-    constexpr int32_t workspaceOffset = 0;
-#else
-    GM_ADDR userWorkspace = workspace;
-    const int32_t workspaceOffset = data.workspaceOffset;
-#endif
     FqrrLaunchParams params{
         x, weight, qGamma, kGamma, cosSinCache, positions, qBias, kBias,
         q, k, v, userWorkspace,
         data.rows, data.hiddenSize, data.qHeads, data.kvHeads,
-        data.ropeDim, data.hasBias, data.columns, workspaceOffset,
+        data.ropeDim, data.hasBias, data.columns,
     };
     FusedQkvCv<kTileM, kTileN, kTileK> kernel;
     kernel(params);

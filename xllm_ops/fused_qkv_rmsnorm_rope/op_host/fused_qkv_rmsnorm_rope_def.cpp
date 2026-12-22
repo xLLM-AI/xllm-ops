@@ -55,7 +55,6 @@ public:
         config.DynamicCompileStaticFlag(true)
             .DynamicShapeSupportFlag(true)
             .ExtendCfgInfo("opFile.value", "fused_qkv_rmsnorm_rope");
-        this->AICore().AddConfig("ascend910_93", config);
         this->AICore().AddConfig("ascend950", config);
     }
 };

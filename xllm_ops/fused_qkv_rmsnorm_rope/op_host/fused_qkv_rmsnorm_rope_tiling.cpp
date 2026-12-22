@@ -62,10 +62,9 @@ ge::graphStatus CheckDtype(const DescT* desc, const char* name,
     return ge::GRAPH_SUCCESS;
 }
 
-// The kernel is compiled per-arch with fixed kBlocks/kTileM/kTileN, so the
-// host selects the matching tile shape from the platform core counts:
-// Ascend950 (32 AIC / 64 AIV) uses 256x256x256; 910_93 (24 AIC / 48 AIV)
-// keeps 128x128x256.
+// The kernel is compiled for A5 with fixed kBlocks/kTileM/kTileN, so the host
+// validates the platform core counts and sets the matching tile shape:
+// Ascend950 (32 AIC / 64 AIV) uses 256x256x256.
 struct TileConfig {
     int32_t blocks;
     int32_t tileM;
@@ -253,10 +252,8 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     TileConfig cfg{};
     if (aicNum >= 32 && aivNum >= 64) {
         cfg = {32, 256, 256};
-    } else if (aicNum >= 24 && aivNum >= 48) {
-        cfg = {24, 128, 128};
     } else {
-        OPS_LOG_E(kOpName, "unsupported platform: aicNum=%d aivNum=%d, expected aicNum>=24 aivNum>=48",
+        OPS_LOG_E(kOpName, "unsupported platform: aicNum=%d aivNum=%d, expected aicNum>=32 aivNum>=64 (Ascend950)",
                   aicNum, aivNum);
         return ge::GRAPH_FAILED;
     }
@@ -275,7 +272,6 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     data.set_ropeDim(static_cast<int32_t>(ropeDim));
     data.set_hasBias(static_cast<int32_t>(hasBias));
     data.set_columns(static_cast<int32_t>(columns));
-    data.set_workspaceOffset(static_cast<int32_t>(platform.GetLibApiWorkSpaceSize()));
     if (data.GetDataSize() > raw->GetCapacity()) {
         OPS_LOG_E(kOpName, "tiling data size=%zu exceeds capacity=%zu",
                   data.GetDataSize(), raw->GetCapacity());
@@ -283,7 +279,7 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     }
     data.SaveToBuffer(raw->GetData(), raw->GetCapacity());
     raw->SetDataSize(data.GetDataSize());
-    const uint64_t workspaceSlots = (cfg.blocks >= 32 ? 4ULL : 2ULL);
+    constexpr uint64_t workspaceSlots = 4ULL;
     const uint64_t userWorkspaceBytes =
         static_cast<uint64_t>(cfg.blocks) * workspaceSlots * cfg.tileM * cfg.tileN
         * sizeof(uint16_t);

@@ -8,18 +8,15 @@ SPDX-License-Identifier: Apache-2.0 -->
 | 产品 | 是否支持 |
 | --- | :---: |
 | Ascend 950PR/Ascend 950DT | √ |
-| Atlas A3 训练系列产品/Atlas A3 推理系列产品 | √ |
+| Atlas A3 训练系列产品/Atlas A3 推理系列产品 | × |
 | Atlas A2 训练系列产品/Atlas A2 推理系列产品 | × |
 
 实现说明：
 
-- Ascend 950（`DAV_3510`，arch35）走 `CATLASS_ARCH=3510` 路径：32 AIC / 64 AIV，
-  `TileM=256 / TileN=256 / TileK=256`，4 个 workspace slot，Cube 使用
-  `MmadPingpongTlaMulti<Ascend950, ...>`。
-- Atlas A3（`ascend910_93`，arch22）走 `CATLASS_ARCH=2201` 路径：24 AIC / 48 AIV，
-  `TileM=128 / TileN=128 / TileK=256`，2 个 workspace slot，Cube 使用
-  `MmadAtlasA2Pingpong`。
-- 本文的性能与上板数据在 Ascend 950DT 上采集；A3 路径由同一份源码按 arch22 编译。
+- 当前版本仅支持 Ascend 950（A5，`DAV_3510`，arch35）：走 `CATLASS_ARCH=3510`
+  路径，32 AIC / 64 AIV，`TileM=256 / TileN=256 / TileK=256`，4 个 workspace slot，
+  Cube 使用 `MmadPingpongTlaMulti<Ascend950, ...>`。
+- 本文的性能与上板数据均在 Ascend 950DT 上采集。
 
 ## 功能说明
 
@@ -110,7 +107,7 @@ hasBias   = 0/1；为 1 时 q_bias 与 k_bias 必须同时提供且形状精确�
 | `cos_sin_cache` | rank=2，`maxPos > 0`，`stride == ropeDim*2` | `GRAPH_FAILED` |
 | `positions` | rank=1，形状 `[rows]` | `GRAPH_FAILED` |
 | `q_bias` / `k_bias` | `has_bias=1` 时 rank=1，形状分别为 `[qHeads*128]`、`[kvHeads*128]` | `GRAPH_FAILED` |
-| 平台核数 | `aicNum>=32 && aivNum>=64` 或 `aicNum>=24 && aivNum>=48` | `GRAPH_FAILED` |
+| 平台核数 | `aicNum>=32 && aivNum>=64`（Ascend 950） | `GRAPH_FAILED` |
 | `positions` 取值 | 必须在 `[0, maxPos)` | host 不校验，越界会读越界 |
 
 ## 接口
@@ -145,10 +142,8 @@ aclnnStatus aclnnFusedQkvRmsnormRope(
 workspace：
 
 - host 侧设置 `workspace[0] = GetLibApiWorkSpaceSize() + userWorkspaceBytes`；
-- arch35：`userWorkspaceBytes = 32 * 4 * 256 * 256 * 2 = 16,777,216 B`（16 MB）；
-- arch22：`userWorkspaceBytes = 24 * 2 * 128 * 128 * 2 = 1,572,864 B`（1.5 MB）；
-- arch35 kernel 用 `GetUserWorkspace(workspace)` 跳过 libApi 保留区，`workspaceOffset = 0`；
-- arch22 kernel 在 workspace 上显式加 `data.workspaceOffset`（即 libApi 大小）。
+- `userWorkspaceBytes = 32 * 4 * 256 * 256 * 2 = 16,777,216 B`（16 MB）；
+- kernel 用 `GetUserWorkspace(workspace)` 跳过 libApi 保留区，无需额外偏移。
 
 PyTorch 侧封装（`test/python_test/RegisterOps.cpp` + `custom_ops.py`）：
 
@@ -230,12 +225,11 @@ vector 读偏移 = (core * kSlots + slot) * TileM * TileN
 
 | 配置 | `kBlocks` | `TileM` | `TileN` | `kSlots` | 每核 slot 大小 | 用户 workspace |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| arch35（Ascend 950） | 32 | 256 | 256 | 4 | 128 KB | 16 MB |
-| arch22（Ascend 910_93） | 24 | 128 | 128 | 2 | 32 KB | 1.5 MB |
+| Ascend 950（A5） | 32 | 256 | 256 | 4 | 128 KB | 16 MB |
 
 Cube 把 fp32 累加结果经 FIX 舍入为 bf16 写入 workspace slot；两个 AIV 各处理
 `TileM/2` 行（`subcore=0` 处理上半，`subcore=1` 处理下半），每个 `TileN` 覆盖
-`TileN/128` 个 head block（arch35 为 2，arch22 为 1）。
+`TileN/128 = 2` 个 head block。
 
 ### UB 布局（Vector 阶段）
 
@@ -265,8 +259,7 @@ host 根据平台 AIC/AIV 核数选择固定 tile 配置（kernel 按 arch 编�
 
 | 条件 | `blocks` | `tileM` | `tileN` | `tileK` | `workspaceSlots` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `aicNum >= 32 && aivNum >= 64`（950） | 32 | 256 | 256 | 256 | 4 |
-| `aicNum >= 24 && aivNum >= 48`（A3） | 24 | 128 | 128 | 256 | 2 |
+| `aicNum >= 32 && aivNum >= 64`（Ascend 950） | 32 | 256 | 256 | 256 | 4 |
 | 其余 | — | — | — | — | 报错 `GRAPH_FAILED` |
 
 `SetBlockDim(cfg.blocks)`，`SetTilingKey(0)`（单一 kernel 入口，无 `TILING_KEY_IS` 分支）。
@@ -281,7 +274,6 @@ host 根据平台 AIC/AIV 核数选择固定 tile 配置（kernel 按 arch 编�
 | `ropeDim` | 属性透传 |
 | `hasBias` | 属性转 0/1 |
 | `columns` | `weight.dim(0) = (qHeads+2*kvHeads)*128` |
-| `workspaceOffset` | `platform.GetLibApiWorkSpaceSize()`（arch22 使用） |
 
 ### 任务划分与 L2 分组
 
@@ -312,19 +304,15 @@ for group in 0, 8, 16, ...:
 
 ```text
 columns = (32 + 2*8) * 128 = 6144
-arch35: row_tiles = ceil(9008/256) = 36, column_tiles = 6144/256 = 24, tasks = 864
-        每核任务数 = 864 / 32 = 27
-arch22: row_tiles = ceil(9008/128) = 71, column_tiles = 6144/128 = 48, tasks = 3408
-        每核任务数 ≈ 142
+row_tiles = ceil(9008/256) = 36, column_tiles = 6144/256 = 24, tasks = 864
+每核任务数 = 864 / 32 = 27
 ```
 
 decode 主场景（rows=16）：
 
 ```text
-arch35: row_tiles = 1, column_tiles = 24, tasks = 24
-        32 个 AIC 中 24 个各处理 1 个 task，8 个核空闲
-arch22: row_tiles = 1, column_tiles = 48, tasks = 48
-        24 个 AIC 每核处理 2 个 task
+row_tiles = 1, column_tiles = 24, tasks = 24
+32 个 AIC 中 24 个各处理 1 个 task，8 个核空闲
 ```
 
 ### Vector 侧划分
@@ -332,11 +320,11 @@ arch22: row_tiles = 1, column_tiles = 48, tasks = 48
 每个 AIC 配对 2 个 AIV（`KERNEL_TYPE_MIX_AIC_1_2`）：
 
 ```text
-half_rows   = TileM / 2          # arch35: 128，arch22: 64
+half_rows   = TileM / 2          # 128
 row_base    = row_tile*TileM + subcore*half_rows
 valid_rows  = clamp(rows - row_base, 0, half_rows)
 batches     = ceil(valid_rows / 64)   # 固定 64 行一批
-head_blocks = TileN / 128             # arch35: 2，arch22: 1
+head_blocks = TileN / 128             # 2
 ```
 
 每个 head block 按列位置判定 Q/K/V：
@@ -364,7 +352,7 @@ fused_qkv_rmsnorm_rope(...)
 
 ### Cube 阶段
 
-- **arch35（Ascend 950）**：
+- **Ascend 950（A5，arch35）**：
   - 使用 `A5GemmBlock<ComputeN>`（`BlockMmadTla<MmadPingpongTlaMulti<Ascend950, true,
     false, 1, false, 2, 2, 2, 2>, ...>`），`ComputeN == TileN == 256`；
   - L1 2 stage（512 KB 用满）、L0 2 stage（`256×256×64`）、L0C 256 KB；
@@ -380,12 +368,6 @@ fused_qkv_rmsnorm_rope(...)
     ready 标志 `slot` 与 `slot+16`；
   - 循环结束 `finalWaitFlags()`，在 PIPE_S 上 drain 所有 `kSlots` 个 primed credit
     （每个 slot 两个 subcore），最后 `PipeBarrier<PIPE_ALL>()`。
-- **arch22（Ascend 910_93）**：
-  - 使用 `NativeBlock`（`BlockMmad<MmadAtlasA2Pingpong<true>, ...>`），
-    `TileM=128, TileN=128, TileK=256`；
-  - 2 个 workspace slot；task 开始 `CrossCoreWaitFlag(2+slot)`，
-    结束 `CrossCoreSetFlag<0x2, PIPE_FIX>(slot)`；循环结束等待 credit 2/3 并
-    `PipeBarrier<PIPE_ALL>()`。
 
 ### Vector 阶段
 
@@ -426,7 +408,7 @@ fused_qkv_rmsnorm_rope(...)
    - 每个 task 结束用 `V_MTE2(EVENT_ID2)` 释放 `frequency` 给下一个 task 的 gather；
    - 循环结束统一等待所有 pending 事件并 `PipeBarrier<PIPE_ALL>()`。
 
-5. **跨核同步（arch35）**
+5. **跨核同步**
    - AIV 启动时为每个 slot 在 PIPE_S 上 prime 一个 credit（flag `kSlots+slot`）；
    - Cube 在 PIPE_FIX 上等待本 slot 的两个 subcore credit（`id` / `id+16`）后再写
      workspace；
@@ -553,13 +535,13 @@ decode 只有 1 个 row tile × 24 个 column tile = 24 个 task，32 个 AIC �
 上板验证结果：Python UT **69 passed**；另用 C++ 直调 harness 运行 123 组用例，
 结果 `pass=123 fail=0`。
 
-端到端编译与验证（以 Ascend 950 为例）：
+端到端编译与验证（Ascend 950）：
 
 ```bash
 # 1) 改过 kernel 后清理对应 soc 的 op_kernel 拷贝缓存（框架只拷贝一次）
 rm -rf xllm_ops/build/binary/ascend950/src/fused_qkv_rmsnorm_rope
 
-# 2) 编译并安装算子包（A3 将 -c 改为 ascend910_93）
+# 2) 编译并安装算子包
 bash build.sh -n fused_qkv_rmsnorm_rope -c ascend950 \
     --no-build-transformer --no-build-flash
 bash output/cann-ops-xllm-custom_linux-aarch64.run --install-path=<install_dir>
@@ -584,20 +566,19 @@ python3 -m pytest -q test_fused_qkv_rmsnorm_rope.py
 | `positions` 值范围未校验 | 越界索引会读越界 | 调用方保证 `0 <= pos < maxPos` |
 | 部分 rope 路径逐行循环 | `rope_dim < 128` 时 Vector 效率低于全 rope | 主场景 rope_dim=128 走批量路径 |
 | V 不支持 bias/norm/rope | 符合当前模型语义 | 如未来需要可在 Vector 增加 V 分支 |
-| A3 路径仅完成 arch22 适配 | 本文性能与 UT 数据来自 950DT | A3 上板后补充对应性能数据 |
+| 仅支持 Ascend 950（A5） | 不支持 Atlas A2/A3 | 如需支持其他平台需补充对应 arch 路径并上板验证 |
 
 ## 文件清单
 
 | 文件 | 作用 |
 | --- | --- |
-| `op_host/fused_qkv_rmsnorm_rope_def.cpp` | OpDef：8 输入（含 2 可选）、3 输出、4 属性；注册 ascend910_93/ascend950 |
+| `op_host/fused_qkv_rmsnorm_rope_def.cpp` | OpDef：8 输入（含 2 可选）、3 输出、4 属性；注册 ascend950 |
 | `op_host/fused_qkv_rmsnorm_rope_infershape.cpp` | 输出形状 `[rows, qHeads*128]` / `[rows, kvHeads*128]`；dtype 固定 bf16 |
 | `op_host/fused_qkv_rmsnorm_rope_tiling.cpp` | dtype/形状/属性/平台校验、tiling data、workspace 大小、blockDim |
 | `op_host/fused_qkv_rmsnorm_rope_tiling.h` | `FusedQkvRmsnormRopeTilingData` 字段定义 |
 | `op_host/fused_qkv_rmsnorm_rope_contract.h` | 输入 shape 契约与校验公共函数 |
-| `op_host/CMakeLists.txt` | 按 SOC 选择 `CATLASS_ARCH=3510/2201` 与编译选项 |
+| `op_host/CMakeLists.txt` | A5 编译配置（`CATLASS_ARCH=3510` 与编译选项） |
 | `op_kernel/fused_qkv_rmsnorm_rope_common.h` | `kBlocks/kTileM/kTileN/kTileK/kL1Stages/kWorkspaceSlots` 与 workspace 字节数 |
 | `op_kernel/fused_qkv_rmsnorm_rope.cpp` | mixed kernel：Cube GEMM、Vector norm/rope、任务调度与跨核同步 |
-| `op_kernel/private_include/catlass/gemm/block/block_mmad_pingpong.hpp` | arch22 路径使用的 vendored Catlass block 头 |
 | `test/python_test/test_fused_qkv_rmsnorm_rope.py` | 69 条 pytest 用例（41 功能 + 27 拒绝 + 1 空 rows） |
 | `test/python_test/RegisterOps.cpp` / `custom_ops.py` | PyTorch 侧绑定与 `fused_qkv_rmsnorm_rope_npu` 封装 |
