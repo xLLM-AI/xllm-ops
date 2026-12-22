@@ -16,6 +16,7 @@
 
 #include "laser_attention_tiling.h"
 
+#include <cmath>
 #include <cstring>
 #include <limits>
 
@@ -200,7 +201,18 @@ ge::graphStatus LaserAttentionTiling::TileRawBsnd(
     tilingData.set_vSeqLength(sk);
     tilingData.set_headGroupSize(heads / kvHeads);
     tilingData.set_attenType(heads != kvHeads);
-    tilingData.set_scale(scale * 65536.0f);
+    // VectorForward multiplies FP16 scores by an FP16 scalar. Keep the usual
+    // 2^16 compensation when it fits, otherwise reduce it by powers of two.
+    constexpr float maxHalf = 65504.0f;
+    if (!std::isfinite(scale) || std::abs(scale) > maxHalf) {
+        return ge::GRAPH_FAILED;
+    }
+    float compensation = 65536.0f;
+    while (std::abs(scale) * compensation > maxHalf) {
+        compensation *= 0.5f;
+    }
+    tilingData.set_bsndQkScale(1.0f / compensation);
+    tilingData.set_scale(scale * compensation);
     tilingData.set_isTriangle(false);
     tilingData.set_sparseMode(0);
     tilingData.set_windowLen(sk - kvRows);
@@ -246,6 +258,7 @@ ge::graphStatus LaserAttentionTiling::Tiling4LaserAttention(gert::TilingContext*
                            *pScale, *pHeadNum, *pre_tokens, *isHighPrecision);
     }
     tilingData.set_bsndOutputRows(0);
+    tilingData.set_bsndQkScale(1.0f);
     int32_t batchSize = qkvShape.GetDim(0);
     int32_t headNum = *pHeadNum;
     int32_t seqSize = qkvShape.GetDim(2);

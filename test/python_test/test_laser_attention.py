@@ -101,9 +101,16 @@ def test_laser_attention_npu(batch, head_num, seq_len, head_dim, dtype):
     torch.testing.assert_close(lse_npu, exp_lse, atol=5e-2, rtol=1e-2)
 
 
-def test_laser_attention_ring_lse():
-    """Merge two disjoint K/V blocks using only each block's output and LSE."""
+@pytest.fixture
+def a3_device():
     torch_npu.npu.set_device(int(os.getenv("NPU_DEVICE_ID", os.getenv("ASCEND_DEVICE_ID", "0"))))
+    name = torch_npu.npu.get_device_name()
+    if "910_93" not in name and "910C" not in name:
+        pytest.skip("Mixed Q/K and V dtypes and raw BSND require Ascend A3")
+
+
+def test_laser_attention_ring_lse(a3_device):
+    """Merge two disjoint K/V blocks using only each block's output and LSE."""
     torch.manual_seed(12345)
     heads, rows, dim = 3, 512, 128
     q = (torch.randn(1, heads, rows, dim) * 0.25).bfloat16()
@@ -139,10 +146,7 @@ def test_laser_attention_ring_lse():
     [(3, 1, 257, 513), (4, 2, 257, 513), (6, 2, 257, 513), (48, 16, 257, 513),
      (2, 2, 513, 257), (3, 1, 256, 256)],
 )
-def test_laser_attention_raw_bsnd(heads, kv_heads, sq, skv):
-    torch_npu.npu.set_device(int(os.getenv("NPU_DEVICE_ID", os.getenv("ASCEND_DEVICE_ID", "0"))))
-    if "910_93" not in torch_npu.npu.get_device_name() and "910C" not in torch_npu.npu.get_device_name():
-        pytest.skip("The raw BF16 BSND signature is registered on A3")
+def test_laser_attention_raw_bsnd(a3_device, heads, kv_heads, sq, skv):
     torch.manual_seed(2026)
     q = torch.randn(2, sq, heads, 128).bfloat16()
     k = torch.randn(2, skv, kv_heads, 128).bfloat16()
@@ -170,3 +174,27 @@ def test_laser_attention_raw_bsnd(heads, kv_heads, sq, skv):
         )
         assert torch.isfinite(lse.cpu()).all()
         torch.testing.assert_close(out.cpu(), v[:, :1].expand_as(q), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "heads,scale",
+    [(3, 65504 / 65536), (3, 1.0), (3, -1.0), (3, 2.0), (3, 65504.0), (512, 1.0)],
+)
+def test_laser_attention_bsnd_scale(a3_device, heads, scale):
+    """Exercise the FP16 compensation boundary and the wide-stride Q fallback."""
+    # Row 0 catches 0 * inf. Row 1 checks that changing the K divisor
+    # preserves non-uniform attention, including the sign of the scale.
+    q = torch.zeros(1, 2, heads, 128, dtype=torch.bfloat16)
+    q[:, 1, :, 0] = 1.0 if abs(scale) <= 2 else 2 ** -14
+    k = torch.zeros(1, 256, 1, 128, dtype=q.dtype)
+    k[:, :128, :, 0] = 1.0
+    v = torch.zeros_like(k)
+    v[:, :128] = 1.0
+    lse, out = custom_ops.laser_attention_npu(
+        q.npu(), k.npu(), v.npu(), scale, heads, input_layout="BSND", return_lse=True
+    )
+    ref_lse, ref_out = _laser_attention_golden(
+        q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), scale
+    )
+    torch.testing.assert_close(lse.cpu(), ref_lse, rtol=0, atol=0.01)
+    torch.testing.assert_close(out.cpu().float(), ref_out.transpose(1, 2), rtol=0.01, atol=0.003)

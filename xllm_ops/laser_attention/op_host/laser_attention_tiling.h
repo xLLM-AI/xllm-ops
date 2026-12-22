@@ -54,6 +54,7 @@ TILING_DATA_FIELD_DEF(int32_t, sparseMode);      // 0:dense/1:sparse
 TILING_DATA_FIELD_DEF(int32_t, headGroupSize);   // N/G
 TILING_DATA_FIELD_DEF(int32_t, windowLen);       // sparse的滑动窗口
 TILING_DATA_FIELD_DEF(bool, isHighPrecision);    // 高性能
+TILING_DATA_FIELD_DEF(float, bsndQkScale);       // Product of the raw BSND Q and K input scales.
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(LaserAttention, LaserAttentionTilingData)

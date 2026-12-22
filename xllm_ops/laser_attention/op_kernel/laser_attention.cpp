@@ -98,8 +98,9 @@ extern "C" __global__ __aicore__ void laser_attention(
     if (!directQuery) {
         LaserInput::Prepare<false>(q_gm, prepared, b, n, validRows, s1);
     }
-    LaserInput::Prepare<false>(k_gm, keys, b, kvHeads, s2 - windowLen, s2,
-                               directQuery ? 1.0f / 65536.0f : 1.0f / 256.0f);
+    // The fallback already scales Q by 1/256 during preparation.
+    const float keyScale = directQuery ? tiling_data->bsndQkScale : tiling_data->bsndQkScale * 256.0f;
+    LaserInput::Prepare<false>(k_gm, keys, b, kvHeads, s2 - windowLen, s2, keyScale);
     LaserInput::Prepare<true>(v_gm, keys + kvBytes, b, kvHeads, s2 - windowLen, s2);
 #endif
     AscendC::SyncAll<false>();
