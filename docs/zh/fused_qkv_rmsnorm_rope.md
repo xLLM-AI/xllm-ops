@@ -575,6 +575,7 @@ python3 -m pytest -q test_fused_qkv_rmsnorm_rope.py
 
 | 文件 | 作用 |
 | --- | --- |
+| `CMakeLists.txt` | 算子目录入口，加入 `op_host` 子目录 |
 | `op_host/fused_qkv_rmsnorm_rope_def.cpp` | OpDef：8 输入（含 2 可选）、3 输出、4 属性；注册 ascend950 |
 | `op_host/fused_qkv_rmsnorm_rope_infershape.cpp` | 输出形状 `[rows, qHeads*128]` / `[rows, kvHeads*128]`；dtype 固定 bf16 |
 | `op_host/fused_qkv_rmsnorm_rope_tiling.cpp` | dtype/形状/属性/平台校验、tiling data、workspace 大小、blockDim |
