@@ -24,16 +24,12 @@ constexpr int64_t kSnapChunk = 2048;
 // Conservative UB tile: 8 tokens × 64 channels.  The tile is only enabled
 // for long bf16/fp16 sequences; v2's exact scalar path handles short/FP32.
 constexpr int64_t kLongTokenTile = 64;
+// MTE (DataCopyPad) UB-source alignment requirement in bytes on this target.
+constexpr int64_t kUbAlignBytes = 32;
 
 // Explicit pipeline fences (the kernel builds with --cce-auto-sync=off, so no
 // automatic MTE<->V barriers are inserted; TQue bookkeeping alone does not
 // order the hardware pipes on this target).
-__aicore__ inline void FgdSyncMte2V()
-{
-    pipe_barrier(PIPE_MTE2);
-    pipe_barrier(PIPE_V);
-}
-
 __aicore__ inline void FgdSyncVMte3()
 {
     pipe_barrier(PIPE_V);
@@ -55,12 +51,6 @@ __aicore__ inline uint8_t FgdRdU8(__gm__ const void *base, int64_t idx)
     return static_cast<uint8_t>((v >> ((idx & 1) * 8)) & 0xFFu);
 }
 
-template <typename U>
-__aicore__ inline __local_mem__ U *UbPtr(LocalTensor<U> &t)
-{
-    return (__local_mem__ U *)t.GetPhyAddr();
-}
-
 // Widen a 16-bit UB row to fp32: dst(f32) <- src(T), count elems.
 template <typename T>
 __aicore__ inline void VWiden(LocalTensor<float> dst, LocalTensor<T> src, int64_t count)
@@ -70,43 +60,6 @@ __aicore__ inline void VWiden(LocalTensor<float> dst, LocalTensor<T> src, int64_
 #else
     (void)dst; (void)src; (void)count;
 #endif
-}
-
-// Narrow fp32 UB to 16-bit: dst(T) <- src(f32), count elems.
-template <typename T>
-__aicore__ inline void VNarrow(LocalTensor<T> dst, LocalTensor<float> src, int64_t count)
-{
-#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 2201)
-    Cast(dst, src, RoundMode::CAST_RINT, static_cast<uint32_t>(count));
-#else
-    (void)dst; (void)src; (void)count;
-#endif
-}
-
-// Low-level fp32 3-tensor ops (mask-count form, mirroring CANN's own Level-2
-// implementations in dav_c220/kernel_operator_vec_binary_impl.h). The v220
-// high-level 3-tensor APIs silently drop writes when a source aliases the
-// destination tensor, so every src2-aliasing site must go through these.
-__aicore__ inline void FgdVMulF32(LocalTensor<float> dst, LocalTensor<float> s0, LocalTensor<float> s1, uint32_t n)
-{
-    set_mask_count();
-    set_vector_mask(0, n);
-    vmul((__ubuf__ float *)dst.GetPhyAddr(), (__ubuf__ float *)s0.GetPhyAddr(), (__ubuf__ float *)s1.GetPhyAddr(),
-        1, DEFAULT_BLK_STRIDE, DEFAULT_BLK_STRIDE, DEFAULT_BLK_STRIDE,
-        DEFAULT_REPEAT_STRIDE, DEFAULT_REPEAT_STRIDE, DEFAULT_REPEAT_STRIDE);
-    set_mask_norm();
-    set_vector_mask(static_cast<uint64_t>(-1), static_cast<uint64_t>(-1));
-}
-
-__aicore__ inline void FgdVAddF32(LocalTensor<float> dst, LocalTensor<float> s0, LocalTensor<float> s1, uint32_t n)
-{
-    set_mask_count();
-    set_vector_mask(0, n);
-    vadd((__ubuf__ float *)dst.GetPhyAddr(), (__ubuf__ float *)s0.GetPhyAddr(), (__ubuf__ float *)s1.GetPhyAddr(),
-        1, DEFAULT_BLK_STRIDE, DEFAULT_BLK_STRIDE, DEFAULT_BLK_STRIDE,
-        DEFAULT_REPEAT_STRIDE, DEFAULT_REPEAT_STRIDE, DEFAULT_REPEAT_STRIDE);
-    set_mask_norm();
-    set_vector_mask(static_cast<uint64_t>(-1), static_cast<uint64_t>(-1));
 }
 
 // Scalar bit-cast helpers (safe on this target; vector APIs proved racy).
@@ -135,22 +88,6 @@ __aicore__ inline void FgdSetBits(LocalTensor<T2> &t, int64_t idx, uint16_t bits
     t.SetValue(idx, v);
 }
 
-// TEMP DIAG REMOVE
-// reads and UB SetValue writes; bypasses every asynchronous MTE2 path.
-template <typename T2>
-__aicore__ inline void FgdGatePassthrough(const __gm__ uint16_t *aU, const __gm__ uint16_t *bU,
-    LocalTensor<T2> &gT, LocalTensor<T2> &bT, int64_t rowsL, int64_t hvL, int64_t g0Elems)
-{
-    const int64_t hv = hvL;
-    for (int64_t r = 0; r < rowsL; ++r) {
-        const int64_t base = g0Elems + r * hv;
-        for (int64_t h = 0; h < hv; ++h) {
-            FgdSetBits(gT, r * hv + h, aU[base + h]);
-            FgdSetBits(bT, r * hv + h, bU[base + h]);
-        }
-    }
-}
-
 // Scalar 2^f for f in [0,1), degree-6 minimax (max rel err ~2e-7).
 __aicore__ inline float FgdExp2Poly(float f)
 {
@@ -158,9 +95,22 @@ __aicore__ inline float FgdExp2Poly(float f)
         f * (0.00961813f + f * (0.00133268f + f * 0.00015402f)))));
 }
 
-// Scalar e^x for x in [-87, 20]: scale by 2^(x*log2e), exponent via bit field.
+// Scalar e^x. The bit-field form below is only valid while the biased
+// exponent stays in [1, 254] (i.e. -87.3 <= x <= 88.7); outside that window the
+// shifted field would wrap into the sign/mantissa bits and produce garbage.
+// Clamp explicitly: deep-negative underflows to +0, large-positive overflows
+// to +inf, matching the hardware Exp unit's saturation behavior used by the
+// vector paths.
 __aicore__ inline float FgdFastExp(float x)
 {
+    if (x < -87.3f) {
+        return 0.0f;
+    }
+    if (x > 88.0f) {
+        FgdBits32 inf;
+        inf.u = 0x7F800000u;
+        return inf.f;
+    }
     float t = x * 1.4426950408889634f;
     int n = t < 0.0f ? (int)(t - 0.9999999f) : (int)t;
     float f = t - (float)n;
@@ -169,21 +119,8 @@ __aicore__ inline float FgdFastExp(float x)
     return FgdExp2Poly(f) * e.f;
 }
 
-// Scalar ln(y) for y in [1, 2^32): exponent bit field + atanh series on q in [1,2).
-__aicore__ inline float FgdFastLn(float y)
-{
-    FgdBits32 b;
-    b.f = y;
-    int m = static_cast<int>((b.u >> 23) & 0xFFu) - 127;
-    b.u = (b.u & 0x007FFFFFu) | 0x3F800000u;
-    float s = (b.f - 1.0f) / (b.f + 1.0f);
-    float s2 = s * s;
-    float lnq = 2.0f * s * (1.0f + s2 * (0.33333333f + s2 * (0.2f + s2 *
-        (0.14285714f + s2 * (0.11111111f + s2 * 0.09090909f)))));
-    return (float)m * 0.693147180559945f + lnq;
-}
-
 // Scalar reciprocal via exponent-bit initial guess plus three Newton steps.
+// Callers must pass d in [1, 2] (see FgdSilu), where the iteration converges.
 __aicore__ inline float FgdFastRcp(float d)
 {
     FgdBits32 b;
@@ -194,6 +131,21 @@ __aicore__ inline float FgdFastRcp(float d)
     r = r * (2.0f - d * r);
     r = r * (2.0f - d * r);
     return r;
+}
+
+// Numerically stable scalar SiLU(x) = x * sigmoid(x), valid over the full fp32
+// range. Both exponent arguments are clamped to (-inf, 0]: exp(min(x, 0)) keeps
+// the numerator in [0, 1] and exp(-|x|) keeps the denominator in [1, 2], so no
+// oversized intermediate exponent is ever formed. Large-positive x loses only
+// x*exp(-x) (< 2e-37) against the ideal x/(1+exp(-x)); large-negative x
+// underflows the numerator to (signed) zero, matching the sigmoid limit.
+__aicore__ inline float FgdSilu(float x)
+{
+    const float neg = x < 0.0f ? x : 0.0f;           // min(x, 0)
+    const float ax = x < 0.0f ? -x : x;              // |x|
+    const float num = FgdFastExp(neg);               // exp(min(x,0)) in [0,1]
+    const float den = 1.0f + FgdFastExp(-ax);        // 1 + exp(-|x|) in [1,2]
+    return x * num * FgdFastRcp(den);
 }
 
 // fp16 <-> fp32 bit conversions (the half dtype cannot be decoded with the
@@ -296,44 +248,6 @@ __aicore__ inline void FgdStoreF(LocalTensor<T2> &t, int64_t idx, float v, const
     } else {
         FgdSetBits(t, idx, FgdNarrow16(v, T2{}));
     }
-}
-
-// Scalar gate math on the proven-reliable primitives: synchronous u16 GM reads,
-// scalar bit-trick exp/ln/rcp, and FgdSetBits UB stores. No MTE2, no queues,
-// no vector unit.
-template <typename T2>
-__aicore__ inline void FgdGateScalarAll(const __gm__ uint16_t *aU, const __gm__ uint16_t *bU,
-    LocalTensor<T2> &gT, LocalTensor<T2> &bT, const float *neArr, const float *dtArr,
-    int64_t rowsL, int64_t hvL, int64_t g0Elems)
-{
-    const T2 td{};
-    const int64_t hv = hvL;
-    for (int64_t r = 0; r < rowsL; ++r) {
-        const int64_t base = g0Elems + r * hv;
-        for (int64_t h = 0; h < hv; ++h) {
-            float av = FgdLoadF(aU, base + h, td);
-            float bv = FgdLoadF(bU, base + h, td);
-            float x = av + dtArr[h];
-            if (x > 20.0f) { x = 20.0f; }
-            if (x < -87.0f) { x = -87.0f; }
-            float sp = FgdFastLn(1.0f + FgdFastExp(x));
-            FgdStoreF(gT, r * hv + h, neArr[h] * sp, td);
-            float den = 1.0f + FgdFastExp(-bv);
-            FgdStoreF(bT, r * hv + h, FgdFastRcp(den), td);
-        }
-    }
-}
-
-
-__aicore__ inline void FgdVDivF32(LocalTensor<float> dst, LocalTensor<float> s0, LocalTensor<float> s1, uint32_t n)
-{
-    set_mask_count();
-    set_vector_mask(0, n);
-    vdiv((__ubuf__ float *)dst.GetPhyAddr(), (__ubuf__ float *)s0.GetPhyAddr(), (__ubuf__ float *)s1.GetPhyAddr(),
-        1, DEFAULT_BLK_STRIDE, DEFAULT_BLK_STRIDE, DEFAULT_BLK_STRIDE,
-        DEFAULT_REPEAT_STRIDE, DEFAULT_REPEAT_STRIDE, DEFAULT_REPEAT_STRIDE);
-    set_mask_norm();
-    set_vector_mask(static_cast<uint64_t>(-1), static_cast<uint64_t>(-1));
 }
 
 // Orders vector-pipe activity (no-op barrier on this target).
@@ -532,10 +446,46 @@ private:
         DataCopyPad(dst, gm[offset], params, pad);
     }
 
+    // Copies `count` elements starting at slot[sliceOff] to GM. DataCopyPad on
+    // this target permits an unaligned GM destination but requires the UB
+    // source to start on a 32-byte boundary. Slices such as slot[keyDim] (K)
+    // or slot[2*keyDim] (V) sit at arbitrary byte offsets when key_dim /
+    // value_dim are not multiples of 16 (FP16/BF16) or 8 (FP32); those are
+    // repacked element-by-element into an aligned scratch slot first. The
+    // scratch is an xQue_ slot taken via AllocTensor/FreeTensor (the same
+    // no-EnQue hold pattern WriteBackCache uses on wQue_): both slots are free
+    // here because the conv input loop has drained and CopyOutRow runs between
+    // token rows. Reusing an existing allocation keeps every InitBuffer size
+    // identical to the v13 layout — on this target TPipe regions can overlap,
+    // so changing an allocation size re-arranges aliasing and corrupted
+    // unrelated paths (observed: conv_cache_out) — and it avoids a separate
+    // TBuf, whose region overlapped output staging on this target. The scalar
+    // round-trip is bit-preserving (T -> T), and the repack only runs for
+    // actually misaligned views, so aligned (official-perf) shapes keep the
+    // direct DMA path.
     __aicore__ inline void CopyOutRow(
-        const GlobalTensor<T> &gm, int64_t offset, LocalTensor<T> src, int64_t count) const
+        const GlobalTensor<T> &gm, int64_t offset, LocalTensor<T> slot,
+        int64_t sliceOff, int64_t count)
     {
         if (count <= 0) {
+            return;
+        }
+        LocalTensor<T> src = slot[sliceOff];
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(src.GetPhyAddr());
+        if (addr % kUbAlignBytes != 0) {
+            // Vector-pipe writes to the slot (the 16-bit Cast chain) must
+            // complete before the scalar repack reads the slice.
+            PipeBarrier<PIPE_ALL>();
+            LocalTensor<T> tmp = xQue_.template AllocTensor<T>();
+            for (int64_t i = 0; i < count; ++i) {
+                tmp.SetValue(i, src.GetValue(i));
+            }
+            // Scalar UB stores must complete before the MTE3 DMA reads them.
+            PipeBarrier<PIPE_ALL>();
+            DataCopyExtParams params{1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0};
+            FgdSyncVMte3();
+            DataCopyPad(gm[offset], tmp, params);
+            xQue_.FreeTensor(tmp);
             return;
         }
         DataCopyExtParams params{1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0};
@@ -819,8 +769,9 @@ private:
                 }
                 acc += xv * FgdLoadF(wU, (jj * convDim_ + col), td);
             }
-            const float den = 1.0f + FgdFastExp(-acc);
-            FgdStoreF(outSt, c, acc * FgdFastRcp(den), td);
+            // Stable SiLU: see FgdSilu. The naive 1/(1+exp(-acc)) form breaks
+            // for |acc| > 88, where the scalar exponent bit-field wraps.
+            FgdStoreF(outSt, c, FgdSilu(acc), td);
         }
         outQue_.EnQue(outSt);
         outSt = outQue_.DeQue<T>();
@@ -828,17 +779,17 @@ private:
         const int64_t lo = c0;
         const int64_t hi = c0 + chan_;
         if (lo < keyDim_) {
-            CopyOutRow(qOutGm_, row * keyDim_ + lo, outSt[0], Min64(hi, keyDim_) - lo);
+            CopyOutRow(qOutGm_, row * keyDim_ + lo, outSt, 0, Min64(hi, keyDim_) - lo);
         }
         const int64_t kStart = keyDim_;
         const int64_t kEnd = 2 * keyDim_;
         if (hi > kStart && lo < kEnd) {
             const int64_t k2 = Max64(lo, kStart);
-            CopyOutRow(kOutGm_, row * keyDim_ + (k2 - kStart), outSt[k2 - lo], Min64(hi, kEnd) - k2);
+            CopyOutRow(kOutGm_, row * keyDim_ + (k2 - kStart), outSt, k2 - lo, Min64(hi, kEnd) - k2);
         }
         if (hi > kEnd) {
             const int64_t v2 = Max64(lo, kEnd);
-            CopyOutRow(vOutGm_, row * valueDim_ + (v2 - kEnd), outSt[v2 - lo], hi - v2);
+            CopyOutRow(vOutGm_, row * valueDim_ + (v2 - kEnd), outSt, v2 - lo, hi - v2);
         }
         outQue_.FreeTensor(outSt);
     }
@@ -885,13 +836,13 @@ private:
             Duplicate(gSt, static_cast<T>(0), gateCap_);
             gStQue_.EnQue(gSt);
             gSt = gStQue_.DeQue<T>();
-            CopyOutRow(gOutGm_, g0 * hv_, gSt, elems);
+            CopyOutRow(gOutGm_, g0 * hv_, gSt, 0, elems);
             gStQue_.FreeTensor(gSt);
             LocalTensor<T> bSt = bStQue_.AllocTensor<T>();
             Duplicate(bSt, static_cast<T>(0), gateCap_);
             bStQue_.EnQue(bSt);
             bSt = bStQue_.DeQue<T>();
-            CopyOutRow(betaOutGm_, g0 * hv_, bSt, elems);
+            CopyOutRow(betaOutGm_, g0 * hv_, bSt, 0, elems);
             bStQue_.FreeTensor(bSt);
             return;
         }
@@ -912,7 +863,7 @@ private:
             Add(fAUb_,fAUb_,dtBiasUb_,n);Muls(fBUb_,fBUb_,-1.f,n);PipeBarrier<PIPE_V>();
             Abs(fTUb_,fAUb_,n);Maxs(fOUb_,fAUb_,0.f,n);Exp(fBUb_,fBUb_,n);PipeBarrier<PIPE_V>();Muls(fTUb_,fTUb_,-1.f,n);Adds(fBUb_,fBUb_,1.f,n);PipeBarrier<PIPE_V>();Exp(fTUb_,fTUb_,n);Duplicate(fAUb_,1.f,n);PipeBarrier<PIPE_V>();Adds(fTUb_,fTUb_,1.f,n);Div(fBUb_,fAUb_,fBUb_,n);PipeBarrier<PIPE_V>();Ln(fTUb_,fTUb_,n);PipeBarrier<PIPE_V>();Add(fOUb_,fOUb_,fTUb_,n);PipeBarrier<PIPE_V>();Mul(fOUb_,fOUb_,negExpAUb_,n);PipeBarrier<PIPE_V>();
             auto gs=gStQue_.template AllocTensor<T>();auto bs=bStQue_.template AllocTensor<T>();
-            if constexpr(sizeof(T)==2){Cast(gs,fOUb_,RoundMode::CAST_RINT,n);Cast(bs,fBUb_,RoundMode::CAST_RINT,n);}else{Adds(gs,fOUb_,0.f,n);Adds(bs,fBUb_,0.f,n);}PipeBarrier<PIPE_ALL>();CopyOutRow(gOutGm_,off,gs,n);CopyOutRow(betaOutGm_,off,bs,n);PipeBarrier<PIPE_ALL>();gStQue_.FreeTensor(gs);bStQue_.FreeTensor(bs);gaQue_.FreeTensor(av);gbQue_.FreeTensor(bv);
+            if constexpr(sizeof(T)==2){Cast(gs,fOUb_,RoundMode::CAST_RINT,n);Cast(bs,fBUb_,RoundMode::CAST_RINT,n);}else{Adds(gs,fOUb_,0.f,n);Adds(bs,fBUb_,0.f,n);}PipeBarrier<PIPE_ALL>();CopyOutRow(gOutGm_,off,gs,0,n);CopyOutRow(betaOutGm_,off,bs,0,n);PipeBarrier<PIPE_ALL>();gStQue_.FreeTensor(gs);bStQue_.FreeTensor(bs);gaQue_.FreeTensor(av);gbQue_.FreeTensor(bv);
         }
 
     }

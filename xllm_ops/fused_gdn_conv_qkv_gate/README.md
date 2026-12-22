@@ -83,3 +83,20 @@ The shell wrapper collects device task durations. The 16 fixed cases use
 the published Atlas 800T A3 baselines in `tests/suite.py`. Group scores
 are arithmetic means of individual speedups. The 66 accuracy cases check
 all six outputs, including the entire cache and exact BF16 cache equality.
+
+## Regression for a failed performance case
+
+With the same environment and compiled runner, run the following check on
+an idle device. Use a new output directory.
+
+```bash
+python3 tests/verify_runner_failure.py --device 0 \
+  --cases-json "$INPUTS/case.generated.json" --golden-dir "$GOLDEN" \
+  --work-dir "$WORK/runner-failure"
+```
+
+The check redirects only the `dec_b4_d4096` QKV path in a separate manifest
+to a missing file. It runs the ACLNN profiling wrapper for all 16 cases.
+It requires the expected input error, 100 samples for each of the 15 other
+cases, a nonzero suite exit and `full_acceptance=false`. The original input
+files and the successful benchmark run remain untouched.

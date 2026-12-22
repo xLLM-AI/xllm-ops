@@ -14,7 +14,12 @@ results exactly per the task book:
   - conv_cache_out must equal the reference exactly for BF16 cases;
   - performance: 20 warmup + 100 measured calls, per-case speedup against the
     task-book baseline device-task times (18x / avg 22x core tier,
-    4x / avg 6.5x general tier).
+    4x / avg 6.5x general tier). A full perf run is judged only when the run
+    covers exactly the 16 official cases (name-set check, no duplicates);
+    any runner failure, missing/empty/non-numeric/non-finite/non-positive
+    sample, or sample-count mismatch fails that case and voids the verdict.
+    --filter selects a debug subset explicitly labelled PARTIAL, which never
+    produces an acceptance verdict.
 
 Runner interface (locked):
   aclnn_fused_gdn_conv_qkv_gate_runner --manifest case.tsv --output-dir DIR
@@ -67,6 +72,8 @@ def bf16_to_f64(bits: np.ndarray) -> np.ndarray:
 
 def load_bin(path: Path, dtype: str, shape: list) -> np.ndarray:
     raw = Path(path).read_bytes()
+    if not raw:
+        raise ValueError(f"{path}: empty output file")
     if dtype == "bfloat16":
         bits = np.frombuffer(raw, dtype="<u2")
         return bf16_to_f64(bits).reshape(shape)
@@ -122,6 +129,14 @@ def compare_output(name: str, actual: np.ndarray, golden: np.ndarray,
                    dtype: str) -> dict:
     if actual.shape != golden.shape:
         return {"name": name, "pass": False, "error": f"shape {actual.shape} != {golden.shape}"}
+    if actual.size == 0:
+        return {"name": name, "pass": False, "error": "empty output"}
+    if not np.isfinite(actual).all():
+        bad = int((~np.isfinite(actual)).sum())
+        return {"name": name, "pass": False,
+                "error": f"non-finite values in output (NaN/Inf count {bad})"}
+    if not np.isfinite(golden).all():
+        return {"name": name, "pass": False, "error": "non-finite values in golden"}
     if name == "conv_cache_out" and dtype == "bfloat16":
         exact = bool(np.array_equal(actual, golden))
         return {"name": name, "pass": exact, "matched_ratio": 1.0 if exact else 0.0,
@@ -200,16 +215,23 @@ def run_precision(cases: list, args, work: Path) -> int:
                 case_pass = False
                 detail[oname] = {"pass": False, "error": "missing output"}
                 continue
-            actual = load_bin(f, dts[oname], shps[oname])
-            golden = np.load(Path(args.golden_dir) / name / f"{oname}.npy")
-            res = compare_output(oname, actual, golden, dts[oname])
+            golden = None
+            try:
+                actual = load_bin(f, dts[oname], shps[oname])
+                golden = np.load(Path(args.golden_dir) / name / f"{oname}.npy")
+                res = compare_output(oname, actual, golden, dts[oname])
+            except (ValueError, OSError, KeyError) as e:
+                res = {"name": oname, "pass": False, "error": f"load/compare error: {e}"}
             detail[oname] = res
             case_pass = case_pass and res["pass"]
             if not res["pass"]:
                 fdir = cdir / "failed"
                 fdir.mkdir(exist_ok=True)
                 f.with_suffix(".bin").rename(fdir / f"{oname}.bin")
-                np.save(fdir / f"{oname}_golden.npy", golden)
+                # `golden` stays unbound when loading itself failed; archive
+                # the reference only when it was actually read.
+                if golden is not None:
+                    np.save(fdir / f"{oname}_golden.npy", golden)
                 if "max_abs_error" in res:
                     np.save(fdir / f"{oname}_abserr.npy", np.abs(actual - golden))
         # keep workspace evidence
@@ -233,24 +255,80 @@ def run_precision(cases: list, args, work: Path) -> int:
     return 1 if failures else 0
 
 
+class CaseFailure(Exception):
+    """A per-case measurement failure that voids the run verdict."""
+
+
+def parse_perf_tsv(path: Path, expect: int) -> np.ndarray:
+    """Parse perf.tsv strictly: every token a finite, positive float; the
+    sample count must equal the requested iteration count exactly."""
+    try:
+        text = path.read_text()
+    except OSError as e:
+        raise CaseFailure(f"perf.tsv unreadable: {e}")
+    toks = text.split()
+    if not toks:
+        raise CaseFailure("perf.tsv empty")
+    vals = []
+    for t in toks:
+        try:
+            v = float(t)
+        except ValueError:
+            raise CaseFailure(f"non-numeric perf sample {t!r}")
+        if not math.isfinite(v) or v <= 0.0:
+            raise CaseFailure(f"non-finite or non-positive perf sample {t!r}")
+        vals.append(v)
+    if len(vals) != expect:
+        raise CaseFailure(f"perf sample count {len(vals)} != iterations {expect}")
+    return np.array(vals)
+
+
 def run_perf(cases: list, args, work: Path) -> int:
-    results = []
+    results, failures = [], []
+    # The run must contain exactly the 16 official fixed cases (name-set
+    # check, duplicates rejected). Failed cases stay in the verdict as
+    # failures instead of being silently dropped from the tier stats.
+    seen = set()
+    perf_cases = []
     for case in cases:
         name = case["case_name"]
-        if name not in PERF_CASES:
-            continue
+        if name in PERF_CASES:
+            if name in seen:
+                failures.append({"case": name, "reason": "duplicate case in cases-json"})
+            else:
+                perf_cases.append(case)
+            seen.add(name)
+    missing = sorted(set(PERF_CASES) - seen)
+    is_partial = bool(args.filter)
+    if is_partial:
+        print("perf scope: PARTIAL (--filter debug subset) - "
+              "NOT a full acceptance verdict")
+    elif missing:
+        print(f"[FAIL] perf scope incomplete: missing official cases {missing}")
+    else:
+        print("perf scope: FULL (all 16 official cases)")
+    for case in perf_cases:
+        name = case["case_name"]
         cdir = work / name
         manifest = write_manifest(case, cdir / "case.tsv")
         proc = run_runner(args.runner, manifest, cdir / "out", args.device,
                           args.warmup, args.iterations)
+        (cdir / "runner_stderr.txt").write_text(proc.stderr[-200000:])
+        (cdir / "runner_stdout.txt").write_text(proc.stdout[-200000:])
         if proc.returncode != 0:
-            print(f"[FAIL] {name}: runner rc={proc.returncode}\n{proc.stderr[-2000:]}")
-            results.append({"case": name, "error": "runner failed"})
+            reason = f"runner failed rc={proc.returncode}"
+            log = str(cdir / "runner_stderr.txt")
+            print(f"[FAIL] {name}: {reason}\n{proc.stderr[-2000:]}")
+            failures.append({"case": name, "reason": reason, "log": log})
+            results.append({"case": name, "error": reason, "log": log})
             continue
-        lines = (cdir / "out" / "perf.tsv").read_text().split()
-        times = np.array([float(x) for x in lines])
-        if times.size == 0:
-            results.append({"case": name, "error": "no perf samples"})
+        try:
+            times = parse_perf_tsv(cdir / "out" / "perf.tsv", args.iterations)
+        except CaseFailure as e:
+            log = str(cdir / "out" / "perf.tsv")
+            print(f"[FAIL] {name}: {e}")
+            failures.append({"case": name, "reason": str(e), "log": log})
+            results.append({"case": name, "error": str(e), "log": log})
             continue
         avg = float(times.mean())
         base = PERF_CASES[name]
@@ -259,20 +337,39 @@ def run_perf(cases: list, args, work: Path) -> int:
                         "min_us": float(times.min()), "max_us": float(times.max())})
         print(f"[PERF] {name}: avg {avg:.2f} us, baseline {base:.2f}, "
               f"speedup {base / avg:.2f}x")
-    core = [r["speedup"] for r in results if r["case"] in CORE_TIER and "speedup" in r]
-    gen = [r["speedup"] for r in results if r["case"] not in CORE_TIER and "speedup" in r]
-    verdict = {
-        "core_per_case_ge_18": bool(core) and all(s >= 18.0 for s in core),
+    tier = [r for r in results if "speedup" in r]
+    core = [r["speedup"] for r in tier if r["case"] in CORE_TIER]
+    gen = [r["speedup"] for r in tier if r["case"] not in CORE_TIER]
+    cases_complete = (seen == set(PERF_CASES)) and not missing and not failures
+    thresholds = {
+        "core_per_case_ge_18": bool(core) and all(x >= 18.0 for x in core),
         "core_avg_ge_22": bool(core) and (sum(core) / len(core)) >= 22.0,
-        "general_per_case_ge_4": bool(gen) and all(s >= 4.0 for s in gen),
+        "general_per_case_ge_4": bool(gen) and all(x >= 4.0 for x in gen),
         "general_avg_ge_6.5": bool(gen) and (sum(gen) / len(gen)) >= 6.5,
+    }
+    verdict = dict(thresholds)
+    verdict.update({
+        "cases_complete": cases_complete,
+        "no_failures": not failures,
+        "scope": "partial" if is_partial else "full",
+        "full_acceptance": (not is_partial) and cases_complete
+                           and all(thresholds.values()),
         "core_avg": sum(core) / len(core) if core else None,
         "general_avg": sum(gen) / len(gen) if gen else None,
-    }
-    (work / "perf_report.json").write_text(
-        json.dumps({"results": results, "verdict": verdict}, indent=2))
+        "missing_cases": missing,
+    })
+    (work / "perf_report.json").write_text(json.dumps(
+        {"scope": verdict["scope"], "results": results,
+         "failures": failures, "verdict": verdict}, indent=2))
+    if is_partial:
+        print("PARTIAL RESULT - not a full acceptance verdict; "
+              f"{len(failures)} case failures")
+        print("perf verdict:", json.dumps(verdict))
+        return 1 if failures else 0
     print("perf verdict:", json.dumps(verdict))
-    return 0 if all(verdict.values()) else 1
+    ok = cases_complete and not failures and all(thresholds.values())
+    print("FULL ACCEPTANCE VERDICT:", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
 
 
 def main() -> int:
@@ -289,6 +386,11 @@ def main() -> int:
     args = ap.parse_args()
 
     cases = json.loads(Path(args.cases_json).read_text())
+    names = [c["case_name"] for c in cases]
+    dups = sorted({n for n in names if names.count(n) > 1})
+    if dups:
+        print(f"[FAIL] duplicate case names in cases-json: {dups}")
+        return 2
     if args.filter:
         cases = [c for c in cases if args.filter in c["case_name"]]
     work = Path(args.work_dir) / time.strftime("%Y%m%d_%H%M%S")
