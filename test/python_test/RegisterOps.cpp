@@ -1941,6 +1941,42 @@ std::tuple<at::Tensor, at::Tensor> moe_grouped_matmul_swiglu_quant_impl_npu(
   return std::make_tuple(y, y_scale);
 }
 
+// grouped_matmul_weight_nz_qwen: bf16 grouped matmul over a single FRACTAL_NZ
+// weight tensor, split_item=2 / group_type=0 semantics of
+// aclnnGroupedMatmulWeightNz.
+// x:(M,K) bf16 ND, weight:(E,K,N) bf16 logical view of the NZ pack
+// (E,N/16,K/16,16,16), group_list:(G,) int64 (cumsum when group_list_type=0,
+// per-group token count when 1), y:(M,N) bf16.
+at::Tensor grouped_matmul_weight_nz_qwen_impl_npu(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& group_list,
+    int64_t group_list_type) {
+  const int64_t M = x.sizes()[0];
+  int64_t N = 0;
+  if (weight.dim() == 3) {
+    N = weight.sizes()[2];
+  } else {
+    N = weight.sizes()[1] * weight.sizes()[4];
+  }
+  TORCH_CHECK(N > 0, "weight must be 3D (E,K,N) or 5D NZ");
+  at::Tensor bias = at::Tensor();
+  at::Tensor scale = at::Tensor();
+  at::Tensor offset = at::Tensor();
+  at::Tensor antiquant_scale = at::Tensor();
+  at::Tensor antiquant_offset = at::Tensor();
+  at::Tensor per_token_scale = at::Tensor();
+  at::Tensor y = at::empty({M, N}, x.options().dtype(at::ScalarType::BFloat16));
+  int64_t split_item = 2;
+  int64_t group_type = 0;
+  int64_t act_type = 0;
+  EXEC_NPU_CMD(aclnnGroupedMatmulWeightNzQwen,
+               x, weight, bias, scale, offset, antiquant_scale,
+               antiquant_offset, per_token_scale, group_list,
+               split_item, group_type, group_list_type, act_type, y);
+  return y;
+}
+
 // grouped_matmul_swiglu_quant_v2: same int8 pertoken chain as v1 but weight and
 // weight_scale are TensorLists (one tensor per expert) and group_list is a 1D
 // int64 per-group token count (groupListType=0).
@@ -3190,6 +3226,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("dequant_swiglu_quant", &dequant_swiglu_quant_impl_npu, "dequant_swiglu_quant");
   m.def("moe_grouped_matmul_swiglu_quant", &moe_grouped_matmul_swiglu_quant_impl_npu, "moe_grouped_matmul_swiglu_quant");
   m.def("grouped_matmul_swiglu_quant_v2", &grouped_matmul_swiglu_quant_v2_impl_npu, "grouped_matmul_swiglu_quant_v2");
+  m.def("grouped_matmul_weight_nz_qwen", &grouped_matmul_weight_nz_qwen_impl_npu, "grouped_matmul_weight_nz_qwen");
   m.def("moe_gating_top_k", &moe_gating_top_k_impl_npu, "moe_gating_top_k");
   m.def("moe_gating_top_k_hash", &moe_gating_top_k_hash_impl_npu, "moe_gating_top_k_hash");
   m.def("hc_pre_inv_rms", &hc_pre_inv_rms_impl_npu, "hc_pre_inv_rms");
