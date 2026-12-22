@@ -45,8 +45,7 @@ TILING_DATA_FIELD_DEF(int32_t, vSeqLength);      // qkv不等长
 TILING_DATA_FIELD_DEF(int32_t, maskSeqLength);   // 预留
 TILING_DATA_FIELD_DEF(float, scale);             // 预留
 TILING_DATA_FIELD_DEF(float, keep_prob);         // 预留
-TILING_DATA_FIELD_DEF(int32_t, pre_tokens);      // 预留
-TILING_DATA_FIELD_DEF(int32_t, sendPaddingRows);
+TILING_DATA_FIELD_DEF(int32_t, bsndOutputRows);  // Valid Q rows, or zero for BNSD output.
 TILING_DATA_FIELD_DEF(int32_t, compactMode);     // Reuse the reserved tiling slot.
 
 TILING_DATA_FIELD_DEF(bool, isTriangle);        // 是否倒三角
@@ -55,6 +54,7 @@ TILING_DATA_FIELD_DEF(int32_t, sparseMode);      // 0:dense/1:sparse
 TILING_DATA_FIELD_DEF(int32_t, headGroupSize);   // N/G
 TILING_DATA_FIELD_DEF(int32_t, windowLen);       // sparse的滑动窗口
 TILING_DATA_FIELD_DEF(bool, isHighPrecision);    // 高性能
+TILING_DATA_FIELD_DEF(float, bsndQkScale);       // Product of the raw BSND Q and K input scales.
 END_TILING_DATA_DEF;
 
 REGISTER_TILING_DATA_CLASS(LaserAttention, LaserAttentionTilingData)

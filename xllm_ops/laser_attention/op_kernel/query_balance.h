@@ -61,9 +61,12 @@ __aicore__ inline void Distribute(__gm__ uint32_t* table, int rows, Mapping& map
     const int cores = dynamicCores ? get_block_num() : tunedCoreCount;
     const int groups = GroupCount(batch, queryHeads, rows);
     const int minGroups = groups / cores;
-    // At the early sampling point, leave at least three quarters of each
-    // original quota in place so all prefetched work keeps its owner.
+    // Each receiver can store at most maxTransfer disjoint tail ranges.
+    // A donor only shortens its own contiguous range. With a large quota
+    // it can give up one eighth while leaving the prefetched rounds intact
+    // (late redistribution starts at about 82% of the original rounds).
     const int transferLimit = minGroups < 4 * maxTransfer ? minGroups / 4 : maxTransfer;
+    const int donorLimit = minGroups / 8 > transferLimit ? minGroups / 8 : transferLimit;
     uint64_t cost[capacity];
     int assigned[capacity], quota[capacity];
     for (int i = 0; i < cores; ++i) {
@@ -78,7 +81,7 @@ __aicore__ inline void Distribute(__gm__ uint32_t* table, int rows, Mapping& map
         uint64_t latest = 0, earliest = ~0ULL;
         for (int i = 0; i < cores; ++i) {
             uint64_t finish = cost[i] * quota[i];
-            if (assigned[i] - quota[i] < transferLimit && finish > latest) {
+            if (assigned[i] - quota[i] < donorLimit && finish > latest) {
                 latest = finish;
                 donor = i;
             }

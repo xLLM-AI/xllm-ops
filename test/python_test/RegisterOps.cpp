@@ -183,7 +183,7 @@ beam_search_rec_final_select_impl_npu(const at::Tensor& log_probs,
       out_token_ids, out_token_index, out_log_probs, out_sequence);
 }
 
-std::tuple<at::Tensor, at::Tensor> laser_attention_impl_npu(
+std::tuple<c10::optional<at::Tensor>, at::Tensor> laser_attention_impl_npu(
     const at::Tensor& query,
     const at::Tensor& key,
     const at::Tensor& value,
@@ -196,20 +196,31 @@ std::tuple<at::Tensor, at::Tensor> laser_attention_impl_npu(
     double keep_prob,
     int64_t pre_tokens,
     int64_t next_tokens,
-    bool is_high_precision) {
-  // query layout BNSD: [B, N, S, D]
+    bool is_high_precision,
+    bool return_lse) {
+  TORCH_CHECK(query.dim() == 4, "LaserAttention expects a 4D query");
+  const bool raw_bsnd = input_layout == "BSND";
+  if (raw_bsnd) {
+    TORCH_CHECK(query.is_contiguous() && key.is_contiguous() && value.is_contiguous(),
+                "LaserAttention BSND expects contiguous Q, K and V");
+  }
   auto q_sizes = query.sizes().vec();
   int64_t B = q_sizes[0];
-  int64_t N = q_sizes[1];
-  int64_t S = q_sizes[2];
+  int64_t N = q_sizes[raw_bsnd ? 2 : 1];
+  int64_t S = q_sizes[raw_bsnd ? 1 : 2];
   const auto float_opts = query.options().dtype(at::kFloat);
   const bool mixed_inputs = query.scalar_type() == at::kBFloat16 &&
                             key.scalar_type() == at::kBFloat16 &&
                             value.scalar_type() == at::kHalf;
   const auto attention_opts =
-      query.options().dtype(mixed_inputs ? at::kBFloat16 : at::kFloat);
-  at::Tensor softmax_log_max_sum = at::zeros({B, N, S}, float_opts);
-  at::Tensor attention_out = at::zeros(q_sizes, attention_opts);
+      query.options().dtype((mixed_inputs || raw_bsnd) ? at::kBFloat16 : at::kFloat);
+  c10::optional<at::Tensor> softmax_log_max_sum;
+  if (return_lse) {
+    const int64_t rows = raw_bsnd ? (S + 255) / 256 * 256 : S;
+    softmax_log_max_sum = at::empty({B, N, rows}, float_opts);
+  }
+  at::Tensor attention_out = raw_bsnd ? at::empty(q_sizes, attention_opts)
+                                      : at::zeros(q_sizes, attention_opts);
   // aclnn expects inputLayout as char* (1 slot). Passing c10::string_view
   // (16 bytes = 2 slots) shifts all subsequent args and corrupts the output
   // tensor pointers -> SIGSEGV. Convert to char* like dequant_swiglu_quant.
@@ -219,7 +230,7 @@ std::tuple<at::Tensor, at::Tensor> laser_attention_impl_npu(
                key,
                value,
                atten_mask,
-            alibi_mask,
+               alibi_mask,
                drop_mask,
                scale_value,
                head_num,
@@ -230,6 +241,9 @@ std::tuple<at::Tensor, at::Tensor> laser_attention_impl_npu(
                is_high_precision,
                softmax_log_max_sum,
                attention_out);
+  if (raw_bsnd && return_lse) {
+    softmax_log_max_sum = softmax_log_max_sum->narrow(2, 0, S);
+  }
   return std::make_tuple(softmax_log_max_sum, attention_out);
 }
 
@@ -3179,7 +3193,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("moe_gating_top_k", &moe_gating_top_k_impl_npu, "moe_gating_top_k");
   m.def("moe_gating_top_k_hash", &moe_gating_top_k_hash_impl_npu, "moe_gating_top_k_hash");
   m.def("hc_pre_inv_rms", &hc_pre_inv_rms_impl_npu, "hc_pre_inv_rms");
-  m.def("laser_attention", &laser_attention_impl_npu, "laser_attention");
+  m.def("laser_attention", &laser_attention_impl_npu, "laser_attention",
+        pybind11::arg("query"), pybind11::arg("key"), pybind11::arg("value"),
+        pybind11::arg("atten_mask"), pybind11::arg("alibi_mask"),
+        pybind11::arg("drop_mask"), pybind11::arg("scale_value"),
+        pybind11::arg("head_num"), pybind11::arg("input_layout"),
+        pybind11::arg("keep_prob"), pybind11::arg("pre_tokens"),
+        pybind11::arg("next_tokens"), pybind11::arg("is_high_precision"),
+        pybind11::arg("return_lse") = false);
   m.def("ring_attention_merge", &ring_attention_merge_impl_npu, "ring_attention_merge");
   m.def("x_flash_attention_infer", &x_flash_attention_infer_impl_npu, "x_flash_attention_infer");
   m.def("multi_latent_attention", &multi_latent_attention_impl_npu, "multi_latent_attention");

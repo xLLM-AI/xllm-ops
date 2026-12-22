@@ -11,15 +11,21 @@
  */
 #include "kernel_operator.h"
 #include "lib/matmul_intf.h"
-#include "CubeForward.h"
-#include "VectorForward.h"
-
-using namespace AscendC;
-
-#if defined(ORIG_DTYPE_QUERY) && defined(ORIG_DTYPE_VALUE) && \
+#if defined(ORIG_DTYPE_ATTENTION_OUT) && ORIG_DTYPE_ATTENTION_OUT == DT_BF16 && ORIG_DTYPE_VALUE == DT_BF16
+#define LASER_ATTENTION_RAW_BSND
+#define LASER_ATTENTION_MIXED_QK
+#elif defined(ORIG_DTYPE_QUERY) && defined(ORIG_DTYPE_VALUE) && \
     ORIG_DTYPE_QUERY == DT_BF16 && ORIG_DTYPE_VALUE == DT_FLOAT16
 #define LASER_ATTENTION_MIXED_QK
 #endif
+
+#include "CubeForward.h"
+#include "VectorForward.h"
+#ifdef LASER_ATTENTION_RAW_BSND
+#include "prepare_bsnd.h"
+#endif
+
+using namespace AscendC;
 
 extern "C" __global__ __aicore__ void laser_attention(
     __gm__ uint8_t * __restrict__ q_gm,
@@ -78,6 +84,33 @@ extern "C" __global__ __aicore__ void laser_attention(
     gm_attention_out = reinterpret_cast<__gm__ float *>(
         score_gm + static_cast<int64_t>(aicNum) * 128 * 128 * 32 * 2 * sizeof(float));
 
+#ifdef LASER_ATTENTION_RAW_BSND
+    const int32_t validRows = tiling_data->bsndOutputRows;
+    const int32_t kvHeads = n / g;
+    const int64_t qBytes = static_cast<int64_t>(b) * n * s1 * d * sizeof(uint16_t);
+    const int64_t kvBytes = static_cast<int64_t>(b) * kvHeads * s2 * d * sizeof(uint16_t);
+    // Leave the QK/PV workspace at the same addresses as the prepacked path.
+    auto prepared = reinterpret_cast<__gm__ uint8_t*>(gm_attention_out) + 2 * qBytes;
+    // One power-of-two correction on K preserves the QK product scale.
+    const bool directQuery = n <= UINT16_MAX / 128;
+    auto keys = directQuery ? prepared : prepared + qBytes;
+#ifdef __DAV_C220_VEC__
+    if (!directQuery) {
+        LaserInput::Prepare<false>(q_gm, prepared, b, n, validRows, s1);
+    }
+    // The fallback already scales Q by 1/256 during preparation.
+    const float keyScale = directQuery ? tiling_data->bsndQkScale : tiling_data->bsndQkScale * 256.0f;
+    LaserInput::Prepare<false>(k_gm, keys, b, kvHeads, s2 - windowLen, s2, keyScale);
+    LaserInput::Prepare<true>(v_gm, keys + kvBytes, b, kvHeads, s2 - windowLen, s2);
+#endif
+    AscendC::SyncAll<false>();
+    if (!directQuery) {
+        q_gm = prepared;
+    }
+    k_gm = keys;
+    v_gm = keys + kvBytes;
+#endif
+
 #ifdef __DAV_C220_CUBE__
     CUBE_FORWARD_ONLINE::CubeForward<bfloat16_t, false, half, true> op;
     op.Init(q_gm, k_gm, v_gm, score_gm, score_gm, gm_attention_out, gm_rowsum_diag, gm_rowmax_diag, softmax_log_max_sum,
@@ -85,10 +118,10 @@ extern "C" __global__ __aicore__ void laser_attention(
     if (compact) {
         op.EnableCompactDiagonal(pairedScores);
     }
-    op.SetPackedValue(tiling_data->compactMode >= 2);
-    if (tiling_data->compactMode == 3) {
-        op.SetBsndOutput(s1 - windowLen, tiling_data->sendPaddingRows);
-    }
+    op.SetPackedValue(tiling_data->compactMode == 2);
+#ifdef LASER_ATTENTION_RAW_BSND
+    op.SetBsndOutput(validRows);
+#endif
     op.Run();
 #elif __DAV_C220_VEC__
     VectorForward<half, false, half> op;
@@ -98,30 +131,10 @@ extern "C" __global__ __aicore__ void laser_attention(
     if (compact) {
         op.EnableCompactDiagonal(pairedScores);
     }
-    if (tiling_data->compactMode == 3) {
-        op.SetBsndOutput();
-    }
+#ifdef LASER_ATTENTION_RAW_BSND
+    op.SetBsndOutput();
+#endif
     op.Run();
-    if (tiling_data->compactMode == 3 && tiling_data->sendPaddingRows > 0 &&
-        get_block_idx() < b && get_subblockid() == 0) {
-        // Empty peers have one zero transport row each. They follow the
-        // valid prefix and are disjoint from every Cube writeback.
-        const uint32_t count = tiling_data->sendPaddingRows * n * d;
-        const int64_t validRows = s1 - windowLen;
-        const int64_t batchRows = validRows + tiling_data->sendPaddingRows;
-        AscendC::LocalTensor<half> zeros(AscendC::TPosition::VECCALC, 512, count);
-        AscendC::GlobalTensor<half> padding;
-        AscendC::Duplicate(zeros, static_cast<half>(0), count);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        for (int64_t batch = get_block_idx(); batch < b; batch += aicNum) {
-            padding.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(attention_out_gm) +
-                (batch * batchRows + validRows) * n * d, count);
-            AscendC::DataCopy(padding, zeros, count);
-        }
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-    }
 #endif
 #else
     // Keep scores and probabilities separate: QK is FP32; PV keeps the input
