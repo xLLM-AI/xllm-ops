@@ -104,7 +104,7 @@ SegmentAwareRaggedAttention(query, key, value, q_seq_starts,
 
 ## 3.1 调用方式
 
-调用 aclnnSegmentAwareRaggedAttentionGetWorkspaceSize 获得 workspace 字节数及 executor，按返回值分配 workspace，再调用 aclnnSegmentAwareRaggedAttention，在传入 stream 上异步执行。同步完成后读取输出并释放 workspace。
+构建时由 `op_host` 生成接口头文件 `aclnnop/aclnn_segment_aware_ragged_attention.h`。调用 `aclnnSegmentAwareRaggedAttentionGetWorkspaceSize` 获得 workspace 字节数及 executor，按返回值分配 workspace，再调用 `aclnnSegmentAwareRaggedAttention` 在传入 stream 上异步执行。同步后读取输出并释放 ACL 资源。 [ACLNN 调用示例](../../xllm_ops/segment_aware_ragged_attention/examples/test_aclnn_segment_aware_ragged_attention.cpp)
 
 ```cpp
 aclnnStatus aclnnSegmentAwareRaggedAttentionGetWorkspaceSize(
@@ -209,7 +209,7 @@ Host/API 检查 rank、dtype、shape 关系、head 配比与支持维度。段�
 
 正式精度验证包含 66 条用例，由 16 条固定用例、38 条采样用例和 12 条代表性组合构成，覆盖 head 维度、GQA 分组、分页 cache 和异构 batch。Q/K 使用标准正态分布采样并转换为 BF16，完整逻辑 V 使用标准正态分布采样、裁剪至 [-2,2] 后转换为 BF16。按逻辑序列截取 live K/V，并将命中前缀按随机物理页映射写入 cache。默认 sm_scale 采用 FP32 的 `1/sqrt(D)`。
 
-仓内 `tests/pytest` 提供 66 条精度用例，通过 ACLNN 运行算子并与 CPU float64 参考结果比对。pytest 可导出逐例精度报告。仓内 ACLNN 示例覆盖 tiling key 2、3、4、5 和单段边界。[用例清单](../tests/pytest/cases.json) · [验证步骤](../tests/README.md#full-accuracy-suite)
+算子目录下的 `tests/pytest/` 提供 66 条精度用例，通过 ACLNN 运行算子并与 CPU float64 参考结果比对。pytest 可导出逐例精度报告。仓内 ACLNN 示例覆盖 tiling key 2、3、4、5 和单段边界。 [用例清单](../../xllm_ops/segment_aware_ragged_attention/tests/pytest/cases.json) · [构建与验证](#构建与验证)
 
 逐例将实际输入转换为 float64，计算未收窄参考结果。整体最大绝对误差须小于 1e-2，rule 2 行最大绝对误差须小于 5e-3。Top-10 一致率作为报告指标。
 
@@ -226,3 +226,41 @@ BF16 输出同时采用混合容差判定，逐元素匹配条件为 `abs(actual
 ## 5.2 兼容性分析
 
 算子使用 xllm-ops 的 `xllm_ops/build.sh` 构建 OPP，并通过 ACLNN 两阶段接口调用。Host 定义负责算子注册、形状与类型推导及 Tiling，设备实现负责计算。PyTorch 等测试工具用于输入生成和参考计算，设备执行使用 CANN 运行时。第三方辅助代码以本地头文件形式集成，保留对应许可和来源信息。
+
+### 构建与验证
+
+在仓库根目录执行以下命令。安装和测试使用独立的 OPP 目录，`ASCEND_RT_VISIBLE_DEVICES` 选用实际的 Ascend 950 卡号。
+
+```bash
+export CANN_PATH=/path/to/cann
+source "$CANN_PATH/set_env.sh"
+git submodule update --init -- third_party/catlass
+bash xllm_ops/build.sh --pkg --soc=ascend950 \
+    --ops=segment_aware_ragged_attention --vendor_name=sara950 -j8
+
+SARA_INSTALL_ROOT=$(mktemp -d)
+bash "xllm_ops/build_out/cann-ops-xllm-sara950_linux-$(uname -m).run" \
+    --quiet --install-path="$SARA_INSTALL_ROOT"
+export ASCEND_CUSTOM_OPP_PATH="$SARA_INSTALL_ROOT/vendors/sara950_xllm_math"
+export LD_LIBRARY_PATH="$ASCEND_CUSTOM_OPP_PATH/op_api/lib:${LD_LIBRARY_PATH:-}"
+export ASCEND_RT_VISIBLE_DEVICES=0
+```
+
+编译并运行 ACLNN 示例。
+
+```bash
+op_dir=xllm_ops/segment_aware_ragged_attention
+example="$SARA_INSTALL_ROOT/test_aclnn_segment_aware_ragged_attention"
+g++ -O2 -std=c++17 "$op_dir/examples/test_aclnn_segment_aware_ragged_attention.cpp" \
+    -I"$CANN_PATH/include" -I"$ASCEND_CUSTOM_OPP_PATH/op_api/include" \
+    -L"$CANN_PATH/lib64" -L"$ASCEND_CUSTOM_OPP_PATH/op_api/lib" \
+    -lcust_opapi -lascendcl -lnnopbase -o "$example"
+"$example"
+```
+
+安装 pytest、PyTorch 和配套的 `torch_npu` 后运行完整精度测试。需要单例复测时可追加 `-k base_b1`。
+
+```bash
+python -m pytest -q xllm_ops/segment_aware_ragged_attention/tests/pytest \
+    -o junit_family=xunit1 --junitxml=/tmp/segment_accuracy.xml
+```

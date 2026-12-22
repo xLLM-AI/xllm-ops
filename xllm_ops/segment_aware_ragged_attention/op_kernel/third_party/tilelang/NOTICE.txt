@@ -2,7 +2,7 @@ Source: tilelang-ascend, commit ce41146309e43fdd2d8f492f33bc469ed2a2b6e2.
 File: src/tl_templates/ascend/common.h.
 The local common.h contains the helper functions used by SegmentAwareRaggedAttention and the Ascend 950 adaptations described below.
 No TileLang Python runtime or shmem runtime is required.
-CATLASS is supplied by the enclosing ops-transformer repository.
+CATLASS is supplied by the enclosing xllm-ops repository.
 950 compatibility: preserve the existing native reduction override and SIMD
 function attributes; represent zero tile coordinates as uint32_t to avoid
 CATLASS v1.5 CeilDiv returning an unrepresentable type-level constant.
