@@ -119,6 +119,13 @@ class CausalConv1d {
 public:
     __aicore__ inline CausalConv1d() = default;
 
+    __aicore__ inline void SetFusedGdn(
+        GM_ADDR cuSeqlens, GM_ADDR readIndices, GM_ADDR writeIndices, GM_ADDR initialState,
+        GM_ADDR qOut, GM_ADDR kOut, GM_ADDR vOut, GM_ADDR gOut, GM_ADDR betaOut,
+        GM_ADDR a, GM_ADDR b, GM_ADDR aLog, GM_ADDR dtBias, GM_ADDR cacheOut,
+        int64_t keyDim, int64_t valueDim, int64_t numHeads, int64_t cacheStride,
+        int64_t cacheColOffset, bool computeGate, GM_ADDR workspace);
+
 protected:
     static constexpr bool kIsUpdateMode = (runModeKey == CAUSAL_CONV1D_TPL_RUN_MODE_UPDATE);
     static constexpr int32_t kTemplateWidth = DecodeWidthTplKey(widthKey);
@@ -157,8 +164,14 @@ protected:
                                                 int32_t &len) const;
     template <int32_t kWindowMode>
     __aicore__ inline bool ResolveSeqTaskWindowByMode(int32_t seq, int32_t seqLen, int32_t &start, int32_t &len) const;
-    __aicore__ inline bool ResolveSeqCacheIndex(int32_t seq, bool hasCacheIndices, int32_t &cacheIdx) const;
+    __aicore__ inline bool ResolveSeqCacheIndex(int32_t seq, bool hasCacheIndices, int32_t &cacheIdx,
+                                                bool isWrite = false) const;
     __aicore__ inline bool ResolveSeqHasInit(int32_t seq, bool hasInitialStateMode) const;
+    __aicore__ inline int32_t SeqStart(int32_t seq) const;
+    __aicore__ inline int32_t SeqEnd(int32_t seq) const;
+    __aicore__ inline int64_t CacheOffset(int32_t cacheIdx, int32_t row, int32_t channelStart) const;
+    __aicore__ inline void WriteFusedGdnOutput(const LocalTensor<T> &outSlot, int32_t tokenIdx,
+                                               int32_t channelStart, int32_t baseDim);
     __aicore__ inline void MaybeWriteBackSeqSplitTailChunk(int32_t chunkStart, int32_t chunkLen, int32_t seqStart,
                                                            int32_t seqLen, int32_t cacheIdx, int32_t channelStart,
                                                            int32_t baseDim, int32_t dim);
@@ -219,6 +232,31 @@ protected:
     AscendC::GlobalTensor<int32_t> initStateSyncGm_;
     AscendC::GlobalTensor<T> initStateWorkspaceGm_;
 
+    bool fusedGdn_{false};
+    bool useInitStateSnapshot_{false};
+    bool fusedGateParamsLoaded_{false};
+    bool fusedComputeGate_{false};
+    int64_t cacheStride_{0};
+    int64_t cacheColOffset_{0};
+    int32_t fusedKeyDim_{0};
+    int32_t fusedValueDim_{0};
+    int32_t fusedNumHeads_{0};
+    AscendC::GlobalTensor<int32_t> targetCuSeqlensGm_;
+    AscendC::GlobalTensor<int32_t> targetReadIndicesGm_;
+    AscendC::GlobalTensor<int32_t> targetWriteIndicesGm_;
+    AscendC::GlobalTensor<uint8_t> targetInitialStateGm_;
+    AscendC::GlobalTensor<T> fusedQOutGm_;
+    AscendC::GlobalTensor<T> fusedKOutGm_;
+    AscendC::GlobalTensor<T> fusedVOutGm_;
+    AscendC::GlobalTensor<T> fusedGOutGm_;
+    AscendC::GlobalTensor<T> fusedBetaOutGm_;
+    AscendC::GlobalTensor<T> fusedAGm_;
+    AscendC::GlobalTensor<T> fusedBGm_;
+    AscendC::GlobalTensor<float> fusedALogGm_;
+    AscendC::GlobalTensor<float> fusedDtBiasGm_;
+    TBuf<QuePosition::VECIN> fusedGateInBuf;
+    TBuf<QuePosition::VECCALC> fusedGateCalcBuf;
+
     const CausalConv1dTilingData *tilingData_{nullptr};
 };
 
@@ -226,6 +264,15 @@ template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::ResetRuntimeState(const CausalConv1dTilingData *tilingData)
 {
     tilingData_ = tilingData;
+    fusedGdn_ = false;
+    useInitStateSnapshot_ = (tilingData != nullptr) ? (tilingData->hasInitStateWorkspace != 0) : false;
+    fusedGateParamsLoaded_ = false;
+    fusedComputeGate_ = false;
+    cacheStride_ = (tilingData != nullptr) ? tilingData->dim : 0;
+    cacheColOffset_ = 0;
+    fusedKeyDim_ = 0;
+    fusedValueDim_ = 0;
+    fusedNumHeads_ = 0;
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
@@ -366,7 +413,6 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::InitRing(int32_t cacheIdx, bool hasI
                                                      int32_t start, int32_t len, int32_t channelStart,
                                                      int32_t baseDim, int32_t dim)
 {
-    const int32_t stateLen = tilingData_->stateLen;
     const int32_t width = static_cast<int32_t>(tilingData_->width);
     const int32_t ringStart = MAX_WIDTH - width;
     LocalTensor<T> ring = inBuf.Get<T>();
@@ -381,8 +427,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::InitRing(int32_t cacheIdx, bool hasI
     if (hasInit) {
         for (int32_t i = 0; i < (width - 1); ++i) {
             const int32_t pos = stateTokenOffset + i;
-            const int64_t stateOffset =
-                static_cast<int64_t>(cacheIdx) * stateLen * dim + static_cast<int64_t>(pos) * dim + channelStart;
+            const int64_t stateOffset = CacheOffset(cacheIdx, pos, channelStart);
             DataCopy(ring[(ringStart + i) * MAX_BLOCK_DIM], convStatesGm[stateOffset], baseDim);
         }
         SetFlag<HardEvent::MTE2_V>(stateMte2ToVEvent_);
@@ -489,7 +534,11 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeq(int32_t start, int32_t len, i
 
         const int64_t outOffset = static_cast<int64_t>(start + t) * dim + channelStart;
         WaitFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
-        DataCopy(yGm[outOffset], outSlotT, baseDim);
+        if (fusedGdn_) {
+            WriteFusedGdnOutput(outSlotT, start + t, channelStart, baseDim);
+        } else {
+            DataCopy(yGm[outOffset], outSlotT, baseDim);
+        }
         if (t + 2 < len) {
             SetFlag<HardEvent::MTE3_V>(outMte3ToVEvent_[outSlot]);
         }
@@ -932,7 +981,9 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::RunSeqFnRolling(int32_t start, int32
         SetFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
 
         WaitFlag<HardEvent::V_MTE3>(outVToMte3Event_[outSlot]);
-        if (packedQkvOutput) {
+        if (fusedGdn_) {
+            WriteFusedGdnOutput(outSlotT, start + t, channelStart, baseDim);
+        } else if (packedQkvOutput) {
             WritePackedQkvOutput(outSlotT.template ReinterpretCast<PackedQkvT>(), start + t, channelStart, baseDim,
                                  static_cast<int32_t>(tilingData_->cuSeqlen));
         } else {
@@ -962,7 +1013,6 @@ template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackState(int32_t cacheIdx, int32_t len, int32_t channelStart,
                                                            int32_t baseDim, int32_t dim)
 {
-    const int32_t stateLen = tilingData_->stateLen;
     const int32_t width = static_cast<int32_t>(tilingData_->width);
     if (len <= 0) {
         return;
@@ -971,12 +1021,12 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackState(int32_t cacheIdx, int
     const int32_t lastT = len - 1;
     LocalTensor<T> ring = inBuf.Get<T>();
     const int32_t lastSlot = SlotCurr(lastT);
-    const int64_t stateBaseOffset = static_cast<int64_t>(cacheIdx) * stateLen * dim + channelStart;
+    const int64_t stateBaseOffset = CacheOffset(cacheIdx, 0, channelStart);
 
     for (int32_t pos = 0; pos < (width - 1); ++pos) {
         const int32_t tap = (width - 2) - pos;
         const int32_t slot = RetreatRingSlot(lastSlot, tap);
-        const int64_t stateOffset = stateBaseOffset + static_cast<int64_t>(pos) * dim;
+        const int64_t stateOffset = stateBaseOffset + static_cast<int64_t>(pos) * cacheStride_;
         DataCopy(convStatesOutGm[stateOffset], ring[slot * MAX_BLOCK_DIM], baseDim);
     }
 }
@@ -1011,18 +1061,14 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackStateSpec(int32_t cacheIdx,
     if (hasInit) {
         const int32_t srcPos0 = stateTokenOffset + 1;
         const int32_t srcPos1 = stateTokenOffset + 2;
-        const int64_t srcOffset0 =
-            static_cast<int64_t>(cacheIdx) * stateLen * dim + static_cast<int64_t>(srcPos0) * dim + channelStart;
-        const int64_t srcOffset1 =
-            static_cast<int64_t>(cacheIdx) * stateLen * dim + static_cast<int64_t>(srcPos1) * dim + channelStart;
+        const int64_t srcOffset0 = CacheOffset(cacheIdx, srcPos0, channelStart);
+        const int64_t srcOffset1 = CacheOffset(cacheIdx, srcPos1, channelStart);
         DataCopy(buf0, convStatesGm[srcOffset0], baseDim);
         DataCopy(buf1, convStatesGm[srcOffset1], baseDim);
         SetFlag<HardEvent::MTE2_MTE3>(stateShiftMte2ToMte3Event_);
         WaitFlag<HardEvent::MTE2_MTE3>(stateShiftMte2ToMte3Event_);
-        const int64_t dstOffset0 =
-            static_cast<int64_t>(cacheIdx) * stateLen * dim + static_cast<int64_t>(0) * dim + channelStart;
-        const int64_t dstOffset1 =
-            static_cast<int64_t>(cacheIdx) * stateLen * dim + static_cast<int64_t>(1) * dim + channelStart;
+        const int64_t dstOffset0 = CacheOffset(cacheIdx, 0, channelStart);
+        const int64_t dstOffset1 = CacheOffset(cacheIdx, 1, channelStart);
         DataCopy(convStatesOutGm[dstOffset0], buf0, baseDim);
         DataCopy(convStatesOutGm[dstOffset1], buf1, baseDim);
         SetFlag<HardEvent::MTE3_MTE2>(stateShiftMte3ToMte2Event_);
@@ -1031,10 +1077,8 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackStateSpec(int32_t cacheIdx,
         Duplicate(buf0, static_cast<T>(0), baseDim);
         SetFlag<HardEvent::V_MTE3>(stateShiftVToMte3Event_);
         WaitFlag<HardEvent::V_MTE3>(stateShiftVToMte3Event_);
-        const int64_t dstOffset0 =
-            static_cast<int64_t>(cacheIdx) * stateLen * dim + static_cast<int64_t>(0) * dim + channelStart;
-        const int64_t dstOffset1 =
-            static_cast<int64_t>(cacheIdx) * stateLen * dim + static_cast<int64_t>(1) * dim + channelStart;
+        const int64_t dstOffset0 = CacheOffset(cacheIdx, 0, channelStart);
+        const int64_t dstOffset1 = CacheOffset(cacheIdx, 1, channelStart);
         DataCopy(convStatesOutGm[dstOffset0], buf0, baseDim);
         DataCopy(convStatesOutGm[dstOffset1], buf0, baseDim);
         SetFlag<HardEvent::MTE3_MTE2>(stateShiftMte3ToMte2Event_);
@@ -1062,8 +1106,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::WriteBackStateSpec(int32_t cacheIdx,
             SetFlag<HardEvent::MTE2_MTE3>(specWritebackMte2ToMte3Event_[next]);
         }
 
-        const int64_t dstOffset =
-            static_cast<int64_t>(cacheIdx) * stateLen * dim + static_cast<int64_t>(keep + t) * dim + channelStart;
+        const int64_t dstOffset = CacheOffset(cacheIdx, keep + t, channelStart);
         DataCopy(convStatesOutGm[dstOffset], currBuf, baseDim);
         SetFlag<HardEvent::MTE3_MTE2>(specWritebackMte3ToMte2Event_[curr]);
     }
@@ -1095,8 +1138,8 @@ __aicore__ inline bool CAUSAL_CONV1D_CLASS::ResolveSeqTaskWindowByMode(int32_t s
 {
     SeqTaskWindow window;
     if constexpr (kWindowMode == SEQ_TASK_WINDOW_MODE_VARLEN) {
-        const int32_t startVal = queryStartLocGm.GetValue(seq);
-        const int32_t endVal = queryStartLocGm.GetValue(seq + 1);
+        const int32_t startVal = SeqStart(seq);
+        const int32_t endVal = SeqEnd(seq);
         window = BuildSeqTaskWindowVarlen(startVal, endVal);
     } else if constexpr (kWindowMode == SEQ_TASK_WINDOW_MODE_DECODE2D) {
         window = BuildSeqTaskWindowDecode2D(seq);
@@ -1113,10 +1156,37 @@ __aicore__ inline bool CAUSAL_CONV1D_CLASS::ResolveSeqTaskWindowByMode(int32_t s
 }
 
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
+__aicore__ inline int32_t CAUSAL_CONV1D_CLASS::SeqStart(int32_t seq) const
+{
+    if (fusedGdn_) {
+        return targetCuSeqlensGm_.GetValue(seq);
+    }
+    return static_cast<int32_t>(queryStartLocGm.GetValue(seq));
+}
+
+template <CAUSAL_CONV1D_TEMPLATE_ARGS>
+__aicore__ inline int32_t CAUSAL_CONV1D_CLASS::SeqEnd(int32_t seq) const
+{
+    return SeqStart(seq + 1);
+}
+
+template <CAUSAL_CONV1D_TEMPLATE_ARGS>
+__aicore__ inline int64_t CAUSAL_CONV1D_CLASS::CacheOffset(int32_t cacheIdx, int32_t row,
+                                                           int32_t channelStart) const
+{
+    return (static_cast<int64_t>(cacheIdx) * tilingData_->stateLen + row) * cacheStride_ + cacheColOffset_ +
+           channelStart;
+}
+
+template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline bool CAUSAL_CONV1D_CLASS::ResolveSeqCacheIndex(int32_t seq, bool hasCacheIndices,
-                                                                 int32_t &cacheIdx) const
+                                                                 int32_t &cacheIdx, bool isWrite) const
 {
     cacheIdx = seq;
+    if (fusedGdn_) {
+        cacheIdx = isWrite ? targetWriteIndicesGm_.GetValue(seq) : targetReadIndicesGm_.GetValue(seq);
+        return true;
+    }
     if (!hasCacheIndices) {
         return true;
     }
@@ -1132,6 +1202,9 @@ __aicore__ inline bool CAUSAL_CONV1D_CLASS::ResolveSeqCacheIndex(int32_t seq, bo
 template <CAUSAL_CONV1D_TEMPLATE_ARGS>
 __aicore__ inline bool CAUSAL_CONV1D_CLASS::ResolveSeqHasInit(int32_t seq, bool hasInitialStateMode) const
 {
+    if (fusedGdn_) {
+        return targetInitialStateGm_.GetValue(seq) != 0;
+    }
     return hasInitialStateMode ? (initialStateModeGm.GetValue(seq) != 0) : false;
 }
 
@@ -1162,7 +1235,7 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessDefaultByWindowMode()
     const int32_t baseDimCnt = static_cast<int32_t>(tilingData_->baseDimCnt);
     const int32_t width = static_cast<int32_t>(tilingData_->width);
     const bool hasCacheIndices = (tilingData_->hasCacheIndices != 0);
-    const bool hasInit = true;
+    const bool hasInitialStateMode = (tilingData_->hasInitialStateMode != 0);
     const bool isSpecDecodingGlobal = IsUpdateSpecDecodingEnabled();
 
     const uint32_t blockIdx = GetBlockIdx();
@@ -1189,9 +1262,20 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessDefaultByWindowMode()
             continue;
         }
 
-        int32_t cacheIdx = 0;
-        if (!ResolveSeqCacheIndex(seq, hasCacheIndices, cacheIdx)) {
+        int32_t cacheReadIdx = 0;
+        int32_t cacheWriteIdx = 0;
+        if (!ResolveSeqCacheIndex(seq, hasCacheIndices, cacheReadIdx, false)) {
             continue;
+        }
+        if (!ResolveSeqCacheIndex(seq, hasCacheIndices, cacheWriteIdx, true)) {
+            continue;
+        }
+        bool hasInit = true;
+        if (fusedGdn_) {
+            hasInit = ResolveSeqHasInit(seq, hasInitialStateMode);
+            if (cacheReadIdx < 0) {
+                hasInit = false;
+            }
         }
 
         int32_t stateTokenOffset = 0;
@@ -1208,14 +1292,16 @@ __aicore__ inline void CAUSAL_CONV1D_CLASS::ProcessDefaultByWindowMode()
 
         LoadWeightAndBias(channelStart, curBaseDim);
 
-        InitRing(cacheIdx, hasInit, stateTokenOffset, start, len, channelStart, curBaseDim, dim);
+        InitRing(cacheReadIdx, hasInit, stateTokenOffset, start, len, channelStart, curBaseDim, dim);
         RunSeq(start, len, channelStart, curBaseDim, dim);
 
         if (isSpecDecodingGlobal) {
             DrainTaskMte3();
-            WriteBackStateSpec(cacheIdx, hasInit, stateTokenOffset, start, len, channelStart, curBaseDim, dim);
-        } else {
-            WriteBackState(cacheIdx, len, channelStart, curBaseDim, dim);
+            if (cacheWriteIdx >= 0) {
+                WriteBackStateSpec(cacheWriteIdx, hasInit, stateTokenOffset, start, len, channelStart, curBaseDim, dim);
+            }
+        } else if (cacheWriteIdx >= 0) {
+            WriteBackState(cacheWriteIdx, len, channelStart, curBaseDim, dim);
         }
 
         DrainTaskMte3();
@@ -1276,10 +1362,13 @@ __aicore__ inline bool CAUSAL_CONV1D_CLASS::IsUpdateSpecDecodingEnabled() const
 
 #include "causal_conv1d_fn_tasks.h"
 
+} // namespace NsCausalConv1d
+
+#include "causal_conv1d_fused_gdn.h"
+
 #undef CAUSAL_CONV1D_CLASS
 #undef CAUSAL_CONV1D_TEMPLATE_ARGS
 
-} // namespace NsCausalConv1d
 #endif // CAUSAL_CONV1D_H
 
 #endif
