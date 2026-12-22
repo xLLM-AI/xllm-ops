@@ -1,21 +1,39 @@
 // Copyright 2026 The xLLM Authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-#include <map>
-#include <mutex>
-#include <stdexcept>
-#include <tuple>
+#include "xvae_conv_tiling.h"
+
+#include <cstring>
 
 #include "adv_api/conv/conv3d/conv3d_tiling.h"
-namespace {
-using Tile = AscendC::tiling::TConv3DApiTiling;
-Tile build_tile(int c, int h, int w) {
-  using namespace ConvCommonApi;
-  auto p =
-      platform_ascendc::PlatformAscendCManager::GetInstance("Ascend910_9382");
-  if (!p) throw std::runtime_error("Missing A3 platform data");
+#include "register/op_def_registry.h"
+#include "tiling/platform/platform_ascendc.h"
 
-  Conv3dTilingApi::Conv3dTiling op(*p);
+namespace optiling {
+static ge::graphStatus TilingFunc(gert::TilingContext* ctx) {
+  const auto* input = ctx->GetInputShape(0);
+  if (input == nullptr || ctx->GetPlatformInfo() == nullptr) {
+    return ge::GRAPH_FAILED;
+  }
+  const auto& x = input->GetStorageShape();
+  XvaeConvTilingData data;
+
+  if (x.GetDimNum() != 5 || x.GetDim(4) != 16) {
+    return ge::GRAPH_FAILED;
+  }
+  const int64_t c = x.GetDim(1) * 16, h = x.GetDim(2), w = x.GetDim(3);
+
+  if (x.GetDim(0) != 26 || (c != 160 && c != 320) || h < 3 || w < 3 ||
+      h > 276 || w > 244 ||
+      ctx->GetInputShape(1)->GetStorageShape().GetShapeSize() != c * c * 27 ||
+      ctx->GetInputShape(2)->GetStorageShape().GetShapeSize() != c ||
+      ctx->GetOutputShape(0)->GetStorageShape() !=
+          gert::Shape({24, c / 16, h - 2, w - 2, 16})) {
+    return ge::GRAPH_FAILED;
+  }
+  using namespace ConvCommonApi;
+  platform_ascendc::PlatformAscendC platform(ctx->GetPlatformInfo());
+  Conv3dTilingApi::Conv3dTiling op(platform);
   op.SetOrgWeightShape(c, 3, 3, 3);
   op.SetOrgInputShape(c, 3, h, w);
   op.SetSingleWeightShape(c, 3, 3, 3);
@@ -30,7 +48,9 @@ Tile build_tile(int c, int h, int w) {
   op.SetDilation(1, 1, 1);
   AscendC::tiling::TConv3DApiTiling t{};
   int rc = op.GetTiling(t);
-  if (rc) throw std::runtime_error("Conv3D tiling failed");
+  if (rc) {
+    return ge::GRAPH_FAILED;
+  }
   t.orgCi = t.orgCo = t.singleCoreCo = c;
   t.orgDi = t.kernelD = t.kernelH = t.kernelW = 3;
   t.orgDo = t.singleCoreDo = t.groups = 1;
@@ -60,20 +80,23 @@ Tile build_tile(int c, int h, int w) {
   t.kL0xorgCoAlignN0 = 96 * c;
   t.pBufferFlag = 27;
   t.bl1BypassFlag = 0;
-  return t;
-}
-}  // namespace
 
-// RunOpApi may read the descriptor after the Python call has returned.
-const void* xvae_tile(int c, int h, int w) {
-  // Build only the shapes this rank uses. Map insertions preserve addresses.
-  static std::map<std::tuple<int, int, int>, Tile> tiles;
-  static std::mutex mutex;
-  const std::lock_guard<std::mutex> guard(mutex);
-  const auto key = std::make_tuple(c, h, w);
-  const auto it = tiles.find(key);
-  if (it != tiles.end()) {
-    return &it->second;
+  uint32_t raw[78];
+  static_assert(sizeof(raw) == sizeof(t));
+  std::memcpy(raw, &t, sizeof(t));
+  data.set_descriptor(raw);
+
+  ctx->SetBlockDim(24);
+  ctx->SetTilingKey(0);
+  auto* buffer = ctx->GetRawTilingData();
+  auto* workspace = ctx->GetWorkspaceSizes(1);
+  if (!buffer || buffer->GetCapacity() < data.GetDataSize() || !workspace) {
+    return ge::GRAPH_FAILED;
   }
-  return &tiles.emplace(key, build_tile(c, h, w)).first->second;
+  data.SaveToBuffer(buffer->GetData(), buffer->GetCapacity());
+  buffer->SetDataSize(data.GetDataSize());
+  workspace[0] = 0;
+  return ge::GRAPH_SUCCESS;
 }
+IMPL_OP_OPTILING(XvaeConv).Tiling(TilingFunc);
+}  // namespace optiling

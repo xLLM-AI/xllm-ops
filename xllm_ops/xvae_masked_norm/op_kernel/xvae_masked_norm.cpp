@@ -4,21 +4,29 @@
 #include "kernel_operator.h"
 using namespace AscendC;
 using BF = bfloat16_t;
-template <int C, int N> class NormBlock {
+template <int C, int N>
+class NormBlock {
   static constexpr int M = C * N;
   TBuf<TPosition::VECCALC> bytes;
   GlobalTensor<BF> src, dst;
   GlobalTensor<float> mask, g;
 
-public:
-  __aicore__ inline void run(TPipe &pipe, GM_ADDR x, GM_ADDR y, GM_ADDR gamma,
-                             GM_ADDR m, int t, int hw, int activation,
+ public:
+  __aicore__ inline void run(TPipe& pipe,
+                             GM_ADDR history,
+                             GM_ADDR x,
+                             GM_ADDR y,
+                             GM_ADDR gamma,
+                             GM_ADDR m,
+                             int t,
+                             int hw,
+                             int activation,
                              int offset) {
     pipe.InitBuffer(bytes, 8 * M + 4 * (8 * C + N * 3) + 64);
-    src.SetGlobalBuffer((__gm__ BF *)x);
-    dst.SetGlobalBuffer((__gm__ BF *)y);
-    g.SetGlobalBuffer((__gm__ float *)gamma);
-    mask.SetGlobalBuffer((__gm__ float *)m);
+    src.SetGlobalBuffer((__gm__ BF*)x);
+    dst.SetGlobalBuffer((__gm__ BF*)y);
+    g.SetGlobalBuffer((__gm__ float*)gamma);
+    mask.SetGlobalBuffer((__gm__ float*)m);
     auto a = bytes.Get<BF>();
     auto b = a[M];
     auto f = bytes.Get<float>()[M];
@@ -26,6 +34,23 @@ public:
     auto rs = acc[N];
     auto mul = rs[N];
     auto gg = mul[N];
+    // The first two output planes are the previous chunk's causal context.
+    // Reuse the normalization buffer before loading weights.
+    GlobalTensor<BF> prior;
+    if (history != nullptr) prior.SetGlobalBuffer((__gm__ BF*)history);
+    const int count = 2 * C * hw;
+    for (int i = GetBlockIdx() * M; i < count; i += GetBlockNum() * M) {
+      const int size = count - i < M ? count - i : M;
+      if (history != nullptr) {
+        DataCopy(a, prior[i], size);
+      } else {
+        Duplicate(
+            a.ReinterpretCast<uint16_t>(), static_cast<uint16_t>(0), size);
+      }
+      PipeBarrier<PIPE_ALL>();
+      DataCopy(dst[i], a, size);
+      PipeBarrier<PIPE_ALL>();
+    }
     DataCopy(gg, g, C * 8);
     PipeBarrier<PIPE_ALL>();
     uint64_t inp[16], out[16];
@@ -39,7 +64,9 @@ public:
       const int d = i / nt, p = (i % nt) * N;
       const int np = (hw - p < N ? hw - p : N);
       const int pos = d * C * hw + p * 16;
-      DataCopyParams args{(uint16_t)(C / 16), (uint16_t)np, (uint16_t)(hw - np),
+      DataCopyParams args{(uint16_t)(C / 16),
+                          (uint16_t)np,
+                          (uint16_t)(hw - np),
                           (uint16_t)(N - np)};
       // DataCopyParams uses 16-bit strides in units of 32 bytes.
       if (hw - np > 65535) {
@@ -71,13 +98,16 @@ public:
       Muls(acc, acc, 1.0f / C, N);
       Adds(acc, acc, 1.e-12f, N);
       Rsqrt(rs, acc, N);
-      if (m != nullptr)
-        Mul(rs, rs, mul, N);
+      if (m != nullptr) Mul(rs, rs, mul, N);
       PipeBarrier<PIPE_V>();
       for (int k = 0; k < C; k += 160) {
         for (int j = 0; j < N; j += 64) {
           auto row = f[k * N + j];
-          Mul(row, row, rs[j], 64, 160,
+          Mul(row,
+              row,
+              rs[j],
+              64,
+              160,
               BinaryRepeatParams(1, 1, 1, N / 8, N / 8, 0));
         }
       }
@@ -85,7 +115,11 @@ public:
       for (int k = 0; k < C; k += 160) {
         for (int j = 0; j < N; j += 64) {
           auto row = f[k * N + j];
-          Mul(row, row, gg[k * 8], 64, 160,
+          Mul(row,
+              row,
+              gg[k * 8],
+              64,
+              160,
               BinaryRepeatParams(1, 1, 0, N / 8, N / 8, 1));
         }
       }
@@ -109,11 +143,14 @@ public:
       TransDataTo5HD<uint16_t>(
           inp, out, TransDataTo5HDParams(false, false, M / 256, 16, 1));
       PipeBarrier<PIPE_ALL>();
-      DataCopyParams rev{(uint16_t)(C / 16), (uint16_t)np, (uint16_t)(N - np),
+      DataCopyParams rev{(uint16_t)(C / 16),
+                         (uint16_t)np,
+                         (uint16_t)(N - np),
                          (uint16_t)(hw - np)};
       if (hw - np > 65535) {
         for (int k = 0; k < C / 16; ++k) {
-          DataCopy(dst[pos + offset * C * hw + k * hw * 16], a[k * N * 16], np * 16);
+          DataCopy(
+              dst[pos + offset * C * hw + k * hw * 16], a[k * N * 16], np * 16);
         }
       } else {
         DataCopy(dst[pos + offset * C * hw], a, rev);
@@ -122,19 +159,24 @@ public:
     }
   }
 };
-extern "C" __global__ __aicore__ void norm_block(GM_ADDR x, GM_ADDR y,
-                                                 GM_ADDR gamma, GM_ADDR m,
-                                                 int c, int t, int hw, int act,
-                                                 int offset) {
+extern "C" __global__ __aicore__ void xvae_masked_norm(GM_ADDR x,
+                                                       GM_ADDR gamma,
+                                                       GM_ADDR m,
+                                                       GM_ADDR history,
+                                                       GM_ADDR y,
+                                                       GM_ADDR workspace,
+                                                       GM_ADDR tiling) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  GET_TILING_DATA(data, tiling);
+  const int c = data.c, t = data.t, h = data.h, w = data.w;
+  const int hw = h * w, act = 1, offset = 2;
+  if (!data.hasPrevious) m = nullptr;
+  if (!data.hasHistory) history = nullptr;
+
   TPipe pipe;
   if (c == 160)
-    NormBlock<160, 128>().run(pipe, x, y, gamma, m, t, hw, act, offset);
+    NormBlock<160, 128>().run(
+        pipe, history, x, y, gamma, m, t, hw, act, offset);
   else
-    NormBlock<320, 64>().run(pipe, x, y, gamma, m, t, hw, act, offset);
-}
-extern "C" void launch_norm(void *s, uint8_t *x, uint8_t *y, uint8_t *gamma,
-                            uint8_t *m, int c, int t, int hw, int act,
-                            int offset) {
-  norm_block<<<48, nullptr, s>>>(x, y, gamma, m, c, t, hw, act, offset);
+    NormBlock<320, 64>().run(pipe, history, x, y, gamma, m, t, hw, act, offset);
 }

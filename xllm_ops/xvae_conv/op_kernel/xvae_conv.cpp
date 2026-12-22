@@ -14,13 +14,15 @@ struct XvaeConfig : Conv3dApi::Conv3dParam {
 };
 // Bind only our config. This CANN API checks int8 fields against INT8_MAX.
 namespace ConvApi {
-template <> constexpr int8_t _get_l0pingpong_value<XvaeConfig>(int8_t) {
+template <>
+constexpr int8_t _get_l0pingpong_value<XvaeConfig>(int8_t) {
   return XvaeConfig::l0pingpong;
 }
-template <> constexpr int8_t _get_bl1bypass_value<XvaeConfig>(int8_t) {
+template <>
+constexpr int8_t _get_bl1bypass_value<XvaeConfig>(int8_t) {
   return XvaeConfig::bl1bypass;
 }
-} // namespace ConvApi
+}  // namespace ConvApi
 using BF = bfloat16_t;
 using DFormat = ConvCommonApi::ConvFormat;
 using X = ConvApi::ConvType<TPosition::GM, DFormat::NDC1HWC0, BF>;
@@ -28,9 +30,15 @@ using W = ConvApi::ConvType<TPosition::GM, DFormat::FRACTAL_Z_3D, BF>;
 using Bias = ConvApi::ConvType<TPosition::GM, DFormat::ND, float>;
 #endif
 static_assert(sizeof(Tile) == 312);
-__global__ __aicore__ void ppact_conv(GM_ADDR input, GM_ADDR weight,
-                                      GM_ADDR bias, GM_ADDR output, Tile tile) {
+extern "C" __global__ __aicore__ void xvae_conv(GM_ADDR input,
+                                                GM_ADDR weight,
+                                                GM_ADDR bias,
+                                                GM_ADDR output,
+                                                GM_ADDR workspace,
+                                                GM_ADDR tiling) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+  GET_TILING_DATA_WITH_STRUCT(Tile, tile, tiling);
+
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
   if ASCEND_IS_AIC {
     TPipe pipe;
@@ -40,12 +48,15 @@ __global__ __aicore__ void ppact_conv(GM_ADDR input, GM_ADDR weight,
     GlobalTensor<BF> x, w, y;
     GlobalTensor<float> b;
     uint64_t index = GetBlockIdx();
-    x.SetGlobalBuffer((__gm__ BF *)input +
+    x.SetGlobalBuffer((__gm__ BF*)input +
                       index * tile.orgCi * tile.orgHi * tile.orgWi);
-    w.SetGlobalBuffer((__gm__ BF *)weight);
-    b.SetGlobalBuffer((__gm__ float *)bias);
-    y.SetGlobalBuffer((__gm__ BF *)output +
+    w.SetGlobalBuffer((__gm__ BF*)weight);
+    b.SetGlobalBuffer((__gm__ float*)bias);
+    y.SetGlobalBuffer((__gm__ BF*)output +
                       index * tile.orgCo * tile.orgHo * tile.orgWo);
+    // Conv3D::Init reads the current pipe via GetTPipePtr(). Keep the
+    // binding explicit on A3 when the tiling comes from the ACLNN kernel.
+    if (GetTPipePtr() != &pipe) return;
     op.Init(&tile);
     op.SetInput(x);
     op.SetWeight(w);
@@ -56,9 +67,4 @@ __global__ __aicore__ void ppact_conv(GM_ADDR input, GM_ADDR weight,
     op.End();
   }
 #endif
-}
-extern "C" void launch_ppact(void *s, uint8_t *x, uint8_t *w, uint8_t *b,
-                             uint8_t *y, const void *context, int n) {
-  auto p = static_cast<const Tile *>(context);
-  ppact_conv<<<n, nullptr, s>>>(x, w, b, y, *p);
 }

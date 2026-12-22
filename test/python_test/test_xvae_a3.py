@@ -1,13 +1,18 @@
 # Copyright 2026 The xLLM Authors. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Run after installing the optional A3 extension."""
+"""Check the packed A3 ACLNN operators against PyTorch references."""
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 npu = pytest.importorskip("torch_npu")
-ops = pytest.importorskip("xllm_xvae_a3")
+ops = pytest.importorskip("custom_ops_lib")
+
+pytestmark = pytest.mark.skipif(
+    not torch.npu.is_available() or not torch.npu.get_device_name().startswith("Ascend910_93"),
+    reason="XVAE kernels target Ascend A3",
+)
 
 
 @pytest.fixture(autouse=True)
@@ -40,6 +45,10 @@ def tile(c, t, h, w):
         (160, 138, 122),
         (320, 50, 62),
         (160, 92, 124),
+        (320, 34, 44),
+        (160, 60, 84),
+        (320, 22, 26),
+        (160, 36, 52),
     ],
 )
 def test_conv24(c, h, w):
@@ -49,29 +58,22 @@ def test_conv24(c, h, w):
     )
     bias = torch.randn(c, device="npu", dtype=x.dtype)
     out = tile(c, 24, h - 2, w - 2)
-    ops.conv24(x, weight, bias.float(), out)
+    ops.xvae_conv(x, weight, bias.float(), out)
     ref = F.conv3d(x, weight, bias)
     torch.testing.assert_close(
         npu.npu_format_cast(out, 30), npu.npu_format_cast(ref, 30), rtol=0, atol=0
     )
 
 
-def test_planes_and_residual():
+def test_residual_add():
     x, y = tile(320, 1, 68, 120), tile(320, 1, 68, 120)
-    dst = tile(320, 2, 68, 120)
-    ops.copy_planes(x, 0, dst, 0, x.numel())
-    ops.residual_add(x, y, dst, x.numel())
+    dst = tile(320, 1, 68, 120)
+    ops.xvae_residual_add(x, y, dst)
     a, b = npu.npu_format_cast(x, 30), npu.npu_format_cast(y, 30)
-    torch.testing.assert_close(
-        npu.npu_format_cast(dst, 30), torch.cat([a, a + b], 2), rtol=0, atol=0
-    )
-    with pytest.raises(RuntimeError):
-        ops.copy_planes(x, 1, dst, 0, x.numel())
-    with pytest.raises(RuntimeError):
-        ops.residual_add(a, b, dst, 0)
+    torch.testing.assert_close(npu.npu_format_cast(dst, 30), a + b, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("height,width", [(136, 120), (136, 240), (96, 120), (88, 120)])
+@pytest.mark.parametrize("height,width", [(136, 120), (136, 240), (96, 120), (88, 120), (56, 80), (32, 48), (88, 160), (56, 96)])
 def test_packed_rgb(height, width):
     x = tile(12, 1, height, width)
     ref = (npu.npu_format_cast(x, 30).float() / 2 + 0.5).clamp(0, 1).mul(255).byte()
@@ -85,7 +87,7 @@ def test_packed_rgb(height, width):
         (indices // 6 % width) * 16 + (indices // (6 * width)) * 6 + indices % 6
     )
     y = torch.empty_like(ref)
-    ops.pack_rgb(x, y, offsets.npu())
+    ops.xvae_pack_rgb(x, offsets.npu(), y)
     torch.testing.assert_close(y, ref, rtol=0, atol=0)
 
 
@@ -109,10 +111,10 @@ def test_residual_history(c, h, w, r):
     lr = torch.empty(2, 1, c // 16, h, r, 16, device="npu", dtype=x.dtype)
     tb = torch.empty(2, 1, c // 16, r, w, 16, device="npu", dtype=x.dtype)
     old = tile(c, 4, h + 2 * r, w + 2 * r)
-    ops.residual_halo(x, out, x, saved, gamma, lr, tb, old, r)
+    ops.xvae_residual_halo(x, gamma, x, old, r, out, saved, lr, tb)
     side = torch.zeros_like(lr[0])
     top = torch.zeros(1, c // 16, r, w + 2 * r, 16, device="npu", dtype=x.dtype)
-    ops.fill_halo(out, side, side, top, top, r)
+    ops.xvae_fill_halo(out, side, side, top, top, r)
     dense = npu.npu_format_cast(out, 30)
     torch.testing.assert_close(
         dense[:, :, :2], npu.npu_format_cast(old, 30)[:, :, -2:], rtol=0, atol=0
@@ -133,7 +135,7 @@ def test_large_tile_strides_match_narrow_transfers():
     for h in (136, 272):
         src = npu.npu_format_cast(x.expand(1, c, 1, h + 2, 242).contiguous(), 32)
         out = tile(c, 3, h + 2, 242)
-        ops.masked_norm(src, out, gamma, None, None)
+        ops.xvae_masked_norm(src, gamma, None, None, out)
         outputs.append(npu.npu_format_cast(out, 30)[:, :, 2:])
     ref = outputs[0][:, :, :, :1, :1].expand_as(outputs[1])
     torch.testing.assert_close(outputs[1], ref, rtol=0, atol=0)
@@ -147,18 +149,9 @@ def test_conv24_rejects_equal_numel_with_wrong_shape():
     )
     bias = torch.zeros(c, device="npu")
     with pytest.raises(RuntimeError, match="output shape"):
-        ops.conv24(x, weight, bias, tile(c, 24, w - 2, h - 2))
+        ops.xvae_conv(x, weight, bias, tile(c, 24, w - 2, h - 2))
     with pytest.raises(RuntimeError, match="bias"):
-        ops.conv24(x, weight, bias.view(2, -1), tile(c, 24, h - 2, w - 2))
-
-
-def test_tile_boundaries():
-    for h in (8, 9, 11, 12, 17, 34):
-        for w in (15, 30):
-            assert ops.supports_tile(h, w)
-            assert not ops.supports_tile(h, w + 1)
-    assert not ops.supports_tile(7, 15)
-    assert not ops.supports_tile(35, 30)
+        ops.xvae_conv(x, weight, bias.view(2, -1), tile(c, 24, h - 2, w - 2))
 
 
 @pytest.mark.parametrize(
@@ -176,7 +169,7 @@ def test_upsample_and_shortcut(c, h, w, r):
     out = tile(c, t, 2 * h + 4, 2 * w + 4)
     rows = torch.arange((w + 2) * 16, dtype=torch.int32).view(-1, 16)
     offsets = rows.repeat_interleave(2, 0).repeat(2, 1) * 2
-    ops.repeat_rows(packed, out, offsets.npu())
+    ops.xvae_repeat_rows(packed, offsets.npu(), out)
     expected = dense.repeat_interleave(2, 3).repeat_interleave(2, 4)
     torch.testing.assert_close(npu.npu_format_cast(out, 30), expected, rtol=0, atol=0)
 
@@ -188,7 +181,7 @@ def test_upsample_and_shortcut(c, h, w, r):
     lanes = torch.arange(2 * r * 16, dtype=torch.int32).view(2 * r, 1, 1, 16)
     pixels = (2 * row + col % 2) * w + col // 2
     indices = (pixels[None, :, :, None] * 16 + lanes // (2 * r)) * 2
-    ops.phase_add(x, y, z, indices.npu(), c, t, h, w, r)
+    ops.xvae_phase_add(x, y, indices.npu(), r, z)
     shortcut = npu.npu_format_cast(x, 30).view(r, 2, 2, -1, t, h, w)
     shortcut = shortcut.permute(3, 4, 0, 5, 1, 6, 2).reshape(1, -1, t * r, 2 * h, 2 * w)
     shortcut = shortcut[:, :, r - 1 :].repeat_interleave(2 * r, 1)
