@@ -69,6 +69,118 @@ CATLASS_DEVICE TaskCoord MapTask(int64_t task, int64_t row_tiles,
   return {0, 0};
 }
 
+constexpr AscendC::MicroAPI::CastTrait kBf16ToF32 = {
+    AscendC::MicroAPI::RegLayout::ZERO,
+    AscendC::MicroAPI::SatMode::UNKNOWN,
+    AscendC::MicroAPI::MaskMergeMode::ZEROING,
+    AscendC::RoundMode::UNKNOWN,
+};
+
+constexpr AscendC::MicroAPI::CastTrait kF32ToBf16Rint = {
+    AscendC::MicroAPI::RegLayout::ZERO,
+    AscendC::MicroAPI::SatMode::NO_SAT,
+    AscendC::MicroAPI::MaskMergeMode::ZEROING,
+    AscendC::RoundMode::CAST_RINT,
+};
+
+// Fused bias + RMSNorm + RoPE for rope_dim == 128: one VF invocation per
+// batch instead of ~20 separate vector API launches per head.
+template <bool HAS_BIAS>
+__simd_vf__ void QkNormRope128VF(__ubuf__ bfloat16_t* tile,
+                                 __ubuf__ float* freq,
+                                 __ubuf__ bfloat16_t* gamma,
+                                 __ubuf__ bfloat16_t* bias,
+                                 __ubuf__ bfloat16_t* output,
+                                 uint32_t active) {
+  using namespace AscendC::MicroAPI;
+  MaskReg mask_all = CreateMask<float, MaskPattern::ALL>();
+  MaskReg mask_one = CreateMask<float, MaskPattern::VL1>();
+
+  RegTensor<float> gamma_lo, gamma_hi;
+  {
+    RegTensor<bfloat16_t> g_lo, g_hi;
+    DataCopy<bfloat16_t, LoadDist::DIST_UNPACK_B16>(g_lo, gamma);
+    DataCopy<bfloat16_t, LoadDist::DIST_UNPACK_B16>(g_hi, gamma + 64);
+    Cast<float, bfloat16_t, kBf16ToF32>(gamma_lo, g_lo, mask_all);
+    Cast<float, bfloat16_t, kBf16ToF32>(gamma_hi, g_hi, mask_all);
+  }
+  RegTensor<float> bias_lo, bias_hi;
+  if constexpr (HAS_BIAS) {
+    RegTensor<bfloat16_t> b_lo, b_hi;
+    DataCopy<bfloat16_t, LoadDist::DIST_UNPACK_B16>(b_lo, bias);
+    DataCopy<bfloat16_t, LoadDist::DIST_UNPACK_B16>(b_hi, bias + 64);
+    Cast<float, bfloat16_t, kBf16ToF32>(bias_lo, b_lo, mask_all);
+    Cast<float, bfloat16_t, kBf16ToF32>(bias_hi, b_hi, mask_all);
+  }
+  RegTensor<float> one;
+  Duplicate(one, 1.0f);
+
+  for (uint32_t r = 0; r < active; ++r) {
+    RegTensor<bfloat16_t> t_lo, t_hi;
+    DataCopy<bfloat16_t, LoadDist::DIST_UNPACK_B16>(t_lo, tile + r * 128);
+    DataCopy<bfloat16_t, LoadDist::DIST_UNPACK_B16>(t_hi, tile + r * 128 + 64);
+    RegTensor<float> x_lo, x_hi;
+    Cast<float, bfloat16_t, kBf16ToF32>(x_lo, t_lo, mask_all);
+    Cast<float, bfloat16_t, kBf16ToF32>(x_hi, t_hi, mask_all);
+    if constexpr (HAS_BIAS) {
+      Add(x_lo, x_lo, bias_lo, mask_all);
+      Add(x_hi, x_hi, bias_hi, mask_all);
+    }
+    RegTensor<float> sq_lo, sq_hi, sq, sum, inv;
+    Mul(sq_lo, x_lo, x_lo, mask_all);
+    Mul(sq_hi, x_hi, x_hi, mask_all);
+    Add(sq, sq_lo, sq_hi, mask_all);
+    Reduce<ReduceType::SUM, float, float, MaskMergeMode::ZEROING>(
+        sum, sq, mask_all);
+    Muls<float, float, MaskMergeMode::ZEROING>(sum, sum, 1.0f / 128.0f,
+                                               mask_one);
+    Adds<float, float, MaskMergeMode::ZEROING>(sum, sum, 1e-6f, mask_one);
+    Sqrt(sum, sum, mask_one);
+    Div(sum, one, sum, mask_one);
+    Duplicate<float, HighLowPart::LOWEST, MaskMergeMode::ZEROING>(
+        inv, sum, mask_all);
+    Mul(x_lo, x_lo, inv, mask_all);
+    Mul(x_hi, x_hi, inv, mask_all);
+    Mul(x_lo, x_lo, gamma_lo, mask_all);
+    Mul(x_hi, x_hi, gamma_hi, mask_all);
+
+    RegTensor<float> cos_v, sin_v;
+    LoadAlign<float, LoadDist::DIST_NORM>(cos_v, freq + r * 128);
+    LoadAlign<float, LoadDist::DIST_NORM>(sin_v, freq + r * 128 + 64);
+    RegTensor<float> p_lo, p_hi, out_lo, out_hi;
+    Mul(p_lo, x_lo, cos_v, mask_all);
+    Mul(p_hi, x_hi, sin_v, mask_all);
+    Sub(out_lo, p_lo, p_hi, mask_all);
+    Mul(p_lo, x_hi, cos_v, mask_all);
+    Mul(p_hi, x_lo, sin_v, mask_all);
+    Add(out_hi, p_lo, p_hi, mask_all);
+
+    RegTensor<bfloat16_t> o_lo, o_hi;
+    Cast<bfloat16_t, float, kF32ToBf16Rint>(o_lo, out_lo, mask_all);
+    Cast<bfloat16_t, float, kF32ToBf16Rint>(o_hi, out_hi, mask_all);
+    DataCopy<bfloat16_t, StoreDist::DIST_PACK_B32>(output + r * 128, o_lo,
+                                                   mask_all);
+    DataCopy<bfloat16_t, StoreDist::DIST_PACK_B32>(output + r * 128 + 64, o_hi,
+                                                   mask_all);
+  }
+}
+
+// Replicate one 128-float frequency row inside UB for identical positions.
+// Avoids both extra GM MTE2 requests and one VF launch per repeated row.
+__simd_vf__ void ReplicateRow128VF(__ubuf__ float* dst,
+                                   __ubuf__ float* src,
+                                   uint32_t count) {
+  using namespace AscendC::MicroAPI;
+  MaskReg mask_all = CreateMask<float, MaskPattern::ALL>();
+  RegTensor<float> lo, hi;
+  LoadAlign<float, LoadDist::DIST_NORM>(lo, src);
+  LoadAlign<float, LoadDist::DIST_NORM>(hi, src + 64);
+  for (uint32_t k = 0; k < count; ++k) {
+    StoreAlign<float, StoreDist::DIST_NORM>(dst + k * 128, lo, mask_all);
+    StoreAlign<float, StoreDist::DIST_NORM>(dst + k * 128 + 64, hi, mask_all);
+  }
+}
+
 // Each Cube owns two bounded tiles, shared with its two Vector subcores.
 // FIX rounds FP32 accumulators to BF16 before the Vector postprocessing.
 // This preserves the rounding boundary of the separate projection.
@@ -264,18 +376,22 @@ class FusedQkvCv final {
     AscendC::LocalTensor<int64_t> pos_buf;
     AscendC::LocalTensor<bfloat16_t> bias_bf16;
     AscendC::LocalTensor<float> bias_f32;
+    AscendC::LocalTensor<bfloat16_t> gamma_q_bf16;
+    AscendC::LocalTensor<bfloat16_t> gamma_k_bf16;
   };
 
   struct SyncState {
     bool tile_vec_pending[2];
     bool tile_v_pending[2];
     bool out_store_pending[2];
+    bool bias_vec_pending;
+    bool freq_pending;
   };
 
   CATLASS_DEVICE void vector(const Params& p) {
-    constexpr int32_t half_rows = TileM / 2;
     constexpr int32_t head_blocks = TileN / 128;
     constexpr int32_t batch = 64;
+    constexpr int32_t kHeadSplitMaxRows = 64;
     VectorBuffers b;
     b.tile = resource_.ubBuf.template GetBufferByByte<bfloat16_t>(0);
     b.value = resource_.ubBuf.template GetBufferByByte<float>(16384);
@@ -294,8 +410,22 @@ class FusedQkvCv final {
     b.bias_bf16 =
         resource_.ubBuf.template GetBufferByByte<bfloat16_t>(233728);
     b.bias_f32 = resource_.ubBuf.template GetBufferByByte<float>(233984);
+    b.gamma_q_bf16 =
+        resource_.ubBuf.template GetBufferByByte<bfloat16_t>(234496);
+    b.gamma_k_bf16 =
+        resource_.ubBuf.template GetBufferByByte<bfloat16_t>(234752);
 
     AscendC::Duplicate(b.ones, 1.0f, 64);
+    // Preload Q/K gamma once per kernel; the fused VF casts it in registers.
+    {
+      AscendC::GlobalTensor<bfloat16_t> qg, kg;
+      qg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(p.qw));
+      kg.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(p.kw));
+      AscendC::DataCopy(b.gamma_q_bf16, qg, 128);
+      AscendC::DataCopy(b.gamma_k_bf16, kg, 128);
+      AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
+      AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID4);
+    }
     AscendC::GlobalTensor<bfloat16_t> workspace, q_out, k_out, v_out;
     workspace.SetGlobalBuffer(
         reinterpret_cast<__gm__ bfloat16_t*>(p.workspace));
@@ -313,22 +443,51 @@ class FusedQkvCv final {
           static_cast<uint16_t>(kSlots + slot));
     }
     int32_t iteration = 0;
-    SyncState sync{{false, false}, {false, false}, {false, false}};
+    int32_t buf_parity = 0;
+    SyncState sync{{false, false}, {false, false}, {false, false}, false,
+                   false};
     for (int64_t task = core; task < tasks; task += core_count, ++iteration) {
       const TaskCoord coord = MapTask(task, row_tiles, column_tiles);
       const int32_t row_tile_base = coord.row_tile * TileM;
-      const int32_t row_base = row_tile_base + subcore * half_rows;
+      const int32_t tile_rows =
+          (p.rows - row_tile_base < TileM ? p.rows - row_tile_base : TileM);
       const int32_t column = coord.column_tile * TileN;
-      const int32_t valid_rows =
-          (p.rows <= row_base
-               ? 0
-               : (p.rows - row_base < half_rows ? p.rows - row_base : half_rows));
+      int32_t row_offset = 0;
+      int32_t valid_rows = 0;
+      int32_t hb_begin = 0;
+      int32_t hb_end = head_blocks;
+      if (tile_rows <= kHeadSplitMaxRows) {
+        // Small decode-like tiles: split the two head blocks across the two
+        // AIV subcores so each runs one VF batch instead of two serial ones.
+        valid_rows = tile_rows;
+        hb_begin = subcore;
+        hb_end = subcore + 1;
+      } else {
+        const int32_t half0 = (tile_rows + 1) / 2;
+        row_offset = (subcore == 0 ? 0 : half0);
+        valid_rows = (subcore == 0 ? half0 : tile_rows - half0);
+        hb_begin = 0;
+        hb_end = head_blocks;
+      }
+      const bool has_work =
+          valid_rows > 0 && hb_begin < hb_end &&
+          column + hb_begin * 128 < p.projection_columns;
       const int32_t slot = iteration % kSlots;
+      if (has_work) {
+        if (sync.freq_pending) {
+          AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+          sync.freq_pending = false;
+        }
+        // Positions/cache/gamma do not depend on the Cube output, so gather
+        // before waiting for the ready flag to overlap with the GEMM.
+        gather_frequency(p, b, row_tile_base + row_offset, valid_rows);
+      }
       AscendC::CrossCoreWaitFlag<0x4, PIPE_S>(static_cast<uint16_t>(slot));
-      if (valid_rows > 0) {
-        gather_frequency(p, b, row_base, valid_rows);
+      if (has_work) {
+        const int32_t row_base = row_tile_base + row_offset;
         const int32_t batches = (valid_rows + batch - 1) / batch;
-        for (int32_t hb = 0; hb < head_blocks; ++hb) {
+        const int32_t hb_limit = (hb_end < head_blocks ? hb_end : head_blocks);
+        for (int32_t hb = hb_begin; hb < hb_limit; ++hb) {
           const int32_t col = column + hb * 128;
           if (col >= p.projection_columns) {
             break;
@@ -338,20 +497,21 @@ class FusedQkvCv final {
           const bool is_v = !is_q && (kv_col % 2 != 0);
           if (is_v) {
             const int32_t v_column = kv_col / 2 * 128;
-            prefetch_tile_v(workspace, b, sync, core, subcore, half_rows, slot,
-                            0, hb, valid_rows < batch ? valid_rows : batch, 0);
+            const int32_t p0 = buf_parity;
+            prefetch_tile_v(workspace, b, sync, core, slot, row_offset, 0, hb,
+                            valid_rows < batch ? valid_rows : batch, p0);
             for (int32_t bi = 0; bi < batches; ++bi) {
               const int32_t lr = bi * batch;
               const int32_t active =
                   (valid_rows - lr < batch ? valid_rows - lr : batch);
-              const int32_t parity = bi & 1;
+              const int32_t parity = p0 ^ (bi & 1);
               if (bi + 1 < batches) {
                 const int32_t lr_next = lr + batch;
                 const int32_t active_next =
                     (valid_rows - lr_next < batch ? valid_rows - lr_next
                                                   : batch);
-                prefetch_tile_v(workspace, b, sync, core, subcore, half_rows,
-                                slot, lr_next, hb, active_next, parity ^ 1);
+                prefetch_tile_v(workspace, b, sync, core, slot, row_offset,
+                                lr_next, hb, active_next, parity ^ 1);
               }
               AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(parity);
               const auto& tile = parity == 0 ? b.tile : b.tile1;
@@ -360,36 +520,55 @@ class FusedQkvCv final {
               AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(parity);
               sync.tile_v_pending[parity] = true;
             }
+            buf_parity = p0 ^ (batches & 1);
           } else {
-            const int32_t head_idx =
-                is_q ? col / 128 : kv_col / 2;
-            load_head_params(p, b, is_q, head_idx);
-            prefetch_tile(workspace, b, sync, core, subcore, half_rows, slot,
-                          0, hb, valid_rows < batch ? valid_rows : batch, 0);
+            const int32_t head_idx = is_q ? col / 128 : kv_col / 2;
+            const bool fast_rope = (p.rope_dim == 128);
+            if (!fast_rope) {
+              load_head_params(p, b, is_q, head_idx);
+            } else if (p.has_bias != 0) {
+              load_head_bias(p, b, sync, is_q, head_idx);
+            }
+            const int32_t p0 = buf_parity;
+            prefetch_tile(workspace, b, sync, core, slot, row_offset, 0, hb,
+                          valid_rows < batch ? valid_rows : batch, p0);
             for (int32_t bi = 0; bi < batches; ++bi) {
               const int32_t lr = bi * batch;
               const int32_t active =
                   (valid_rows - lr < batch ? valid_rows - lr : batch);
-              const int32_t parity = bi & 1;
+              const int32_t parity = p0 ^ (bi & 1);
               if (bi + 1 < batches) {
                 const int32_t lr_next = lr + batch;
                 const int32_t active_next =
                     (valid_rows - lr_next < batch ? valid_rows - lr_next
                                                   : batch);
-                prefetch_tile(workspace, b, sync, core, subcore, half_rows,
-                              slot, lr_next, hb, active_next, parity ^ 1);
+                prefetch_tile(workspace, b, sync, core, slot, row_offset,
+                              lr_next, hb, active_next, parity ^ 1);
               }
               compute_qk_batch(p, b, sync, active, lr, row_base + lr, col,
-                               is_q, head_idx, parity);
+                               is_q, head_idx, parity, fast_rope);
+            }
+            buf_parity = p0 ^ (batches & 1);
+            if (fast_rope && p.has_bias != 0) {
+              AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
+              sync.bias_vec_pending = true;
             }
           }
         }
         // Release the frequency buffer for the next task's gather.
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID2);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+        sync.freq_pending = true;
       }
       AscendC::CrossCoreSetFlag<0x4, PIPE_MTE2>(
           static_cast<uint16_t>(kSlots + slot));
+    }
+    if (sync.freq_pending) {
+      AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID3);
+      sync.freq_pending = false;
+    }
+    if (sync.bias_vec_pending) {
+      AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
+      sync.bias_vec_pending = false;
     }
     for (int32_t pidx = 0; pidx < 2; ++pidx) {
       if (sync.tile_vec_pending[pidx]) {
@@ -408,8 +587,8 @@ class FusedQkvCv final {
   CATLASS_DEVICE void prefetch_tile(
       AscendC::GlobalTensor<bfloat16_t>& workspace,
       const VectorBuffers& b, SyncState& sync,
-      int32_t core, int32_t subcore, int32_t half_rows,
-      int32_t slot, int32_t lr, int32_t hb, int32_t active, int32_t parity) {
+      int32_t core, int32_t slot, int32_t row_offset,
+      int32_t lr, int32_t hb, int32_t active, int32_t parity) {
     if (sync.tile_vec_pending[parity]) {
       AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(parity);
       sync.tile_vec_pending[parity] = false;
@@ -420,7 +599,7 @@ class FusedQkvCv final {
     }
     const int64_t ws_offset =
         static_cast<int64_t>(core * kSlots + slot) * TileM * TileN +
-        static_cast<int64_t>(subcore * half_rows + lr) * TileN + hb * 128;
+        static_cast<int64_t>(row_offset + lr) * TileN + hb * 128;
     const AscendC::DataCopyParams copy{
         static_cast<uint16_t>(active),
         static_cast<uint16_t>(128 * sizeof(bfloat16_t) / 32),
@@ -434,8 +613,8 @@ class FusedQkvCv final {
   CATLASS_DEVICE void prefetch_tile_v(
       AscendC::GlobalTensor<bfloat16_t>& workspace,
       const VectorBuffers& b, SyncState& sync,
-      int32_t core, int32_t subcore, int32_t half_rows,
-      int32_t slot, int32_t lr, int32_t hb, int32_t active, int32_t parity) {
+      int32_t core, int32_t slot, int32_t row_offset,
+      int32_t lr, int32_t hb, int32_t active, int32_t parity) {
     if (sync.tile_vec_pending[parity]) {
       AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(parity);
       sync.tile_vec_pending[parity] = false;
@@ -446,7 +625,7 @@ class FusedQkvCv final {
     }
     const int64_t ws_offset =
         static_cast<int64_t>(core * kSlots + slot) * TileM * TileN +
-        static_cast<int64_t>(subcore * half_rows + lr) * TileN + hb * 128;
+        static_cast<int64_t>(row_offset + lr) * TileN + hb * 128;
     const AscendC::DataCopyParams copy{
         static_cast<uint16_t>(active),
         static_cast<uint16_t>(128 * sizeof(bfloat16_t) / 32),
@@ -455,6 +634,20 @@ class FusedQkvCv final {
     auto tile = parity == 0 ? b.tile : b.tile1;
     AscendC::DataCopy(tile, workspace[ws_offset], copy);
     AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(parity);
+  }
+
+  CATLASS_DEVICE void load_head_bias(const Params& p,
+                                     const VectorBuffers& b,
+                                     SyncState& sync,
+                                     bool is_q, int32_t head_idx) {
+    if (sync.bias_vec_pending) {
+      AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(EVENT_ID4);
+      sync.bias_vec_pending = false;
+    }
+    AscendC::GlobalTensor<bfloat16_t> bias_gm;
+    bias_gm.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(
+        is_q ? p.qBias : p.kBias));
+    AscendC::DataCopy(b.bias_bf16, bias_gm[head_idx * 128], 128);
   }
 
   CATLASS_DEVICE void load_head_params(const Params& p,
@@ -502,8 +695,9 @@ class FusedQkvCv final {
     const int32_t rope_dim = p.rope_dim;
     const int32_t cache_stride = rope_dim * 2;
     const bool aligned = (rope_dim % 8 == 0);
-    // Pass 1: issue GM->UB copies, collapsing contiguous-position runs into a
-    // single 2D DataCopy and identical-position runs into one row copy.
+    // Pass 1: issue one GM->UB copy per run; contiguous-position runs use a
+    // single 2D DataCopy, identical-position runs copy one row and are
+    // replicated in UB by Pass 2.
     int32_t r = 0;
     while (r < valid_rows) {
       const int64_t pos0 = b.pos_buf.GetValue(r);
@@ -563,12 +757,16 @@ class FusedQkvCv final {
              b.pos_buf.GetValue(r + eq) == pos0) {
         ++eq;
       }
-      for (int32_t k = 1; k < eq; ++k) {
-        AscendC::Adds(b.frequency[(r + k) * 128], b.frequency[r * 128], 0.0f,
-                      rope_dim);
+      if (eq > 1) {
+        auto src = b.frequency[r * 128];
+        auto dst = b.frequency[(r + 1) * 128];
+        ReplicateRow128VF((__ubuf__ float*)dst.GetPhyAddr(),
+                          (__ubuf__ float*)src.GetPhyAddr(),
+                          static_cast<uint32_t>(eq - 1));
       }
       r += eq;
     }
+    AscendC::PipeBarrier<PIPE_V>();
   }
 
   // Process one batch (active <= 64 rows) of a Q or K head block.
@@ -583,14 +781,51 @@ class FusedQkvCv final {
                                        int32_t column,
                                        bool is_q,
                                        int32_t head_idx,
-                                       int32_t parity) {
+                                       int32_t parity,
+                                       bool fast_rope) {
     const int32_t count = active * 128;
     const uint8_t active_u8 = static_cast<uint8_t>(active);
     auto freq = b.frequency[local_row * 128];
     auto tile = parity == 0 ? b.tile : b.tile1;
     auto output = parity == 0 ? b.output : b.output1;
-    // 1) projection tile (bf16) -> f32 value, optional bias
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(parity);
+    if (fast_rope) {
+      if (sync.out_store_pending[parity]) {
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(parity);
+        sync.out_store_pending[parity] = false;
+      }
+      __ubuf__ bfloat16_t* tile_ptr =
+          (__ubuf__ bfloat16_t*)tile.GetPhyAddr();
+      __ubuf__ float* freq_ptr = (__ubuf__ float*)freq.GetPhyAddr();
+      __ubuf__ bfloat16_t* gamma_ptr =
+          (__ubuf__ bfloat16_t*)(is_q ? b.gamma_q_bf16 : b.gamma_k_bf16)
+              .GetPhyAddr();
+      __ubuf__ bfloat16_t* bias_ptr =
+          (__ubuf__ bfloat16_t*)b.bias_bf16.GetPhyAddr();
+      __ubuf__ bfloat16_t* out_ptr =
+          (__ubuf__ bfloat16_t*)output.GetPhyAddr();
+      if (p.has_bias != 0) {
+        QkNormRope128VF<true>(tile_ptr, freq_ptr, gamma_ptr, bias_ptr, out_ptr,
+                              static_cast<uint32_t>(active));
+      } else {
+        QkNormRope128VF<false>(tile_ptr, freq_ptr, gamma_ptr, bias_ptr,
+                               out_ptr, static_cast<uint32_t>(active));
+      }
+      AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(parity);
+      sync.tile_vec_pending[parity] = true;
+      AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(parity);
+      AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(parity);
+      if (is_q) {
+        store_head_2d(p.q, output, row_out, active, p.q_heads * 128, column);
+      } else {
+        store_head_2d(p.k, output, row_out, active, p.kv_heads * 128,
+                      head_idx * 128);
+      }
+      AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(parity);
+      sync.out_store_pending[parity] = true;
+      return;
+    }
+    // 1) projection tile (bf16) -> f32 value, optional bias
     AscendC::Cast(b.value, tile, AscendC::RoundMode::CAST_NONE, count);
     // tile buffer is free for the next prefetch after this cast
     AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(parity);

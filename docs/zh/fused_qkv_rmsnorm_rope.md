@@ -198,7 +198,8 @@ v = P[:, V 区]                       # 原始 bf16 投影，直接写回
 
 - 投影结果先经 FIX 从 fp32 舍入到 bf16，再进入 Vector 的 fp32 链路，
   与「独立 MatMulV3 输出 bf16，再由后续小算子读入」的舍入边界一致；
-- bias、RMSNorm、RoPE 全程 fp32；gamma / bias 在每个 head 处理前 cast 到 fp32；
+- bias、RMSNorm、RoPE 全程 fp32；gamma / bias 在融合 VF 内由 bf16 cast 到 fp32
+  （`rope_dim < 128` 的通用路径按 head 预先 cast）；
 - V 不经过任何向量计算，直接按 bf16 搬运。
 
 ## 内存布局与 workspace
@@ -233,7 +234,7 @@ Cube 把 fp32 累加结果经 FIX 舍入为 bf16 写入 workspace slot；两个 
 
 ### UB 布局（Vector 阶段）
 
-两个 AIV 使用相同的 UB 布局，按 64 行 × 128 列为一个 batch 组织（总占用 234,496 B）：
+两个 AIV 使用相同的 UB 布局，按 64 行 × 128 列为一个 batch 组织（总占用 235,008 B）：
 
 | 区域 | 字节范围 | 大小 | 内容 |
 | --- | --- | ---: | --- |
@@ -245,6 +246,7 @@ Cube 把 fp32 累加结果经 FIX 舍入为 bf16 写入 workspace slot；两个 
 | `output1` | `[196608, 212992)` | 16 KB | 第二块输出 buffer（双缓冲） |
 | `output0` | `[212992, 229376)` | 16 KB | 64×128 bf16 输出 |
 | 小缓冲 | `[229376, 234496)` | 5 KB | gamma/bias fp32、sum、ones、inverse、positions 等 |
+| `gamma_q_bf16` / `gamma_k_bf16` | `[234496, 235008)` | 512 B | 预加载的 Q/K gamma（bf16，每 kernel 一次） |
 
 其中 `pos_buf` 可容纳 128 个 int64，对应 arch35 每个 subcore 最多 `TileM/2=128` 行；
 `frequency` 按行步长 128 个 fp32（512 B）存放，`rope_dim < 128` 时只写每行前
@@ -321,10 +323,20 @@ row_tiles = 1, column_tiles = 24, tasks = 24
 
 ```text
 half_rows   = TileM / 2          # 128
-row_base    = row_tile*TileM + subcore*half_rows
-valid_rows  = clamp(rows - row_base, 0, half_rows)
-batches     = ceil(valid_rows / 64)   # 固定 64 行一批
-head_blocks = TileN / 128             # 2
+head_blocks = TileN / 128        # 2
+if tile_rows <= 64:
+    # decode 小 tile：两个 subcore 按 head block 拆分（各处理 1 个 head、全部行）
+    valid_rows = tile_rows
+    hb_begin   = subcore
+    hb_end     = subcore + 1
+else:
+    # 大 tile：两个 subcore 按行拆分（各处理一半行、2 个 head）
+    half0      = ceil(tile_rows / 2)
+    row_offset = (subcore == 0 ? 0 : half0)
+    valid_rows = subcore == 0 ? half0 : tile_rows - half0
+    hb_begin   = 0
+    hb_end     = head_blocks
+batches = ceil(valid_rows / 64)   # 固定 64 行一批
 ```
 
 每个 head block 按列位置判定 Q/K/V：
@@ -371,12 +383,13 @@ fused_qkv_rmsnorm_rope(...)
 
 ### Vector 阶段
 
-1. **cos/sin gather（每 task 一次，跨 head block 共享）**
+1. **cos/sin gather（每 task 一次，跨 head block 共享，且在等待 Cube ready 前发起）**
    - `DataCopyPad` 把本 subcore 负责的 `positions[row_base .. row_base+valid_rows)`
      搬入 `pos_buf`；
    - 第一遍：连续位置段合并成一次 2D `DataCopy`（`rope_dim % 8 == 0` 时总是走
      对齐路径）；相同位置段只搬一行；
-   - 第二遍：相同位置段在 UB 内用 `Adds(..., 0.0f)` 复制到后续行；
+   - 第二遍：相同位置段用 `ReplicateRow128VF` 在 UB 内把首行复制到后续行
+     （每个 run 一次 VF 调用，不额外产生 GM MTE2 请求）；
    - `frequency` 行步长 128 个 fp32，`rope_dim < 128` 时只写前 `rope_dim` 个元素。
 
 2. **V 路径**
@@ -385,27 +398,22 @@ fused_qkv_rmsnorm_rope(...)
    - 不经过任何 Vector 计算，保持原始 bf16 投影语义。
 
 3. **Q/K 路径**
-   - 每个 head block 先 `load_head_params`：搬入 128 个 bf16 gamma（以及可选 bias），
-     cast 到 fp32；`V_MTE2(EVENT_ID2)` 事件确保 cast 完成前下一次 MTE2 不会覆盖
-     临时 bf16 缓冲；
+   - kernel 启动时一次性预加载 `q_gamma`/`k_gamma` 到 `gamma_q_bf16`/`gamma_k_bf16`；
    - 以 64 行为一批处理（`tile0/tile1` 双缓冲预取，`output0/output1` 双缓冲写出）：
-     - bf16 → fp32 `Cast`；
-     - 可选 bias：对 `[0:64)` 与 `[64:128)` 各做一次 `Add`；
-     - RMSNorm：平方 → 上下 64 lane 折叠相加 → `WholeReduceSum` →
-       `* (1/128)` → `+ 1e-6` → `Sqrt` → `Div(1, sum)` → `Brcb` 广播 →
-       乘 inverse → 乘 gamma；
-     - RoPE：
-       - `rope_dim == 128`：4 次 `Mul`（`x1*cos`、`x2*sin`、`x2*cos`、`x1*sin`）
-         + `Sub`/`Add` + 2 次 `Cast(CAST_RINT)` 写回；
-       - `rope_dim < 128`：先把整行 norm*gamma 结果 cast 为 bf16 作为直通，
-         再对前 `rope_dim` 维逐行做 4 次 `Mul` + `Sub`/`Add` + `Cast` 覆盖旋转部分；
+     - `rope_dim == 128`（主场景）：使用融合 MicroAPI VF `QkNormRope128VF`，在寄存器内
+       完成 bf16→fp32 cast、可选 bias 累加、RMSNorm（平方/归约/rsqrt/gamma）与 RoPE
+       旋转，最后 `CAST_RINT` 舍入回 bf16；bias 仅在 `has_bias=1` 时按 head 搬入
+       `bias_bf16`（`V_MTE2(EVENT_ID4)` 保护复用）；
+     - `rope_dim < 128`：走通用路径，按 head `load_head_params` 搬入 gamma/bias 并
+       cast 到 fp32，用高层向量指令完成 Cast / bias Add / RMSNorm / RoPE，再写出；
      - `V_MTE3` 事件后 `store_head_2d` 写出到 `q` 或 `k`。
 
 4. **同步与双缓冲**
    - tile 预取：`MTE2_V` / `V_MTE2`（parity 0/1），`tile_vec_pending` 记录待回收；
    - V 直通：`MTE2_MTE3` / `MTE3_MTE2`；
    - 输出：`V_MTE3` 写出前同步，`MTE3_V` 记录输出 buffer 占用；
-   - 每个 task 结束用 `V_MTE2(EVENT_ID2)` 释放 `frequency` 给下一个 task 的 gather；
+   - gamma 预加载：`MTE2_V(EVENT_ID4)`；
+   - 每个 task 结束用 `V_MTE2(EVENT_ID3)` 释放 `frequency` 给下一个 task 的 gather；
    - 循环结束统一等待所有 pending 事件并 `PipeBarrier<PIPE_ALL>()`。
 
 5. **跨核同步**
@@ -450,10 +458,10 @@ decode 为 36 层 × 11 step 共 396 组样本取中位数。融合算子为最�
 | `precompute_rope_cos_sin_kernel` | 15.75 |
 | `split_qkv_rmsnorm_rope_simt_kernel` | 159.82 |
 | **小算子合计** | **1247.91** |
-| **融合算子（4 次均值，范围 1108.66–1111.73）** | **1110.22** |
-| **节省** | **137.69 us（-11.0%，1.12x）** |
+| **融合算子（13 个稳态 kernel 均值，范围 1085.43–1087.55）** | **1086.54** |
+| **节省** | **161.37 us（-12.9%，1.15x）** |
 
-按 36 层估算：prefill 一步从 44.92 ms 降到 39.97 ms，约省 4.96 ms。
+按 36 层估算：prefill 一步从 44.92 ms 降到 39.12 ms，约省 5.81 ms。
 
 **Decode（rows=16）**
 
@@ -463,52 +471,59 @@ decode 为 36 层 × 11 step 共 396 组样本取中位数。融合算子为最�
 | `precompute_rope_cos_sin_kernel`（中位数） | 7.51 |
 | `split_qkv_rmsnorm_rope_simt_kernel`（中位数） | 6.77 |
 | **小算子合计（中位数；396 组三元组中位数 34.93）** | **34.89** |
-| **融合算子（稳态 3 次均值，范围 25.69–26.06）** | **25.92** |
-| **节省** | **8.97 us（-25.7%，1.35x）** |
+| **融合算子（22 个稳态 kernel 均值，范围 19.48–21.57）** | **20.33** |
+| **节省** | **14.56 us（-41.7%，1.72x）** |
 
-按 36 层估算：decode 一步从 1.256 ms 降到 0.933 ms，约省 0.323 ms。
+按 36 层估算：decode 一步从 1.256 ms 降到 0.732 ms，约省 0.524 ms。
+decode 融合算子设备侧耗时已与独立 `MatMulV3`（中位数 20.61 us）基本持平，
+RMSNorm 与 RoPE 的后处理基本完全被 GEMM 流水覆盖；`bench_time` 端到端
+（含 host API）稳态 3 次为 21.9–22.7 us（均值 22.23 us）。
 decode 的 `MatMulV3` 最大值 29.67 us 来自首层首个 kernel 的离群值，中位数为 20.61 us；
-融合算子首个 warmup run 为 39.32 us，稳态为 25.69–26.06 us。
+融合算子首个 warmup kernel 为 32.59 us，稳态为 19.48–21.57 us。
 
-### Cube 流水指标（rows=9008，最终版 4 次采集）
+### Cube 流水指标（rows=9008，最终版 13 个稳态 kernel）
 
 | 指标 | 范围 |
 | --- | ---: |
-| `Task Duration(us)` | 1108.66–1111.73 |
-| `aicore_time(us)` | 1108.33–1110.85 |
-| `aic_mac_time(us)` | 1072.32–1073.98 |
-| `aic_mac_ratio` | 0.965–0.968 |
-| `aic_scalar_ratio` | 0.229–0.230 |
-| `aic_mte1_ratio` | 0.316–0.320 |
-| `aic_mte2_ratio` | 0.709–0.749 |
-| `aic_fixpipe_ratio` | 0.150–0.151 |
-| `aiv_time(us)` | 1086.04–1089.34 |
-| `aiv_vec_time(us)` | 857.39–858.29 |
-| `cube_utilization(%)` | 97.99–98.07 |
+| `Task Duration(us)` | 1085.43–1087.55 |
+| `aicore_time(us)` | 1085.05–1087.11 |
+| `aic_mac_time(us)` | 1071.24–1072.70 |
+| `aic_mac_ratio` | 0.986–0.988 |
+| `aic_scalar_ratio` | 0.234–0.235 |
+| `aic_mte1_ratio` | 0.322–0.326 |
+| `aic_mte2_ratio` | 0.713–0.755 |
+| `aic_fixpipe_ratio` | 0.155–0.156 |
+| `aiv_time(us)` | 1065.73–1067.46 |
+| `aiv_vec_time(us)` | 103.53–104.01 |
+| `cube_utilization(%)` | 98.07–98.18 |
 
 优化前后对比（同 shape，msprof）：Cube 流水优化前 Task Duration 约
 1183.6–1188.1 us、`aic_mac_ratio` 89.3–89.8%；引入持久化 Block、4 个 workspace slot
 与 PIPE_FIX 上等待 slot credit 后，Task Duration 降至 1108.7–1111.7 us，
-`aic_mac_ratio` 提升到 96.5–96.8%，耗时下降约 6.2%。
+`aic_mac_ratio` 提升到 96.5–96.8%；随后把 Vector 的 cast/bias/norm/rope 合并为
+MicroAPI 融合 VF、预加载 gamma 并让小 tile 按 head 拆分到两个 AIV，Task Duration
+进一步降至 1085.4–1087.6 us，`aic_mac_ratio` 提升到 98.6–98.8%，
+`aiv_vec_time` 从约 858 us 降到约 104 us。
 
-### Decode 指标（rows=16，稳态 3 次采集）
+### Decode 指标（rows=16，22 个稳态 kernel）
 
 | 指标 | 范围 |
 | --- | ---: |
-| `Task Duration(us)` | 25.69–26.06 |
-| `aic_mac_time(us)` | 6.28–6.31 |
-| `aic_mac_ratio` | 0.244–0.248 |
-| `aic_scalar_ratio` | 0.527–0.531 |
-| `aic_mte1_ratio` | 0.348–0.352 |
-| `aic_mte2_ratio` | 0.560–0.569 |
-| `aic_fixpipe_ratio` | 0.068–0.069 |
-| `aiv_time(us)` | 15.62–15.90 |
-| `aiv_vec_time(us)` | 1.72–1.73 |
-| `cube_utilization(%)` | 69.66–69.96 |
+| `Task Duration(us)` | 19.48–21.57 |
+| `aic_mac_time(us)` | 6.02–6.39 |
+| `aic_mac_ratio` | 0.300–0.320 |
+| `aic_scalar_ratio` | 0.664–0.692 |
+| `aic_mte1_ratio` | 0.424–0.454 |
+| `aic_mte2_ratio` | 0.689–0.735 |
+| `aic_fixpipe_ratio` | 0.083–0.090 |
+| `aiv_time(us)` | 13.86–14.77 |
+| `aiv_vec_time(us)` | 0.257 |
+| `cube_utilization(%)` | 68.51–73.98 |
 
 decode 只有 1 个 row tile × 24 个 column tile = 24 个 task，32 个 AIC 中仅 24 个
-参与计算，且单 task 的 K 维循环很短，瓶颈在 MTE2/scalar 与 AIV 后处理；融合算子
-相对三个小算子仍有 1.35x 收益（主要来自少 2 次 kernel 下发与去掉 precompute 张量）。
+参与计算，因此 `cube_utilization` 受参与核数限制；融合 VF 与 head 拆分后，
+Vector 后处理已基本隐藏在 GEMM 流水内，kernel 时长与独立 `MatMulV3` 持平。
+`bench_time` 端到端稳态 21.9–22.7 us，相对小算子合计仍有 1.57–1.72x 收益。
 
 > 以上均为设备侧 kernel 时间，未计入 3 次 kernel 下发合并为 1 次带来的 host 侧收益。
 
@@ -538,8 +553,9 @@ decode 只有 1 个 row tile × 24 个 column tile = 24 个 task，32 个 AIC �
 端到端编译与验证（Ascend 950）：
 
 ```bash
-# 1) 改过 kernel 后清理对应 soc 的 op_kernel 拷贝缓存（框架只拷贝一次）
-rm -rf xllm_ops/build/binary/ascend950/src/fused_qkv_rmsnorm_rope
+# 1) 改过 kernel 后清理对应 soc 的源码拷贝缓存和已生成 kernel .o（框架只拷贝/编译一次）
+rm -rf <build_dir>/binary/ascend950/src/fused_qkv_rmsnorm_rope \
+       <build_dir>/binary/ascend950/bin/fused_qkv_rmsnorm_rope
 
 # 2) 编译并安装算子包
 # 单算子编译：
