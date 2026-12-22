@@ -542,8 +542,11 @@ decode 只有 1 个 row tile × 24 个 column tile = 24 个 task，32 个 AIC �
 rm -rf xllm_ops/build/binary/ascend950/src/fused_qkv_rmsnorm_rope
 
 # 2) 编译并安装算子包
+# 单算子编译：
 bash build.sh -n fused_qkv_rmsnorm_rope -c ascend950 \
     --no-build-transformer --no-build-flash
+# 或通过 ascend950 默认算子列表全量编译（已登记 fused_qkv_rmsnorm_rope）：
+bash xllm_ops/build_aclnn.sh "$PWD/xllm_ops" ascend950
 bash output/cann-ops-xllm-custom_linux-aarch64.run --install-path=<install_dir>
 
 # 3) 使能 vendor 环境后跑 Python UT
@@ -580,5 +583,6 @@ python3 -m pytest -q test_fused_qkv_rmsnorm_rope.py
 | `op_host/CMakeLists.txt` | A5 编译配置（`CATLASS_ARCH=3510` 与编译选项） |
 | `op_kernel/fused_qkv_rmsnorm_rope_common.h` | `kBlocks/kTileM/kTileN/kTileK/kL1Stages/kWorkspaceSlots` 与 workspace 字节数 |
 | `op_kernel/fused_qkv_rmsnorm_rope.cpp` | mixed kernel：Cube GEMM、Vector norm/rope、任务调度与跨核同步 |
+| `xllm_ops/build_aclnn.sh` | `ascend950` 默认算子列表登记 `fused_qkv_rmsnorm_rope` |
 | `test/python_test/test_fused_qkv_rmsnorm_rope.py` | 69 条 pytest 用例（41 功能 + 27 拒绝 + 1 空 rows） |
 | `test/python_test/RegisterOps.cpp` / `custom_ops.py` | PyTorch 侧绑定与 `fused_qkv_rmsnorm_rope_npu` 封装 |
