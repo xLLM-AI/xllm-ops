@@ -45,7 +45,7 @@ TILING_DATA_FIELD_DEF(int32_t, vSeqLength);      // qkv不等长
 TILING_DATA_FIELD_DEF(int32_t, maskSeqLength);   // 预留
 TILING_DATA_FIELD_DEF(float, scale);             // 预留
 TILING_DATA_FIELD_DEF(float, keep_prob);         // 预留
-TILING_DATA_FIELD_DEF(int32_t, pre_tokens);      // 预留
+TILING_DATA_FIELD_DEF(int32_t, bsndOutputRows);  // Valid Q rows, or zero for BNSD output.
 TILING_DATA_FIELD_DEF(int32_t, sendPaddingRows);
 TILING_DATA_FIELD_DEF(int32_t, compactMode);     // Reuse the reserved tiling slot.
 

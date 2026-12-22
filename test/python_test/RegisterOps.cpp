@@ -198,22 +198,29 @@ std::tuple<c10::optional<at::Tensor>, at::Tensor> laser_attention_impl_npu(
     int64_t next_tokens,
     bool is_high_precision,
     bool return_lse) {
-  // query layout BNSD: [B, N, S, D]
+  TORCH_CHECK(query.dim() == 4, "LaserAttention expects a 4D query");
+  const bool raw_bsnd = input_layout == "BSND";
+  if (raw_bsnd) {
+    TORCH_CHECK(query.is_contiguous() && key.is_contiguous() && value.is_contiguous(),
+                "LaserAttention BSND expects contiguous Q, K and V");
+  }
   auto q_sizes = query.sizes().vec();
   int64_t B = q_sizes[0];
-  int64_t N = q_sizes[1];
-  int64_t S = q_sizes[2];
+  int64_t N = q_sizes[raw_bsnd ? 2 : 1];
+  int64_t S = q_sizes[raw_bsnd ? 1 : 2];
   const auto float_opts = query.options().dtype(at::kFloat);
   const bool mixed_inputs = query.scalar_type() == at::kBFloat16 &&
                             key.scalar_type() == at::kBFloat16 &&
                             value.scalar_type() == at::kHalf;
   const auto attention_opts =
-      query.options().dtype(mixed_inputs ? at::kBFloat16 : at::kFloat);
+      query.options().dtype((mixed_inputs || raw_bsnd) ? at::kBFloat16 : at::kFloat);
   c10::optional<at::Tensor> softmax_log_max_sum;
   if (return_lse) {
-    softmax_log_max_sum = at::empty({B, N, S}, float_opts);
+    const int64_t rows = raw_bsnd ? (S + 255) / 256 * 256 : S;
+    softmax_log_max_sum = at::empty({B, N, rows}, float_opts);
   }
-  at::Tensor attention_out = at::zeros(q_sizes, attention_opts);
+  at::Tensor attention_out = raw_bsnd ? at::empty(q_sizes, attention_opts)
+                                      : at::zeros(q_sizes, attention_opts);
   // aclnn expects inputLayout as char* (1 slot). Passing c10::string_view
   // (16 bytes = 2 slots) shifts all subsequent args and corrupts the output
   // tensor pointers -> SIGSEGV. Convert to char* like dequant_swiglu_quant.
@@ -234,6 +241,9 @@ std::tuple<c10::optional<at::Tensor>, at::Tensor> laser_attention_impl_npu(
                is_high_precision,
                softmax_log_max_sum,
                attention_out);
+  if (raw_bsnd && return_lse) {
+    softmax_log_max_sum = softmax_log_max_sum->narrow(2, 0, S);
+  }
   return std::make_tuple(softmax_log_max_sum, attention_out);
 }
 

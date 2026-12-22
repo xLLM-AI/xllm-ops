@@ -10,6 +10,7 @@
  * See the Mulan PSL v2 for more details.
  */
 
+#include <cstring>
 #include "register/op_def_registry.h"
 #include "graph/utils/type_utils.h"
 
@@ -30,10 +31,17 @@ static ge::graphStatus LaserAttentionInferShape(gert::InferShapeContext *context
     if (queryDimNum < 4) { // query dim num is 4
         return ge::GRAPH_FAILED;
     }
+    const char* layout = context->GetAttrs()->GetAttrPointer<char>(2);
+    const bool bsnd = layout && std::strcmp(layout, "BSND") == 0;
     if (softmaxOut != nullptr) {
         softmaxOut->SetDimNum(3);
         for (int32_t i = 0; i < 3; ++i) {
             softmaxOut->SetDim(i, queryShape->GetDim(i));
+        }
+        if (bsnd) {
+            const int64_t rows = queryShape->GetDim(1);
+            softmaxOut->SetDim(1, queryShape->GetDim(2));
+            softmaxOut->SetDim(2, rows < 0 ? rows : (rows + 255) / 256 * 256);
         }
     }
 
@@ -58,7 +66,9 @@ static ge::graphStatus LaserAttentionInferDtype(gert::InferDataTypeContext *cont
     const ge::DataType queryDtype = context->GetInputDataType(0);
     context->SetOutputDataType(0, ge::DT_FLOAT);
     const bool mixed = queryDtype == ge::DT_BF16 && context->GetInputDataType(2) == ge::DT_FLOAT16;
-    context->SetOutputDataType(1, mixed ? ge::DT_BF16 : ge::DT_FLOAT);
+    const char* layout = context->GetAttrs()->GetAttrPointer<char>(2);
+    const bool bsnd = layout && std::strcmp(layout, "BSND") == 0;
+    context->SetOutputDataType(1, (mixed || bsnd) ? ge::DT_BF16 : ge::DT_FLOAT);
     return ge::GRAPH_SUCCESS;
 }
 

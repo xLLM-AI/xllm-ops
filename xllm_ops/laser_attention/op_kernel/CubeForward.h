@@ -95,6 +95,47 @@ private:
     __aicore__ __inline__ void cube1_matmul_op(
         const Address::PhyAddrForwardCube1Online<T_LEFT, T_RIGHT, T_OUTPUT> *src, int64_t src_len);
 
+#ifdef LASER_ATTENTION_RAW_BSND
+    // Q addresses from the scheduler are logical [B, N, padded_S, D].
+    // DMA reads the original BSND rows and emits the L0A tile order in L1.
+    // srcDValue and srcNdMatrixStride are unsigned 16-bit fields. For a
+    // large matrix stride use individual 16-row copies; only a row stride
+    // that cannot be encoded needs the existing prepared-Q fallback.
+    __aicore__ inline void LoadQuery(__cbuf__ TYPE* dst, __gm__ TYPE* logical,
+                                     int rows, bool striped)
+    {
+        const int64_t r = (logical - gm_Q) / 128;
+        const int64_t bh = r / S1;
+        const int row = r - bh * S1;
+        const int stride = N * 128;
+        int valid = bsndOutputRows_ - row;
+        if (valid < rows) {
+            AscendC::LocalTensor<uint16_t> tile(AscendC::TPosition::A1,
+                static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dst)), rows * 128);
+            AscendC::InitConstValue<uint16_t>(tile, {1, static_cast<uint16_t>(rows * 8), 0, 0});
+            pipe_barrier(PIPE_MTE2);
+            if (valid <= 0) return;
+        } else {
+            valid = rows;
+        }
+        auto src = gm_Q + ((bh / N * bsndOutputRows_ + row) * N + bh % N) * 128;
+        if (!striped) {
+            copy_gm_to_cbuf_multi_nd2nz_b16(dst, src, 0, 1, valid, 128, 0, stride, rows, 1, 0);
+            return;
+        }
+        int start = 0;
+        if (valid >= 16 && stride <= UINT16_MAX / 16) {
+            copy_gm_to_cbuf_multi_nd2nz_b16(dst, src, 0, valid / 16, 16, 128, 16 * stride, stride, 16, 1, 2048);
+            start = valid / 16 * 16;
+        }
+        for (; start < valid; start += 16) {
+            const int count = valid - start < 16 ? valid - start : 16;
+            copy_gm_to_cbuf_multi_nd2nz_b16(dst + start * 128, src + start * stride,
+                                            0, 1, count, 128, 0, stride, 16, 1, 0);
+        }
+    }
+#endif
+
     __aicore__ __inline__ bool UseQueryStripes(int32_t ky) const {
         return MIXED_QK && !IF_BF16 && compact_diagonal_ &&
                N == 3 && G == 1 && D == 128 && !qk_triangle && !sparseMode && ky == 2;
@@ -915,13 +956,25 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
                 if (cached_query_ != gm_a) {
                     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6);
                     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID6);
-                    copy_gm_to_cbuf_multi_nd2nz_b16(l1_a,gm_a,0,16,16,128,2048,128,16,1,2048);
+#ifdef LASER_ATTENTION_RAW_BSND
+                    if (N <= UINT16_MAX / 128) {
+                        LoadQuery(l1_a, gm_a, 256, true);
+                    } else
+#endif
+                    {
+                        copy_gm_to_cbuf_multi_nd2nz_b16(l1_a,gm_a,0,16,16,128,2048,128,16,1,2048);
+                    }
                     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID6);
                     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID6);
                     cached_query_ = gm_a;
                 }
             } else {
             wait_flag(PIPE_MTE1, PIPE_MTE2, ping_pong_flag_l1_a_ + 2);
+#ifdef LASER_ATTENTION_RAW_BSND
+            if (N <= UINT16_MAX / 128) {
+                LoadQuery(l1_a, gm_a, l1_m_size_, UseQueryStripes(ky));
+            } else
+#endif
             if (UseQueryStripes(ky)) {
                 // Pack the whole 256-row Q pair once per section in L0A read order.
                 copy_gm_to_cbuf_multi_nd2nz_b16(l1_a, gm_a, 0, 16, 16, 128,
@@ -1163,7 +1216,7 @@ __aicore__ __inline__ void CubeForward<TYPE, IF_BF16, WORKSPACE_TYPE, MIXED_QK>:
     address.addrMapping_cube2(gm_P, gm_V, gm_O, src, count, round);
     if constexpr (MIXED_QK) {
         // The dense mapper emits at most two sections of paired query tiles.
-        if (compact_diagonal_ && (paired_scores_ || (N == 3 && G == 1)) && D == 128 &&
+        if (compact_diagonal_ && (packedValue_ || paired_scores_ || (N == 3 && G == 1)) && D == 128 &&
             !qk_triangle && !sparseMode && (count == 1 || count == 2) &&
             src[0].ky == 2 && (count == 1 || src[1].ky == 2)) {
             cube2_matmul_op<true>(src, count, 1, round);

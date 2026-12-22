@@ -132,3 +132,41 @@ def test_laser_attention_ring_lse():
     _, expected = _laser_attention_golden(
         q, k.view(1, 1, -1, dim), v.view(1, 1, -1, dim), scale)
     torch.testing.assert_close(merged.cpu().float(), expected[0], atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "heads,kv_heads,sq,skv",
+    [(3, 1, 257, 513), (4, 2, 257, 513), (6, 2, 257, 513), (48, 16, 257, 513),
+     (2, 2, 513, 257), (3, 1, 256, 256)],
+)
+def test_laser_attention_raw_bsnd(heads, kv_heads, sq, skv):
+    torch_npu.npu.set_device(int(os.getenv("NPU_DEVICE_ID", os.getenv("ASCEND_DEVICE_ID", "0"))))
+    if "910_93" not in torch_npu.npu.get_device_name() and "910C" not in torch_npu.npu.get_device_name():
+        pytest.skip("The raw BF16 BSND signature is registered on A3")
+    torch.manual_seed(2026)
+    q = torch.randn(2, sq, heads, 128).bfloat16()
+    k = torch.randn(2, skv, kv_heads, 128).bfloat16()
+    v = torch.randn_like(k)
+    scale = 128 ** -0.5
+    args = q.npu(), k.npu(), v.npu(), scale, heads
+    absent, plain = custom_ops.laser_attention_npu(*args, input_layout="BSND")
+    stats, out = custom_ops.laser_attention_npu(*args, input_layout="BSND", return_lse=True)
+    assert absent is None and out.dtype == q.dtype and out.is_contiguous()
+    torch.testing.assert_close(plain.cpu(), out.cpu(), rtol=0, atol=0)
+    keys, values = (x.transpose(1, 2).float().repeat_interleave(heads // kv_heads, 1) for x in (k, v))
+    scores = (q.transpose(1, 2).float() @ keys.transpose(-1, -2)) * scale
+    expected = (scores.softmax(-1) @ values).transpose(1, 2)
+    torch.testing.assert_close(out.cpu().float(), expected, rtol=0.01, atol=0.003)
+    torch.testing.assert_close(stats.cpu(), scores.logsumexp(-1), rtol=0, atol=0.01)
+
+    # A raw QK score above FP16 range must be scaled before Fixpipe writes it.
+    if heads == 3 and sq != skv:
+        q.zero_()
+        k.zero_()
+        q[:, :, :, 0] = 300
+        k[:, 0, :, 0] = 300
+        lse, out = custom_ops.laser_attention_npu(
+            q.npu(), k.npu(), v.npu(), scale, heads, input_layout="BSND", return_lse=True
+        )
+        assert torch.isfinite(lse.cpu()).all()
+        torch.testing.assert_close(out.cpu(), v[:, :1].expand_as(q), rtol=0, atol=0)
