@@ -47,12 +47,35 @@ ge::graphStatus InferShape(gert::InferShapeContext* context)
     *q = gert::Shape{rows, qHeads * kHeadDim};
     *k = gert::Shape{rows, kvHeads * kHeadDim};
     *v = *k;
+    const auto* keyCache = context->GetOptionalInputShape(9);
+    const auto* valueCache = context->GetOptionalInputShape(10);
+    auto* keyCacheOut = context->GetOutputShape(3);
+    auto* valueCacheOut = context->GetOutputShape(4);
+    if (keyCacheOut != nullptr) {
+        if (keyCache == nullptr) {
+            keyCacheOut->SetDimNum(1);
+            keyCacheOut->SetDim(0, 0);
+        } else {
+            *keyCacheOut = *keyCache;
+        }
+    }
+    if (valueCacheOut != nullptr) {
+        if (valueCache == nullptr) {
+            valueCacheOut->SetDimNum(1);
+            valueCacheOut->SetDim(0, 0);
+        } else {
+            *valueCacheOut = *valueCache;
+        }
+    }
     return ge::GRAPH_SUCCESS;
 }
 
 ge::graphStatus InferDataType(gert::InferDataTypeContext* context)
 {
     for (int index = 0; index < 3; ++index) {
+        context->SetOutputDataType(index, ge::DT_BF16);
+    }
+    for (size_t index = 3; index < context->GetComputeNodeOutputNum(); ++index) {
         context->SetOutputDataType(index, ge::DT_BF16);
     }
     return ge::GRAPH_SUCCESS;

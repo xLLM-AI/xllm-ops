@@ -333,6 +333,163 @@ def test_fused_qkv_rmsnorm_rope_reject_invalid(name, overrides):
         torch.npu.synchronize()
 
 
+SCATTER_CASES = [
+    # name, rows, kv_heads, rope_dim, has_bias, num_blocks, block_size,
+    # slot_dtype, full_ref
+    ("scatter_i32_r16", 16, 8, 128, 0, 4, 8, torch.int32, True),
+    ("scatter_i64_r128", 128, 8, 128, 0, 8, 16, torch.int64, True),
+    ("scatter_i32_r300", 300, 8, 128, 0, 32, 16, torch.int32, True),
+    ("scatter_rope64_bias_r64", 64, 8, 64, 1, 4, 16, torch.int32, True),
+]
+
+
+@pytest.mark.parametrize(
+    "name,rows,kv_heads,rope_dim,has_bias,num_blocks,block_size,slot_dtype,full_ref",
+    SCATTER_CASES)
+def test_fused_qkv_rmsnorm_rope_scatter_cache(
+        name, rows, kv_heads, rope_dim, has_bias, num_blocks, block_size,
+        slot_dtype, full_ref):
+    if not _get_device():
+        return
+
+    torch.manual_seed(20261222)
+    hidden = 4096
+    q_heads = 32
+    max_pos = 40960
+    columns = (q_heads + 2 * kv_heads) * HEAD_DIM
+    x = (torch.randn(1, rows, hidden, dtype=torch.float32) * 0.7).to(torch.bfloat16)
+    weight = (torch.randn(columns, hidden, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+    q_gamma = (1.0 + 0.2 * torch.randn(HEAD_DIM, dtype=torch.float32)).to(torch.bfloat16)
+    k_gamma = (1.0 + 0.2 * torch.randn(HEAD_DIM, dtype=torch.float32)).to(torch.bfloat16)
+    cos_sin_cache = _make_cos_sin_cache(rope_dim, max_pos)
+    positions = _make_positions(rows, 0, max_pos)
+    if has_bias:
+        q_bias = (torch.randn(q_heads * HEAD_DIM, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+        k_bias = (torch.randn(kv_heads * HEAD_DIM, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+    else:
+        q_bias = None
+        k_bias = None
+
+    total_slots = num_blocks * block_size
+    # Mix valid unique slots, negative slots, and out-of-range slots.
+    slots = torch.randperm(total_slots, dtype=slot_dtype)[:rows]
+    if rows >= 4:
+        slots[0] = -1
+        slots[1] = total_slots
+        slots[2] = total_slots + 7
+    slot_mapping = slots.to(slot_dtype)
+
+    key_cache = (torch.randn(num_blocks, block_size, kv_heads, HEAD_DIM) * 0.3).to(torch.bfloat16)
+    value_cache = (torch.randn(num_blocks, block_size, kv_heads, HEAD_DIM) * 0.3).to(torch.bfloat16)
+    key_cache_ref = key_cache.clone()
+    value_cache_ref = value_cache.clone()
+
+    row_ids = None if full_ref else _sample_rows(rows)
+    q_ref, k_ref, v_ref = fused_qkv_rmsnorm_rope_torch(
+        x, weight, q_gamma, k_gamma, cos_sin_cache, positions, q_bias, k_bias,
+        q_heads, kv_heads, rope_dim, has_bias, row_ids=row_ids)
+    if row_ids is None:
+        k_all, v_all = k_ref, v_ref
+    else:
+        k_all, v_all = fused_qkv_rmsnorm_rope_torch(
+            x, weight, q_gamma, k_gamma, cos_sin_cache, positions, q_bias,
+            k_bias, q_heads, kv_heads, rope_dim, has_bias)[1:3]
+    flat_k = key_cache_ref.view(-1, kv_heads * HEAD_DIM)
+    flat_v = value_cache_ref.view(-1, kv_heads * HEAD_DIM)
+    for i in range(rows):
+        slot = int(slot_mapping[i].item())
+        if 0 <= slot < total_slots:
+            flat_k[slot] = k_all[i]
+            flat_v[slot] = v_all[i]
+
+    key_cache_npu = key_cache.npu()
+    value_cache_npu = value_cache.npu()
+    q_npu, k_npu, v_npu = custom_ops.fused_qkv_rmsnorm_rope_npu(
+        x.npu(), weight.npu(), q_gamma.npu(), k_gamma.npu(),
+        cos_sin_cache.npu(), positions.npu(),
+        None if q_bias is None else q_bias.npu(),
+        None if k_bias is None else k_bias.npu(),
+        q_heads, kv_heads, rope_dim, has_bias,
+        slot_mapping=slot_mapping.npu(),
+        key_cache=key_cache_npu,
+        value_cache=value_cache_npu)
+    torch.npu.synchronize()
+
+    q_got = q_npu.cpu()
+    k_got = k_npu.cpu()
+    v_got = v_npu.cpu()
+    if row_ids is not None:
+        idx = torch.tensor(row_ids, dtype=torch.long)
+        q_got, k_got, v_got = q_got[idx], k_got[idx], v_got[idx]
+    torch.testing.assert_close(q_got.float(), q_ref.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(k_got.float(), k_ref.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(v_got.float(), v_ref.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(
+        key_cache_npu.cpu().float(), key_cache_ref.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(
+        value_cache_npu.cpu().float(), value_cache_ref.float(), atol=2e-2, rtol=2e-2)
+
+
+# Host-side cache validation rejects.
+SCATTER_REJECT_CASES = [
+    ("partial_cache_inputs", dict(pass_key_cache=False, pass_value_cache=False)),
+    ("partial_value_cache", dict(pass_value_cache=False)),
+    ("slot_rank2", dict(slot_shape=(1, 16))),
+    ("slot_len_mismatch", dict(slot_len=15)),
+    ("slot_dtype_fp32", dict(slot_dtype=torch.float32)),
+    ("cache_rank3", dict(key_cache_shape=(4 * 8, 8, HEAD_DIM),
+                         value_cache_shape=(4 * 8, 8, HEAD_DIM))),
+    ("cache_rank5", dict(key_cache_shape=(4, 8, 8, 1, HEAD_DIM),
+                         value_cache_shape=(4, 8, 8, 1, HEAD_DIM))),
+    ("cache_wrong_kv_heads", dict(key_cache_shape=(4, 8, 4, HEAD_DIM))),
+    ("cache_wrong_head_dim", dict(key_cache_shape=(4, 8, 8, 64))),
+    ("cache_dtype_fp16", dict(cache_dtype=torch.float16)),
+    ("value_cache_blocks_mismatch", dict(value_cache_shape=(5, 8, 8, HEAD_DIM))),
+    ("value_cache_blocksize_mismatch", dict(value_cache_shape=(4, 16, 8, HEAD_DIM))),
+]
+
+
+@pytest.mark.parametrize("name,overrides", SCATTER_REJECT_CASES)
+def test_fused_qkv_rmsnorm_rope_scatter_reject_invalid(name, overrides):
+    if not _get_device():
+        return
+
+    rows = 16
+    hidden = 4096
+    q_heads, kv_heads, rope_dim = 32, 8, 128
+    columns = (q_heads + 2 * kv_heads) * HEAD_DIM
+    x = torch.zeros(1, rows, hidden, dtype=torch.bfloat16)
+    weight = torch.zeros(columns, hidden, dtype=torch.bfloat16)
+    gamma = torch.ones(HEAD_DIM, dtype=torch.bfloat16)
+    cos_sin_cache = torch.zeros(64, rope_dim * 2, dtype=torch.float32)
+    positions = torch.zeros(rows, dtype=torch.int64)
+    slot_len = overrides.get("slot_len", rows)
+    slot_dtype = overrides.get("slot_dtype", torch.int32)
+    if "slot_shape" in overrides:
+        slot_mapping = torch.zeros(overrides["slot_shape"], dtype=slot_dtype)
+    else:
+        slot_mapping = torch.zeros(slot_len, dtype=slot_dtype)
+    cache_dtype = overrides.get("cache_dtype", torch.bfloat16)
+    key_cache = torch.zeros(
+        overrides.get("key_cache_shape", (4, 8, kv_heads, HEAD_DIM)),
+        dtype=cache_dtype)
+    value_cache = torch.zeros(
+        overrides.get("value_cache_shape", (4, 8, kv_heads, HEAD_DIM)),
+        dtype=cache_dtype)
+    key_cache_arg = key_cache.npu() if overrides.get("pass_key_cache", True) else None
+    value_cache_arg = value_cache.npu() if overrides.get("pass_value_cache", True) else None
+
+    with pytest.raises((RuntimeError, AssertionError)):
+        custom_ops.fused_qkv_rmsnorm_rope_npu(
+            x.npu(), weight.npu(), gamma.npu(), gamma.npu(),
+            cos_sin_cache.npu(), positions.npu(), None, None,
+            q_heads, kv_heads, rope_dim, 0,
+            slot_mapping=slot_mapping.npu(),
+            key_cache=key_cache_arg,
+            value_cache=value_cache_arg)
+        torch.npu.synchronize()
+
+
 def test_fused_qkv_rmsnorm_rope_empty_rows():
     """rows=0 short-circuits in the aclnn wrapper and returns empty outputs."""
     if not _get_device():

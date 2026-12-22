@@ -20,7 +20,7 @@ SPDX-License-Identifier: Apache-2.0 -->
 
 ## 功能说明
 
-`FusedQkvRmsnormRope` 把 QKV 投影、QK-RMSNorm 与 RoPE 融合成一个 mixed kernel：
+`FusedQkvRmsnormRope` 把 QKV 投影、QK-RMSNorm、RoPE 与 paged KV cache 写入融合成一个 mixed kernel：
 
 ```text
 1. QKV Projection : x[1,rows,hidden] @ weight^T -> [rows,(qHeads+2*kvHeads)*128] bf16
@@ -28,6 +28,7 @@ SPDX-License-Identifier: Apache-2.0 -->
 3. QK-RMSNorm     : q、k 按 head 做 RMSNorm（q_gamma / k_gamma 独立，eps=1e-6）
 4. RoPE           : q、k 做 NeoX 半分化旋转（cos/sin 由 positions 从 cache 直接 gather）
 5. V              : 原始 bf16 投影结果直通输出，不做 bias / norm / rope
+6. ScatterKV      : 可选，按 slot_mapping 把 K/V 逐行写入 paged key_cache/value_cache
 ```
 
 对应原始小算子链路：
@@ -37,10 +38,11 @@ SPDX-License-Identifier: Apache-2.0 -->
 | `MatMulV3`（`x @ weight^T`） | Cube GEMM，FIX 阶段把 fp32 累加结果舍入为 bf16 |
 | `precompute_rope_cos_sin_kernel` | 去掉独立 kernel，Vector 按 `positions` 直接从 `cos_sin_cache` gather |
 | `split_qkv_rmsnorm_rope_simt_kernel` | Vector 阶段按 head 切分并完成 bias / RMSNorm / RoPE / V 直通 |
+| `ScatterPaKvCache`（Norm 4D cache） | Vector 写出 K/V 时直接从 UB 按 slot 写入 cache，跳过非法 slot |
 
 融合收益来自四点：
 
-1. **3 个 kernel 收成 1 个**：省去 2 次 kernel 下发与调度；
+1. **4 个 kernel 收成 1 个**：省去 3 次 kernel 下发与调度；
 2. **去掉 precompute 输出张量**：不再单独生成 `[rows, rope_dim]` 的 cos/sin 中间结果；
 3. **Cube / Vector tile 级流水**：Cube 通过 per-core workspace slot 把投影 tile 交给两个 AIV，
    下一 tile 的 MTE2 / MTE1 / MMA 与上一 tile 的 FIX / Vector 处理重叠；
@@ -72,6 +74,10 @@ cosSinCache 每行布局：[cos(half), sin(half), 未使用区(ropeDim)]
             half = ropeDim / 2；kernel 只读每行前 ropeDim 个 float
 positions = [rows] int64，值必须在 [0, maxPos) 内
 hasBias   = 0/1；为 1 时 q_bias 与 k_bias 必须同时提供且形状精确匹配
+numBlocks = key_cache.dim(0) = value_cache.dim(0)，要求 > 0
+blockSize = key_cache.dim(1) = value_cache.dim(1)，要求 > 0
+totalSlots = numBlocks * blockSize（不允许 int64 溢出）
+slotMapping = [rows] int32 或 int64；slot < 0 或 slot >= totalSlots 的行跳过不写
 ```
 
 张量形状与 dtype：
@@ -86,9 +92,14 @@ hasBias   = 0/1；为 1 时 q_bias 与 k_bias 必须同时提供且形状精确�
 | `positions` | `[rows]` | int64 | 位置索引 |
 | `q_bias`（可选） | `[q_heads*128]` | bf16 | `has_bias=1` 时必填 |
 | `k_bias`（可选） | `[kv_heads*128]` | bf16 | `has_bias=1` 时必填 |
+| `slot_mapping`（可选） | `[rows]` | int32 / int64 | 与两个 cache 同时提供或同时省略 |
+| `key_cache`（可选） | `[num_blocks, block_size, kv_heads, 128]` | bf16 | Norm 4D layout |
+| `value_cache`（可选） | `[num_blocks, block_size, kv_heads, 128]` | bf16 | Norm 4D layout |
 | `q` | `[rows, q_heads*128]` | bf16 | 2D 展平输出 |
 | `k` | `[rows, kv_heads*128]` | bf16 | 2D 展平输出 |
 | `v` | `[rows, kv_heads*128]` | bf16 | 原始投影直通 |
+| `key_cache_out`（可选） | 同 `key_cache` | bf16 | 与 `key_cache` 传同一张量实现原地更新 |
+| `value_cache_out`（可选） | 同 `value_cache` | bf16 | 与 `value_cache` 传同一张量实现原地更新 |
 
 各项约束与校验情况（host tiling 校验失败时通过 `OPS_LOG_E` 打印期望值与实际值，并返回 `GRAPH_FAILED`）：
 
@@ -107,8 +118,14 @@ hasBias   = 0/1；为 1 时 q_bias 与 k_bias 必须同时提供且形状精确�
 | `cos_sin_cache` | rank=2，`maxPos > 0`，`stride == ropeDim*2` | `GRAPH_FAILED` |
 | `positions` | rank=1，形状 `[rows]` | `GRAPH_FAILED` |
 | `q_bias` / `k_bias` | `has_bias=1` 时 rank=1，形状分别为 `[qHeads*128]`、`[kvHeads*128]` | `GRAPH_FAILED` |
+| cache 可选输入 | `slot_mapping`/`key_cache`/`value_cache` 必须同时提供或同时省略 | `GRAPH_FAILED` |
+| `slot_mapping` | rank=1、长度 `rows`、dtype 为 int32 或 int64 | `GRAPH_FAILED` |
+| `key_cache` / `value_cache` | 均 bf16、rank=4、形状 `[num_blocks, block_size, kv_heads, 128]`，`num_blocks/block_size > 0` 且两者一致 | `GRAPH_FAILED`（显式拒绝 rank 3/5 等非 Norm 4D layout） |
+| `key_cache_out` / `value_cache_out` | 与对应 cache 输入同时存在、dtype bf16、形状一致 | `GRAPH_FAILED` |
+| `totalSlots` | `num_blocks * block_size > 0` 且不溢出 int64；`kv_heads*128` 可放入 int32 | `GRAPH_FAILED` |
 | 平台核数 | `aicNum>=32 && aivNum>=64`（Ascend 950） | `GRAPH_FAILED` |
 | `positions` 取值 | 必须在 `[0, maxPos)` | host 不校验，越界会读越界 |
+| `slot_mapping` 取值 | `< 0` 或 `>= num_blocks*block_size` 的行跳过不写 | kernel 内跳过（与 `ScatterPaKvCache` 语义一致） |
 
 ## 接口
 
@@ -121,8 +138,11 @@ aclnnStatus aclnnFusedQkvRmsnormRopeGetWorkspaceSize(
     const aclTensor *qGamma, const aclTensor *kGamma,
     const aclTensor *cosSinCache, const aclTensor *positions,
     const aclTensor *qBias, const aclTensor *kBias,
+    const aclTensor *slotMapping, const aclTensor *keyCache,
+    const aclTensor *valueCache,
     int64_t qHeads, int64_t kvHeads, int64_t ropeDim, int64_t hasBias,
     aclTensor *qOut, aclTensor *kOut, aclTensor *vOut,
+    aclTensor *keyCacheOut, aclTensor *valueCacheOut,
     uint64_t *workspaceSize, aclOpExecutor **executor);
 
 aclnnStatus aclnnFusedQkvRmsnormRope(
@@ -151,12 +171,15 @@ PyTorch 侧封装（`test/python_test/RegisterOps.cpp` + `custom_ops.py`）：
 custom_ops.fused_qkv_rmsnorm_rope_npu(
     x, weight, q_gamma, k_gamma, cos_sin_cache, positions,
     q_bias=None, k_bias=None,
-    q_heads=32, kv_heads=8, rope_dim=128, has_bias=0)
+    q_heads=32, kv_heads=8, rope_dim=128, has_bias=0,
+    slot_mapping=None, key_cache=None, value_cache=None)
 # -> (q, k, v)
 ```
 
 封装侧校验 `x.dim() == 3`，并按 `[rows, q_heads*128]`、`[rows, kv_heads*128]`、
-`[rows, kv_heads*128]` 分配三个 bf16 输出。
+`[rows, kv_heads*128]` 分配三个 bf16 输出；`rows == 0` 时跳过 aclnn 调用直接返回空输出。
+提供 cache 参数时，`key_cache`/`value_cache` 同时作为输入和 `key_cache_out`/`value_cache_out`
+传入，实现原地更新；不提供时 `key_cache_out`/`value_cache_out` 传 `nullptr`。
 
 ## 算法
 
@@ -189,6 +212,15 @@ q_out = bf16_rint(out)               # 仅末尾一次 bf16 舍入
 （k 同理）
 
 v = P[:, V 区]                       # 原始 bf16 投影，直接写回
+
+# 可选 ScatterKV（Norm 4D cache: [numBlocks, blockSize, kvHeads, 128]）
+for r in [0, rows):
+    slot = slot_mapping[r]
+    if slot < 0 or slot >= numBlocks * blockSize:
+        continue
+    dst = slot * (kvHeads * 128)
+    key_cache.flat[dst + head*128 : dst + (head+1)*128] = k_out[r, head, :]
+    value_cache.flat[dst + head*128 : dst + (head+1)*128] = v_out[r, head, :]
 ```
 
 其中 `cos = cos_sin_cache[positions[r], 0:half]`，
@@ -212,6 +244,10 @@ v = P[:, V 区]                       # 原始 bf16 投影，直接写回
 - 输出 `q/k/v`：2D 展平行主序，行步长分别为 `qHeads*128`、`kvHeads*128`、`kvHeads*128`；
 - 写回按 head 做 2D `DataCopy`：每次搬 `active` 行 × 128 bf16（256 B），
   行间目的 stride 为 `(output_hidden - 128) / 16` 个 32 B block。
+- 可选 paged cache：`key_cache`/`value_cache` 为 `[num_blocks, block_size, kv_heads, 128]`
+  行主序，可视为 `[totalSlots, kv_heads*128]`；第 `r` 行、第 `head` 个头的 K/V
+  写入偏移为 `slot * (kv_heads*128) + head*128`（128 bf16 = 256 B 对齐），
+  `slot` 来自 `slot_mapping[r]`（int32/int64 均支持），非法 slot 跳过。
 
 ### Workspace slot
 
@@ -234,7 +270,7 @@ Cube 把 fp32 累加结果经 FIX 舍入为 bf16 写入 workspace slot；两个 
 
 ### UB 布局（Vector 阶段）
 
-两个 AIV 使用相同的 UB 布局，按 64 行 × 128 列为一个 batch 组织（总占用 235,008 B）：
+两个 AIV 使用相同的 UB 布局，按 64 行 × 128 列为一个 batch 组织（总占用 236,032 B）：
 
 | 区域 | 字节范围 | 大小 | 内容 |
 | --- | --- | ---: | --- |
@@ -247,6 +283,7 @@ Cube 把 fp32 累加结果经 FIX 舍入为 bf16 写入 workspace slot；两个 
 | `output0` | `[212992, 229376)` | 16 KB | 64×128 bf16 输出 |
 | 小缓冲 | `[229376, 234496)` | 5 KB | gamma/bias fp32、sum、ones、inverse、positions 等 |
 | `gamma_q_bf16` / `gamma_k_bf16` | `[234496, 235008)` | 512 B | 预加载的 Q/K gamma（bf16，每 kernel 一次） |
+| `slot_i64` / `slot_i32` | `[235008, 236032)` | 1 KB | 当前 task 的 slot_mapping（最多 128 行，int64/int32 复用同一缓冲） |
 
 其中 `pos_buf` 可容纳 128 个 int64，对应 arch35 每个 subcore 最多 `TileM/2=128` 行；
 `frequency` 按行步长 128 个 fp32（512 B）存放，`rope_dim < 128` 时只写每行前
@@ -276,6 +313,10 @@ host 根据平台 AIC/AIV 核数选择固定 tile 配置（kernel 按 arch 编�
 | `ropeDim` | 属性透传 |
 | `hasBias` | 属性转 0/1 |
 | `columns` | `weight.dim(0) = (qHeads+2*kvHeads)*128` |
+| `hasCache` | 是否提供可选 slot/cache 输入（0/1） |
+| `slotDtype` | `slot_mapping` dtype 编码（0=int32，1=int64） |
+| `totalSlots` | `num_blocks * block_size` |
+| `cacheRowElements` | `kv_heads * 128`，cache 单行元素数 |
 
 ### 任务划分与 L2 分组
 
@@ -383,18 +424,22 @@ fused_qkv_rmsnorm_rope(...)
 
 ### Vector 阶段
 
-1. **cos/sin gather（每 task 一次，跨 head block 共享，且在等待 Cube ready 前发起）**
+1. **cos/sin gather 与 slot 预取（每 task 一次，跨 head block 共享，且在等待 Cube ready 前发起）**
    - `DataCopyPad` 把本 subcore 负责的 `positions[row_base .. row_base+valid_rows)`
      搬入 `pos_buf`；
    - 第一遍：连续位置段合并成一次 2D `DataCopy`（`rope_dim % 8 == 0` 时总是走
      对齐路径）；相同位置段只搬一行；
    - 第二遍：相同位置段用 `ReplicateRow128VF` 在 UB 内把首行复制到后续行
      （每个 run 一次 VF 调用，不额外产生 GM MTE2 请求）；
-   - `frequency` 行步长 128 个 fp32，`rope_dim < 128` 时只写前 `rope_dim` 个元素。
+   - `frequency` 行步长 128 个 fp32，`rope_dim < 128` 时只写前 `rope_dim` 个元素；
+   - 若提供 cache 输入，同一函数内用 `DataCopyPad` 把 `slot_mapping` 的对应段搬入
+     `slot_i64`/`slot_i32`，并在 `MTE2_S` 上等待搬运完成后再进入计算。
 
 2. **V 路径**
    - 通过 `prefetch_tile_v` 双缓冲读取 workspace tile（`tile0/tile1`），
      `MTE2_MTE3` 事件衔接后直接 `store_head_2d` 写到 `v` 输出；
+   - 提供 cache 时，同一 UB tile 按行读取 `slot_mapping`，把每个合法 slot 的
+     128 bf16 直接 `DataCopy` 到 `value_cache` 对应位置（跳过 `<0` 或 `>=totalSlots`）；
    - 不经过任何 Vector 计算，保持原始 bf16 投影语义。
 
 3. **Q/K 路径**
@@ -406,12 +451,17 @@ fused_qkv_rmsnorm_rope(...)
        `bias_bf16`（`V_MTE2(EVENT_ID4)` 保护复用）；
      - `rope_dim < 128`：走通用路径，按 head `load_head_params` 搬入 gamma/bias 并
        cast 到 fp32，用高层向量指令完成 Cast / bias Add / RMSNorm / RoPE，再写出；
-     - `V_MTE3` 事件后 `store_head_2d` 写出到 `q` 或 `k`。
+     - `V_MTE3` 事件后 `store_head_2d` 写出到 `q` 或 `k`；
+     - K 路径在写 `k` 输出的同时，按行把 `slot_mapping` 合法的 128 bf16 写入
+       `key_cache`（`slot * (kv_heads*128) + head*128`），Q 路径不写 cache；
+     - cache 写入同样在 `V_MTE3` 之后、释放输出 buffer 之前完成，复用 `MTE3_V`
+       同步保护。
 
 4. **同步与双缓冲**
    - tile 预取：`MTE2_V` / `V_MTE2`（parity 0/1），`tile_vec_pending` 记录待回收；
    - V 直通：`MTE2_MTE3` / `MTE3_MTE2`；
    - 输出：`V_MTE3` 写出前同步，`MTE3_V` 记录输出 buffer 占用；
+   - slot 预取：`MTE2_S`（`EVENT_ID0`/`EVENT_ID5`）保证 scalar 读取 slot 前 UB 已就绪；
    - gamma 预加载：`MTE2_V(EVENT_ID4)`；
    - 每个 task 结束用 `V_MTE2(EVENT_ID3)` 释放 `frequency` 给下一个 task 的 gather；
    - 循环结束统一等待所有 pending 事件并 `PipeBarrier<PIPE_ALL>()`。
@@ -433,10 +483,12 @@ fused_qkv_rmsnorm_rope(...)
 | RMSNorm | 投影 bf16 cast 到 fp32，平方/均值/rsqrt/gamma 全程 fp32，eps=1e-6 |
 | RoPE | fp32 计算（cos/sin cache 本身为 fp32），旋转后一次 `CAST_RINT` 到 bf16 |
 | V | 原始 bf16 投影直通，不经过 fp32 |
-| 输出 | q/k/v 均为 bf16 |
+| Cache Scatter | K/V 的 bf16 结果按 128 元素直接搬运，无额外舍入 |
+| 输出 | q/k/v 均为 bf16；cache 更新值与 k/v 输出逐元素一致 |
 
-测试判据：Python UT 对 q/k/v 使用 `atol=2e-2, rtol=2e-2`（torch 参考实现按同样
-bf16 投影舍入边界计算）；C++ 直调 harness 覆盖 123 组形状/参数组合，全部通过。
+测试判据：Python UT 对 q/k/v 及 key_cache/value_cache 使用 `atol=2e-2, rtol=2e-2`
+（torch 参考实现按同样 bf16 投影舍入边界计算）；C++ 直调 harness 覆盖 123 组
+形状/参数组合，全部通过。
 
 ## 性能
 
@@ -480,6 +532,24 @@ RMSNorm 与 RoPE 的后处理基本完全被 GEMM 流水覆盖；`bench_time` �
 （含 host API）稳态 3 次为 21.9–22.7 us（均值 22.23 us）。
 decode 的 `MatMulV3` 最大值 29.67 us 来自首层首个 kernel 的离群值，中位数为 20.61 us；
 融合算子首个 warmup kernel 为 32.59 us，稳态为 19.48–21.57 us。
+
+### ScatterPaKvCache 融合（msprof，NPU 6）
+
+同一 950DT 环境对比「不写 cache」与「写 cache」的融合算子，以及独立
+`aclnnScatterPaKvCache`（Norm 4D cache，slot_mapping int32，5 个稳态 kernel 均值）：
+
+| Shape | 融合算子（无 cache） | 融合算子（含 cache scatter） | 增量 | 独立 `ScatterPaKvCache` | 链路节省 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| prefill rows=9008 | 1087.06 us | 1091.80 us | +4.74 us (+0.44%) | 37.43 us | 32.69 us |
+| decode rows=16 | 20.57 us | 20.59 us | +0.03 us | 2.48 us | 2.46 us |
+
+- prefill 含 cache 时 `aic_mac_ratio` 0.9868 → 0.9830，`aiv_mte3_time` 30.4 → 67.9 us，
+  `aiv_scalar_time` 125.1 → 176.7 us；Vector 侧新增的逐行 slot 读取与写回被 Cube
+  GEMM 流水覆盖，整体只增加约 4.7 us。
+- 与 Qwen 8B profiling 中独立 `ScatterPaKvCache` 的 53.17 us 相比，融合后链路收益更大
+  （按同环境实测 37.43 us 计，prefill 四算子链路合计 1247.91 + 37.43 = 1285.34 us，
+  融合后 1091.80 us，节省 193.54 us / -15.1% / 1.18x；decode 链路合计
+  34.89 + 2.48 = 37.37 us，融合后 20.59 us，节省 16.78 us / -44.9% / 1.81x）。
 
 ### Cube 流水指标（rows=9008，最终版 13 个稳态 kernel）
 
@@ -529,7 +599,7 @@ Vector 后处理已基本隐藏在 GEMM 流水内，kernel 时长与独立 `MatM
 
 ## 测试
 
-`test/python_test/test_fused_qkv_rmsnorm_rope.py`，共 69 条用例：
+`test/python_test/test_fused_qkv_rmsnorm_rope.py`，共 85 条用例：
 
 - **功能用例 41 条**：
   - Qwen 8B 主 shape 行数扫描：rows = 1/16/63/64/65/127/128/129/255/256/257/300/513/1000/9008；
@@ -540,14 +610,23 @@ Vector 后处理已基本隐藏在 GEMM 流水内，kernel 时长与独立 `MatM
   - hidden 变体：300/384/512/1024/2048/4096。
   - 参考实现用 torch 逐元素复算（投影先舍入 bf16，再做 fp32 bias/RMSNorm/RoPE），
     q/k/v 判据 `atol=2e-2, rtol=2e-2`。
+- **ScatterPaKvCache 功能用例 4 条**：
+  - `scatter_i32_r16`（int32 slot，decode 行数）、`scatter_i64_r128`（int64 slot）、
+    `scatter_i32_r300`（多 batch / 跨 block）、`scatter_rope64_bias_r64`（partial rope + bias）；
+  - slot_mapping 同时包含合法唯一 slot、`-1`、`totalSlots`、`totalSlots+7`，校验非法 slot
+    被跳过、cache 其余区域保持原值；同时校验 q/k/v 输出与 cache 更新值。
 - **host 拒绝用例 27 条**：非法 rope_dim（0/16/48/80/100/63/129）、cache stride
   不匹配、columns 不匹配、has_bias=1 但 bias 缺失或形状错误、positions 长度不匹配、
   x hidden 不匹配、x batch=2、x rank=2、x dtype=fp32、weight dtype=fp16、
   q_gamma dtype=fp32、k_gamma dtype=fp16、cache dtype=bf16、positions dtype=int32、
   q_bias dtype=fp32、k_bias dtype=fp16、q_heads/kv_heads=0。
+- **ScatterPaKvCache 拒绝用例 12 条**：只传部分 cache 输入（slot_mapping 缺失、
+  value_cache 缺失）、slot rank=2、slot 长度不匹配、slot dtype=fp32、cache rank=3、
+  cache rank=5（PA_NZ layout 显式拒绝）、cache kv_heads 不匹配、cache head_dim 不匹配、
+  cache dtype=fp16、key/value cache block 数不一致、key/value cache block_size 不一致。
 - **空 rows 用例 1 条**：rows=0 返回空输出。
 
-上板验证结果：Python UT **69 passed**；另用 C++ 直调 harness 运行 123 组用例，
+上板验证结果：Python UT **85 passed**；另用 C++ 直调 harness 运行 123 组用例，
 结果 `pass=123 fail=0`。
 
 端到端编译与验证（Ascend 950）：
@@ -556,6 +635,15 @@ Vector 后处理已基本隐藏在 GEMM 流水内，kernel 时长与独立 `MatM
 # 1) 改过 kernel 后清理对应 soc 的源码拷贝缓存和已生成 kernel .o（框架只拷贝/编译一次）
 rm -rf <build_dir>/binary/ascend950/src/fused_qkv_rmsnorm_rope \
        <build_dir>/binary/ascend950/bin/fused_qkv_rmsnorm_rope
+
+# 若修改了 OpDef（输入/输出签名），opbuild 生成物不会因源码变新而自动重跑，
+# 需一并清理该算子的 autogen 产物后重新构建：
+rm -f  <build_dir>/autogen/aclnn_fused_qkv_rmsnorm_rope.* \
+       <build_dir>/autogen/fused_qkv_rmsnorm_rope_proto.* \
+       <build_dir>/autogen/aic-ascend950-ops-info.ini \
+       <build_dir>/autogen/aic-ascend950-ops-info.json
+rm -rf <build_dir>/impl/dynamic/fused_qkv_rmsnorm_rope.py \
+       <build_dir>/prepare_build/fused_qkv_rmsnorm_rope
 
 # 2) 编译并安装算子包
 # 单算子编译：
@@ -585,6 +673,8 @@ python3 -m pytest -q test_fused_qkv_rmsnorm_rope.py
 | `positions` 值范围未校验 | 越界索引会读越界 | 调用方保证 `0 <= pos < maxPos` |
 | 部分 rope 路径逐行循环 | `rope_dim < 128` 时 Vector 效率低于全 rope | 主场景 rope_dim=128 走批量路径 |
 | V 不支持 bias/norm/rope | 符合当前模型语义 | 如未来需要可在 Vector 增加 V 分支 |
+| paged cache 仅支持 Norm 4D layout `[num_blocks, block_size, kv_heads, 128]` | 不支持 PA_NZ 5D cache | host 显式校验并拒绝 rank≠4；如需支持需按 layout 增加 kernel 分支 |
+| cache 原地更新通过输入/输出传同一张量实现 | 调用方需保证 alias | 封装已按此方式传递 `key_cache`/`value_cache` |
 | 仅支持 Ascend 950（A5） | 不支持 Atlas A2/A3 | 如需支持其他平台需补充对应 arch 路径并上板验证 |
 
 ## 文件清单
@@ -592,14 +682,14 @@ python3 -m pytest -q test_fused_qkv_rmsnorm_rope.py
 | 文件 | 作用 |
 | --- | --- |
 | `CMakeLists.txt` | 算子目录入口，加入 `op_host` 子目录 |
-| `op_host/fused_qkv_rmsnorm_rope_def.cpp` | OpDef：8 输入（含 2 可选）、3 输出、4 属性；注册 ascend950 |
-| `op_host/fused_qkv_rmsnorm_rope_infershape.cpp` | 输出形状 `[rows, qHeads*128]` / `[rows, kvHeads*128]`；dtype 固定 bf16 |
-| `op_host/fused_qkv_rmsnorm_rope_tiling.cpp` | dtype/形状/属性/平台校验、tiling data、workspace 大小、blockDim |
-| `op_host/fused_qkv_rmsnorm_rope_tiling.h` | `FusedQkvRmsnormRopeTilingData` 字段定义 |
+| `op_host/fused_qkv_rmsnorm_rope_def.cpp` | OpDef：11 输入（5 可选，含 slot_mapping/key_cache/value_cache）、5 输出（2 可选）、4 属性；注册 ascend950 |
+| `op_host/fused_qkv_rmsnorm_rope_infershape.cpp` | 输出形状 `[rows, qHeads*128]` / `[rows, kvHeads*128]`；cache 输出形状透传；dtype 固定 bf16 |
+| `op_host/fused_qkv_rmsnorm_rope_tiling.cpp` | dtype/形状/属性/cache/平台校验、tiling data、workspace 大小、blockDim |
+| `op_host/fused_qkv_rmsnorm_rope_tiling.h` | `FusedQkvRmsnormRopeTilingData` 字段定义（含 cache 相关字段） |
 | `op_host/fused_qkv_rmsnorm_rope_contract.h` | 输入 shape 契约与校验公共函数 |
 | `op_host/CMakeLists.txt` | A5 编译配置（`CATLASS_ARCH=3510` 与编译选项） |
 | `op_kernel/fused_qkv_rmsnorm_rope_common.h` | `kBlocks/kTileM/kTileN/kTileK/kL1Stages/kWorkspaceSlots` 与 workspace 字节数 |
-| `op_kernel/fused_qkv_rmsnorm_rope.cpp` | mixed kernel：Cube GEMM、Vector norm/rope、任务调度与跨核同步 |
+| `op_kernel/fused_qkv_rmsnorm_rope.cpp` | mixed kernel：Cube GEMM、Vector norm/rope、cache scatter、任务调度与跨核同步 |
 | `xllm_ops/build_aclnn.sh` | `ascend950` 默认算子列表登记 `fused_qkv_rmsnorm_rope` |
-| `test/python_test/test_fused_qkv_rmsnorm_rope.py` | 69 条 pytest 用例（41 功能 + 27 拒绝 + 1 空 rows） |
-| `test/python_test/RegisterOps.cpp` / `custom_ops.py` | PyTorch 侧绑定与 `fused_qkv_rmsnorm_rope_npu` 封装 |
+| `test/python_test/test_fused_qkv_rmsnorm_rope.py` | 85 条 pytest 用例（41 功能 + 4 scatter 功能 + 27 拒绝 + 12 scatter 拒绝 + 1 空 rows） |
+| `test/python_test/RegisterOps.cpp` / `custom_ops.py` | PyTorch 侧绑定与 `fused_qkv_rmsnorm_rope_npu` 封装（含可选 cache 参数） |

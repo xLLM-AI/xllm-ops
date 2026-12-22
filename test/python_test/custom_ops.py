@@ -343,10 +343,12 @@ def split_qkv_norm_rope_npu(qkv, q_gamma, k_gamma, cos, sin, num_q_heads,
 def fused_qkv_rmsnorm_rope_npu(x, weight, q_gamma, k_gamma, cos_sin_cache,
                                positions, q_bias=None, k_bias=None,
                                q_heads=32, kv_heads=8, rope_dim=128,
-                               has_bias=0):
+                               has_bias=0, slot_mapping=None, key_cache=None,
+                               value_cache=None):
     return custom_ops_lib.fused_qkv_rmsnorm_rope(
         x, weight, q_gamma, k_gamma, cos_sin_cache, positions, q_bias,
-        k_bias, q_heads, kv_heads, rope_dim, has_bias)
+        k_bias, q_heads, kv_heads, rope_dim, has_bias, slot_mapping,
+        key_cache, value_cache)
 
 
 # qkv_part_rmsnorm_rope: per-part QKV projection + post-processing.

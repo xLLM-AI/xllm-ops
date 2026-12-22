@@ -1433,29 +1433,39 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_qkv_rmsnorm_rope_impl_npu(
     int64_t q_heads,
     int64_t kv_heads,
     int64_t rope_dim,
-    int64_t has_bias) {
+    int64_t has_bias,
+    const c10::optional<at::Tensor>& slot_mapping,
+    const c10::optional<at::Tensor>& key_cache,
+    const c10::optional<at::Tensor>& value_cache) {
   constexpr int64_t kHeadDim = 128;
   TORCH_CHECK(x.dim() == 3, "x must be rank-3 [1,rows,hidden], got rank ", x.dim());
   const int64_t rows = x.size(1);
   at::Tensor q = at::empty({rows, q_heads * kHeadDim}, x.options());
   at::Tensor k = at::empty({rows, kv_heads * kHeadDim}, x.options());
   at::Tensor v = at::empty({rows, kv_heads * kHeadDim}, x.options());
-  EXEC_NPU_CMD(aclnnFusedQkvRmsnormRope,
-               x,
-               weight,
-               q_gamma,
-               k_gamma,
-               cos_sin_cache,
-               positions,
-               q_bias,
-               k_bias,
-               q_heads,
-               kv_heads,
-               rope_dim,
-               has_bias,
-               q,
-               k,
-               v);
+  if (rows != 0) {
+    EXEC_NPU_CMD(aclnnFusedQkvRmsnormRope,
+                 x,
+                 weight,
+                 q_gamma,
+                 k_gamma,
+                 cos_sin_cache,
+                 positions,
+                 q_bias,
+                 k_bias,
+                 slot_mapping,
+                 key_cache,
+                 value_cache,
+                 q_heads,
+                 kv_heads,
+                 rope_dim,
+                 has_bias,
+                 q,
+                 k,
+                 v,
+                 key_cache,
+                 value_cache);
+  }
   return std::make_tuple(q, k, v);
 }
 

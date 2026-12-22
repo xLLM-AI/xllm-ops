@@ -30,9 +30,14 @@ struct FqrrLaunchParams {
   GM_ADDR positions;
   GM_ADDR qBias;
   GM_ADDR kBias;
+  GM_ADDR slotMapping;
+  GM_ADDR keyCache;
+  GM_ADDR valueCache;
   GM_ADDR q;
   GM_ADDR k;
   GM_ADDR v;
+  GM_ADDR keyCacheOut;
+  GM_ADDR valueCacheOut;
   GM_ADDR workspace;
   int32_t rows;
   int32_t hiddenSize;
@@ -41,6 +46,10 @@ struct FqrrLaunchParams {
   int32_t ropeDim;
   int32_t hasBias;
   int32_t columns;
+  int32_t hasCache;
+  int32_t slotDtype;
+  int64_t totalSlots;
+  int32_t cacheRowElements;
 };
 
 // Tile scheduling: group column tiles into blocks of 8 so the 32 cores working
@@ -202,12 +211,21 @@ class FusedQkvCv final {
     GM_ADDR positions;
     GM_ADDR qBias;
     GM_ADDR kBias;
+    GM_ADDR slotMapping;
+    GM_ADDR keyCache;
+    GM_ADDR valueCache;
+    GM_ADDR keyCacheOut;
+    GM_ADDR valueCacheOut;
     int32_t q_heads;
     int32_t kv_heads;
     int32_t rope_dim;
     int32_t has_bias;
     int32_t projection_columns;
     int32_t hidden_size;
+    int32_t has_cache;
+    int32_t slot_dtype;
+    int64_t total_slots;
+    int32_t cache_row_elements;
   };
   template <int32_t Core = g_coreType>
   CATLASS_DEVICE void operator()(const FqrrLaunchParams& launch) {
@@ -216,8 +234,12 @@ class FusedQkvCv final {
         launch.workspace,
         launch.rows, launch.qGamma, launch.kGamma, launch.cosSinCache,
         launch.positions, launch.qBias, launch.kBias,
+        launch.slotMapping, launch.keyCache, launch.valueCache,
+        launch.keyCacheOut, launch.valueCacheOut,
         launch.qHeads, launch.kvHeads, launch.ropeDim, launch.hasBias,
         launch.columns, launch.hiddenSize,
+        launch.hasCache, launch.slotDtype, launch.totalSlots,
+        launch.cacheRowElements,
     };
     if constexpr (Core == AscendC::AIC) {
       cube(p);
@@ -378,6 +400,8 @@ class FusedQkvCv final {
     AscendC::LocalTensor<float> bias_f32;
     AscendC::LocalTensor<bfloat16_t> gamma_q_bf16;
     AscendC::LocalTensor<bfloat16_t> gamma_k_bf16;
+    AscendC::LocalTensor<int64_t> slot_i64;
+    AscendC::LocalTensor<int32_t> slot_i32;
   };
 
   struct SyncState {
@@ -414,6 +438,8 @@ class FusedQkvCv final {
         resource_.ubBuf.template GetBufferByByte<bfloat16_t>(234496);
     b.gamma_k_bf16 =
         resource_.ubBuf.template GetBufferByByte<bfloat16_t>(234752);
+    b.slot_i64 = resource_.ubBuf.template GetBufferByByte<int64_t>(235008);
+    b.slot_i32 = resource_.ubBuf.template GetBufferByByte<int32_t>(235008);
 
     AscendC::Duplicate(b.ones, 1.0f, 64);
     // Preload Q/K gamma once per kernel; the fused VF casts it in registers.
@@ -515,8 +541,12 @@ class FusedQkvCv final {
               }
               AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(parity);
               const auto& tile = parity == 0 ? b.tile : b.tile1;
-              store_head_2d(p.v, tile, row_base + lr, active,
-                            p.kv_heads * 128, v_column);
+              if (p.v != nullptr) {
+                store_head_2d(p.v, tile, row_base + lr, active,
+                              p.kv_heads * 128, v_column);
+              }
+              scatter_head_cache(p.valueCacheOut, tile, b, p, lr, active,
+                                 v_column / 128);
               AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(parity);
               sync.tile_v_pending[parity] = true;
             }
@@ -690,8 +720,31 @@ class FusedQkvCv final {
         1, static_cast<uint32_t>(valid_rows * sizeof(int64_t)), 0, 0, 0};
     AscendC::DataCopyPad(b.pos_buf, positions[row_base], pos_copy,
                          AscendC::DataCopyPadExtParams<int64_t>{false, 0, 0, 0});
+    if (p.has_cache != 0) {
+      if (p.slot_dtype == 1) {
+        AscendC::GlobalTensor<int64_t> slots;
+        slots.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(p.slotMapping));
+        AscendC::DataCopyPad(
+            b.slot_i64, slots[row_base],
+            AscendC::DataCopyExtParams{
+                1, static_cast<uint32_t>(valid_rows * sizeof(int64_t)), 0, 0, 0},
+            AscendC::DataCopyPadExtParams<int64_t>{false, 0, 0, 0});
+      } else {
+        AscendC::GlobalTensor<int32_t> slots;
+        slots.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(p.slotMapping));
+        AscendC::DataCopyPad(
+            b.slot_i32, slots[row_base],
+            AscendC::DataCopyExtParams{
+                1, static_cast<uint32_t>(valid_rows * sizeof(int32_t)), 0, 0, 0},
+            AscendC::DataCopyPadExtParams<int32_t>{false, 0, 0, 0});
+      }
+    }
     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID0);
+    if (p.has_cache != 0) {
+      AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID5);
+      AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID5);
+    }
     const int32_t rope_dim = p.rope_dim;
     const int32_t cache_stride = rope_dim * 2;
     const bool aligned = (rope_dim % 8 == 0);
@@ -816,10 +869,17 @@ class FusedQkvCv final {
       AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(parity);
       AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(parity);
       if (is_q) {
-        store_head_2d(p.q, output, row_out, active, p.q_heads * 128, column);
+        if (p.q != nullptr) {
+          store_head_2d(p.q, output, row_out, active, p.q_heads * 128,
+                        column);
+        }
       } else {
-        store_head_2d(p.k, output, row_out, active, p.kv_heads * 128,
-                      head_idx * 128);
+        if (p.k != nullptr) {
+          store_head_2d(p.k, output, row_out, active, p.kv_heads * 128,
+                        head_idx * 128);
+        }
+        scatter_head_cache(p.keyCacheOut, output, b, p, local_row, active,
+                           head_idx);
       }
       AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(parity);
       sync.out_store_pending[parity] = true;
@@ -940,13 +1000,46 @@ class FusedQkvCv final {
     AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(parity);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(parity);
     if (is_q) {
-      store_head_2d(p.q, output, row_out, active, p.q_heads * 128, column);
+      if (p.q != nullptr) {
+        store_head_2d(p.q, output, row_out, active, p.q_heads * 128, column);
+      }
     } else {
-      store_head_2d(p.k, output, row_out, active, p.kv_heads * 128,
-                    head_idx * 128);
+      if (p.k != nullptr) {
+        store_head_2d(p.k, output, row_out, active, p.kv_heads * 128,
+                      head_idx * 128);
+      }
+      scatter_head_cache(p.keyCacheOut, output, b, p, local_row, active,
+                         head_idx);
     }
     AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(parity);
     sync.out_store_pending[parity] = true;
+  }
+
+  // Scatter one [active, 128] bf16 head block into the paged cache row
+  // selected by slot_mapping. Norm layout: [num_blocks, block_size, kv_heads,
+  // 128] flattened to row stride kv_heads*128; negative/out-of-range slots
+  // are skipped like ScatterPaKvCache.
+  CATLASS_DEVICE void scatter_head_cache(
+      GM_ADDR cache_dest,
+      const AscendC::LocalTensor<bfloat16_t>& source,
+      const VectorBuffers& b, const Params& p,
+      int32_t local_row, int32_t active, int32_t head_idx) {
+    if (p.has_cache == 0 || cache_dest == nullptr) {
+      return;
+    }
+    AscendC::GlobalTensor<bfloat16_t> cache;
+    cache.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(cache_dest));
+    const int64_t head_offset = static_cast<int64_t>(head_idx) * 128;
+    for (int32_t i = 0; i < active; ++i) {
+      const int64_t slot = p.slot_dtype == 1
+          ? b.slot_i64.GetValue(local_row + i)
+          : static_cast<int64_t>(b.slot_i32.GetValue(local_row + i));
+      if (slot < 0 || slot >= p.total_slots) {
+        continue;
+      }
+      const int64_t dst = slot * p.cache_row_elements + head_offset;
+      AscendC::DataCopy(cache[dst], source[i * 128], 128);
+    }
   }
 
   // 2D output: [rows, output_hidden] flattened, each row contiguous.
@@ -982,7 +1075,10 @@ class FusedQkvCv final {
 extern "C" __global__ __aicore__ void fused_qkv_rmsnorm_rope(
     GM_ADDR x, GM_ADDR weight, GM_ADDR qGamma, GM_ADDR kGamma,
     GM_ADDR cosSinCache, GM_ADDR positions, GM_ADDR qBias, GM_ADDR kBias,
-    GM_ADDR q, GM_ADDR k, GM_ADDR v, GM_ADDR workspace, GM_ADDR tiling)
+    GM_ADDR slotMapping, GM_ADDR keyCache, GM_ADDR valueCache,
+    GM_ADDR q, GM_ADDR k, GM_ADDR v,
+    GM_ADDR keyCacheOut, GM_ADDR valueCacheOut,
+    GM_ADDR workspace, GM_ADDR tiling)
 {
     KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2);
     GET_TILING_DATA(data, tiling);
@@ -991,9 +1087,12 @@ extern "C" __global__ __aicore__ void fused_qkv_rmsnorm_rope(
     GM_ADDR userWorkspace = AscendC::GetUserWorkspace(workspace);
     FqrrLaunchParams params{
         x, weight, qGamma, kGamma, cosSinCache, positions, qBias, kBias,
-        q, k, v, userWorkspace,
+        slotMapping, keyCache, valueCache,
+        q, k, v, keyCacheOut, valueCacheOut, userWorkspace,
         data.rows, data.hiddenSize, data.qHeads, data.kvHeads,
         data.ropeDim, data.hasBias, data.columns,
+        data.hasCache, data.slotDtype, data.totalSlots,
+        data.cacheRowElements,
     };
     FusedQkvCv<kTileM, kTileN, kTileK> kernel;
     kernel(params);

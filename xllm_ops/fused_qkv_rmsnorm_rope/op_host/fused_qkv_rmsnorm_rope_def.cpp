@@ -13,38 +13,62 @@ public:
         for (auto input : {"x", "weight", "q_gamma", "k_gamma"}) {
             this->Input(input)
                 .ParamType(REQUIRED)
-                .DataType({ge::DT_BF16})
-                .Format({ge::FORMAT_ND})
-                .UnknownShapeFormat({ge::FORMAT_ND})
+                .DataType({ge::DT_BF16, ge::DT_BF16})
+                .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+                .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
                 .AutoContiguous();
         }
         this->Input("cos_sin_cache")
             .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT})
-            .Format({ge::FORMAT_ND})
-            .UnknownShapeFormat({ge::FORMAT_ND})
+            .DataType({ge::DT_FLOAT, ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
             .AutoContiguous();
         this->Input("positions")
             .ParamType(REQUIRED)
-            .DataType({ge::DT_INT64})
-            .Format({ge::FORMAT_ND})
-            .UnknownShapeFormat({ge::FORMAT_ND})
+            .DataType({ge::DT_INT64, ge::DT_INT64})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
             .AutoContiguous();
         for (auto input : {"q_bias", "k_bias"}) {
             this->Input(input)
                 .ParamType(OPTIONAL)
-                .DataType({ge::DT_BF16})
-                .Format({ge::FORMAT_ND})
-                .UnknownShapeFormat({ge::FORMAT_ND})
+                .DataType({ge::DT_BF16, ge::DT_BF16})
+                .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+                .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
                 .AutoContiguous();
         }
-        // Outputs: q [rows,q_hidden] BF16, k [rows,kv_hidden] BF16, v [rows,kv_hidden] BF16
+        // Optional paged KV cache scatter: slot_mapping [rows] INT32/INT64,
+        // key_cache/value_cache [num_blocks, block_size, kv_heads, 128] BF16.
+        this->Input("slot_mapping")
+            .ParamType(OPTIONAL)
+            .DataType({ge::DT_INT32, ge::DT_INT64})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        for (auto input : {"key_cache", "value_cache"}) {
+            this->Input(input)
+                .ParamType(OPTIONAL)
+                .DataType({ge::DT_BF16, ge::DT_BF16})
+                .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+                .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+                .AutoContiguous();
+        }
+        // Outputs: q [rows,q_hidden] BF16, k [rows,kv_hidden] BF16, v [rows,kv_hidden] BF16,
+        // optional in-place cache outputs key_cache_out/value_cache_out.
         for (auto output : {"q", "k", "v"}) {
             this->Output(output)
                 .ParamType(REQUIRED)
-                .DataType({ge::DT_BF16})
-                .Format({ge::FORMAT_ND})
-                .UnknownShapeFormat({ge::FORMAT_ND});
+                .DataType({ge::DT_BF16, ge::DT_BF16})
+                .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+                .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND});
+        }
+        for (auto output : {"key_cache_out", "value_cache_out"}) {
+            this->Output(output)
+                .ParamType(OPTIONAL)
+                .DataType({ge::DT_BF16, ge::DT_BF16})
+                .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+                .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND});
         }
         this->Attr("q_heads").AttrType(REQUIRED).Int();
         this->Attr("kv_heads").AttrType(REQUIRED).Int();
