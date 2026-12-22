@@ -308,7 +308,7 @@ cmake --build . --target op_host_aclnn -j 16
 
 ## 8. 测试
 
-`test/python_test/test_grouped_matmul_weight_nz_qwen.py`（24 个正确性 case + 3 个参数校验负例），
+`test/python_test/test_grouped_matmul_weight_nz_qwen.py`（33 个正确性 case + 3 个参数校验负例），
 CPU fp32 golden 对比，容差 `max abs err ≤ 5e-3`：
 
 | 覆盖维度 | case 示例 | 路径 |
@@ -320,7 +320,9 @@ CPU fp32 golden 对比，容差 `max abs err ≤ 5e-3`：
 | 分块边界 | expert_m_gt_baseM（单专家 > baseM，blockDimM>1）、tile_tail_2d（M/N 二维尾块） | key 1 |
 | group_list 形态 | zero_experts（首/中/尾零行专家）、count_type_zeros（count 语义 + 零行）、group_list_lt_E（G<E）、nonuniform_counts | key 1 |
 | 非 2 的幂 K | K48（key 1）、fallback_K48（key 0） | key 1 / key 0 |
-| 基线回落 | fallback_bigM、fallback_count_type（count 语义）、fallback_single_expert_bigM（blockDimM=8 对角分块）、fallback_N320_tail | key 0 |
+| 基线回落（形状边界） | fallback_bigM、fallback_M641_boundary、fallback_single_expert_M641、fallback_single_expert_bigM、fallback_large_M（M=2048） | key 0 |
+| 基线回落（参数形态） | fallback_count_type（count 语义）、fallback_zero_experts、fallback_count_type_zeros、fallback_group_list_lt_E、fallback_nonuniform | key 0 |
+| 基线回落（K/N 边界） | fallback_K16_min、fallback_K48、fallback_N16_min、fallback_N320_tail、fallback_N10240_limit | key 0 |
 | 参数校验负例 | reject_N_over_limit（N>10240）、reject_group_list_longer_than_E（G>E）、reject_weight_k_mismatch | aclnn 拒绝 |
 
 > `fallback_single_expert_bigM` 覆盖基线 `MNBlockIdxCompute` 的 `blockDimM > 5` 对角分块路径。

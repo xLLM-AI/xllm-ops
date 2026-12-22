@@ -105,8 +105,18 @@ CASES = [
     ("fallback_count_type", spread_counts(8, 1024, 8), 512, 256, 1, 8),
     # single expert with 1024 rows: blockDimM = 8 > 5, baseline diagonal tiling
     ("fallback_single_expert_bigM", [1024], 512, 256, 0, 4),
+    # single expert exactly one row over the key 1 boundary
+    ("fallback_single_expert_M641", [641], 512, 256, 0, 4),
     ("fallback_N320_tail", spread_counts(8, 1024, 8), 512, 320, 0, 8),
     ("fallback_K48", spread_counts(8, 1024, 8), 48, 256, 0, 8),
+    ("fallback_K16_min", spread_counts(4, 700, 8), 16, 256, 0, 8),
+    ("fallback_N16_min", spread_counts(4, 700, 8), 256, 16, 0, 8),
+    ("fallback_N10240_limit", spread_counts(2, 700, 2), 16, 10240, 0, 2),
+    ("fallback_zero_experts", [0, 200, 0, 0, 500, 0], 512, 256, 0, 8),
+    ("fallback_count_type_zeros", [0, 100, 0, 600, 0], 512, 256, 1, 8),
+    ("fallback_group_list_lt_E", [300, 0, 400], 512, 256, 0, E_EXPERTS),
+    ("fallback_nonuniform", [1, 3, 700, 5], 512, 256, 0, 8),
+    ("fallback_large_M", spread_counts(32, 2048, 32), 512, 1024, 0, 32),
 ]
 
 

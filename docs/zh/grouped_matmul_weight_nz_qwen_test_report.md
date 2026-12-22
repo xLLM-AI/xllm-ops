@@ -4,7 +4,7 @@
 |---|---|
 | 算子 | `GroupedMatmulWeightNzQwen`（`xllm_ops/grouped_matmul_weight_nz_qwen/`） |
 | 测试文件 | `test/python_test/test_grouped_matmul_weight_nz_qwen.py` |
-| 代码提交 | `983a6f6`（test: expand GroupedMatmulWeightNzQwen coverage to edge shapes and fallback paths） |
+| 代码提交 | PR #147 分支 `feat/grouped-matmul-weight-nz-qwen`（`983a6f6` 起，含 key 0 补测） |
 | 测试日期 | 2026-12-22 |
 | 验证环境 | dev-server-100（`11.87.191.100`），容器 `wjh_ri_perf_922` |
 | 硬件 / CANN | Ascend910_93（A3），CANN 9.2.2 |
@@ -30,16 +30,25 @@ timeout -k 5 60s python3 -m pytest -q test_grouped_matmul_weight_nz_qwen.py -v
 
 ## 3. 结果汇总
 
+全量 36 条用例（33 条正确性 + 3 条参数校验负例）分两批执行：
+
 ```text
-collected 27 items
-test_grouped_matmul_weight_nz_qwen.py ...........................        [100%]
-======================= 27 passed, 15 warnings in 43.06s =======================
-EXIT=0
+# key 0 基线回落（-k "fallback"）
+collected 36 items / 21 deselected / 15 selected
+test_grouped_matmul_weight_nz_qwen.py ...............                    [100%]
+=============== 15 passed, 21 deselected, 15 warnings in 27.86s ================
+EXIT_KEY0=0
+
+# key 1 专用 kernel + 参数校验负例（-k "not fallback"）
+collected 36 items / 15 deselected / 21 selected
+test_grouped_matmul_weight_nz_qwen.py .....................              [100%]
+=============== 21 passed, 15 deselected, 15 warnings in 22.68s ================
+EXIT_KEY1=0
 ```
 
-- 总计 27 条用例：**27 passed / 0 failed**，耗时 43.06s；
-- 其中 24 条正确性用例（CPU fp32 golden 对比，容差 `max abs err ≤ 5e-3`），3 条参数校验负例；
-- 代表性用例 `K2048_N1024`（key 1）与 `fallback_single_expert_bigM`（key 0，`blockDimM=8 > 5` 对角分块路径）单独运行也通过（2 passed，12.89s）。
+- 总计 36 条用例：**36 passed / 0 failed**，两批退出码均为 0；
+- 其中 33 条正确性用例（CPU fp32 golden 对比，容差 `max abs err ≤ 5e-3`），3 条参数校验负例；
+- key 0 基线回落 15 条、key 1 专用 kernel 18 条、参数校验负例 3 条。
 
 ## 4. 用例覆盖明细
 
@@ -52,7 +61,9 @@ EXIT=0
 | 分块边界 | expert_m_gt_baseM、tile_tail_2d | key 1 | 通过 |
 | group_list 形态 | zero_experts、count_type_zeros、group_list_lt_E、nonuniform_counts | key 1 | 通过 |
 | 非 2 的幂 K | K48 | key 1 | 通过 |
-| 基线回落 | fallback_bigM、fallback_M641_boundary、fallback_count_type、fallback_single_expert_bigM、fallback_N320_tail、fallback_K48 | key 0 | 通过 |
+| 基线回落（形状边界） | fallback_bigM、fallback_M641_boundary、fallback_single_expert_M641、fallback_single_expert_bigM、fallback_large_M（M=2048） | key 0 | 通过 |
+| 基线回落（参数形态） | fallback_count_type、fallback_zero_experts、fallback_count_type_zeros、fallback_group_list_lt_E、fallback_nonuniform | key 0 | 通过 |
+| 基线回落（K/N 边界） | fallback_K16_min、fallback_K48、fallback_N16_min、fallback_N320_tail、fallback_N10240_limit | key 0 | 通过 |
 | 参数校验负例 | reject_N_over_limit、reject_group_list_longer_than_E、reject_weight_k_mismatch | aclnn 拒绝 | 通过 |
 
 > 注：`fallback_single_expert_bigM` 覆盖基线 `MNBlockIdxCompute` 的 `blockDimM > 5` 对角分块路径，本次已在真实 NPU 上验证通过。
