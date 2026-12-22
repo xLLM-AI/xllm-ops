@@ -308,15 +308,22 @@ cmake --build . --target op_host_aclnn -j 16
 
 ## 8. 测试
 
-`test/python_test/test_grouped_matmul_weight_nz_qwen.py`（5 个 pytest case）：
+`test/python_test/test_grouped_matmul_weight_nz_qwen.py`（24 个正确性 case + 3 个参数校验负例），
+CPU fp32 golden 对比，容差 `max abs err ≤ 5e-3`：
 
-| case | K | N | active | M | group_list_type | 路径 |
-|---|---|---|---|---|---|---|
-| K2048_N1024 | 2048 | 1024 | 16 | 128 | 0 | key 1 |
-| K512_N2048 | 512 | 2048 | 16 | 128 | 0 | key 1 |
-| N144 | 2048 | 144 | 16 | 128 | 0 | key 1（N 非 128 对齐） |
-| count_type | 2048 | 1024 | 16 | 128 | 1 | key 1（count 语义） |
-| fallback_bigM | 2048 | 1024 | 32 | 1024 | 0 | key 0 |
+| 覆盖维度 | case 示例 | 路径 |
+|---|---|---|
+| 基本形状 | K2048_N1024、K512_N2048、N144、count_type | key 1 |
+| 最小/极端形状 | min_K16_N16_M16（K=N=16）、single_token_M1（M=1）、m_tail_129（M 尾块） | key 1 |
+| M 分发边界 | M640_boundary（M=640 → key 1）、fallback_M641_boundary（M=641 → key 0） | key 1 / key 0 |
+| N 对齐与列宽选择 | N192_tail、N320_tail、N10240_limit（N 上限） | key 1 |
+| 分块边界 | expert_m_gt_baseM（单专家 > baseM，blockDimM>1）、tile_tail_2d（M/N 二维尾块） | key 1 |
+| group_list 形态 | zero_experts（首/中/尾零行专家）、count_type_zeros（count 语义 + 零行）、group_list_lt_E（G<E）、nonuniform_counts | key 1 |
+| 非 2 的幂 K | K48（key 1）、fallback_K48（key 0） | key 1 / key 0 |
+| 基线回落 | fallback_bigM、fallback_count_type（count 语义）、fallback_single_expert_bigM（blockDimM=8 对角分块）、fallback_N320_tail | key 0 |
+| 参数校验负例 | reject_N_over_limit（N>10240）、reject_group_list_longer_than_E（G>E）、reject_weight_k_mismatch | aclnn 拒绝 |
+
+> `fallback_single_expert_bigM` 覆盖基线 `MNBlockIdxCompute` 的 `blockDimM > 5` 对角分块路径。
 
 基准脚本 `bench_gmm_wnz_qwen.py` 覆盖 8 个正确性 case 与 31 个性能 case；
 每个 case 用独立子进程运行（同进程累积多个 NPU graph 会触发 aicore exception）。
