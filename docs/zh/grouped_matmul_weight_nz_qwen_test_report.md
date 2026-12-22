@@ -1,0 +1,58 @@
+# GroupedMatmulWeightNzQwen 测试报告
+
+| 项 | 内容 |
+|---|---|
+| 算子 | `GroupedMatmulWeightNzQwen`（`xllm_ops/grouped_matmul_weight_nz_qwen/`） |
+| 测试文件 | `test/python_test/test_grouped_matmul_weight_nz_qwen.py` |
+| 代码提交 | `983a6f6`（test: expand GroupedMatmulWeightNzQwen coverage to edge shapes and fallback paths） |
+| 测试日期 | 2026-12-22 |
+| 验证环境 | dev-server-100（`11.87.191.100`），容器 `wjh_ri_perf_922` |
+| 硬件 / CANN | Ascend910_93（A3），CANN 9.2.2 |
+| 软件栈 | Python 3.12.16，torch 2.12.0，torch_npu 2.12.0，pytest 9.2.0 |
+
+## 1. 环境与构建确认
+
+- 容器内仓库 `/root/laser_test/xllm-ops` 的算子源码与待提交版本逐文件 md5 一致；
+- 通过 `xllm_ops/build_aclnn.sh` 编译安装算子，vendor `custom_xllm_math` 安装成功；
+- `GroupedMatmulWeightNzQwen_*.json` 的 `kernelList` 含两条内核，`nm` 可见两个内核符号：
+  `GroupedMatmulWeightNzQwen_*_0`（key 0 基线回落）与 `GroupedMatmulWeightNzQwen_*_1`（key 1 专用 kernel）；
+- `test/python_test/custom_ops_lib` 重新编译安装，`custom_ops.grouped_matmul_weight_nz_qwen_npu` 可正常导入。
+
+## 2. 执行命令
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /usr/local/Ascend/cann-9.2.2/opp/vendors/custom_xllm_math/bin/set_env.bash
+cd /root/laser_test/xllm-ops/test/python_test
+export PYTHONPATH=$PWD:$PYTHONPATH
+timeout -k 5 60s python3 -m pytest -q test_grouped_matmul_weight_nz_qwen.py -v
+```
+
+## 3. 结果汇总
+
+```text
+collected 27 items
+test_grouped_matmul_weight_nz_qwen.py ...........................        [100%]
+======================= 27 passed, 15 warnings in 43.06s =======================
+EXIT=0
+```
+
+- 总计 27 条用例：**27 passed / 0 failed**，耗时 43.06s；
+- 其中 24 条正确性用例（CPU fp32 golden 对比，容差 `max abs err ≤ 5e-3`），3 条参数校验负例；
+- 代表性用例 `K2048_N1024`（key 1）与 `fallback_single_expert_bigM`（key 0，`blockDimM=8 > 5` 对角分块路径）单独运行也通过（2 passed，12.89s）。
+
+## 4. 用例覆盖明细
+
+| 分类 | 用例 | 覆盖路径 | 结果 |
+|---|---|---|---|
+| 基本形状 | K2048_N1024、K512_N2048、N144、count_type | key 1 | 通过 |
+| 最小 / 极端形状 | min_K16_N16_M16、single_token_M1、m_tail_129 | key 1 | 通过 |
+| M 分发边界 | M640_boundary（M=640 → key 1） | key 1 | 通过 |
+| N 对齐与列宽 | N192_tail、N320_tail、N10240_limit | key 1 | 通过 |
+| 分块边界 | expert_m_gt_baseM、tile_tail_2d | key 1 | 通过 |
+| group_list 形态 | zero_experts、count_type_zeros、group_list_lt_E、nonuniform_counts | key 1 | 通过 |
+| 非 2 的幂 K | K48 | key 1 | 通过 |
+| 基线回落 | fallback_bigM、fallback_M641_boundary、fallback_count_type、fallback_single_expert_bigM、fallback_N320_tail、fallback_K48 | key 0 | 通过 |
+| 参数校验负例 | reject_N_over_limit、reject_group_list_longer_than_E、reject_weight_k_mismatch | aclnn 拒绝 | 通过 |
+
+> 注：`fallback_single_expert_bigM` 覆盖基线 `MNBlockIdxCompute` 的 `blockDimM > 5` 对角分块路径，本次已在真实 NPU 上验证通过。
