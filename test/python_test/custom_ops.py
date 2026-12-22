@@ -335,6 +335,20 @@ def split_qkv_norm_rope_npu(qkv, q_gamma, k_gamma, cos, sin, num_q_heads,
         gqa_expand, layout_bnsd, kv_interleaved, rope_dim)
 
 
+# fused_qkv_rmsnorm_rope: fused QKV projection + QK-RMSNorm + RoPE.
+#   x:[1,rows,hidden], weight:[(q_heads+2*kv_heads)*128,hidden],
+#   q_gamma/k_gamma:[128], cos_sin_cache:[max_pos,2*rope_dim] fp32,
+#   positions:[rows] int64, optional q_bias:[q_heads*128], k_bias:[kv_heads*128].
+#   Returns (q, k, v) flattened [rows, q_heads*128] / [rows, kv_heads*128].
+def fused_qkv_rmsnorm_rope_npu(x, weight, q_gamma, k_gamma, cos_sin_cache,
+                               positions, q_bias=None, k_bias=None,
+                               q_heads=32, kv_heads=8, rope_dim=128,
+                               has_bias=0):
+    return custom_ops_lib.fused_qkv_rmsnorm_rope(
+        x, weight, q_gamma, k_gamma, cos_sin_cache, positions, q_bias,
+        k_bias, q_heads, kv_heads, rope_dim, has_bias)
+
+
 # qkv_part_rmsnorm_rope: per-part QKV projection + post-processing.
 # x [1,rows,6144] bf16, weight [nCols,6144] bf16, gamma [128] bf16,
 # rope [rows,128] fp32 (0:64=cos, 64:128=sin), part 0=Q 1=K 2=V 3=gate.
