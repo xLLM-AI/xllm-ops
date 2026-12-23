@@ -844,6 +844,47 @@ def dispatch_gmm_combine_decode_npu(x, expert_ids, gmm1_permuted_weight,
         shared_expert_num, shared_expert_rank_num, quant_mode, global_bs)
 
 
+# ==================== mc2 all-to-all + matmul operators (Ascend 910_93) ====================
+# These operators talk over the HCCL window of `group` (the HCCL comm name string), so the process group must
+# have run one collective before the first call. The xllm-ops implementations select the window direct-write
+# communicator with XLLM_A2AMM_WINCOMM=1.
+
+# alltoall_gate_matmul: y = (alltoall(x1) * gate) @ x2.
+#   x1 [rankSize * rows, headsPerRank * headDim], x2 [headsPerRank * headDim * rankSize, N],
+#   gate [rows, rankSize * headsPerRank]. out is written in place.
+def alltoall_gate_matmul_npu(x1, x2, gate, group, transpose_x2, heads_per_rank, head_dim, out):
+    return custom_ops_lib.alltoall_gate_matmul(
+        x1, x2, gate, group, transpose_x2, heads_per_rank, head_dim, out)
+
+
+# alltoall_gate_matmul_rmsnorm_gate_add: the operator above followed by the post-attention normalisation,
+#   h = residual + rmsnorm(y) * gate_table[ids], ffn_in = rmsnorm(h) * (1 + scale[ids]) + shift[ids].
+#   y, h, ffn_in are written in place.
+def alltoall_gate_matmul_rmsnorm_gate_add_npu(x1, x2, gate, residual, norm_weight, gate_table, next_weight,
+                                              scale, shift, ids, group, transpose_x2, heads_per_rank, head_dim,
+                                              epsilon, y, h, ffn_in):
+    return custom_ops_lib.alltoall_gate_matmul_rmsnorm_gate_add(
+        x1, x2, gate, residual, norm_weight, gate_table, next_weight, scale, shift, ids,
+        group, transpose_x2, heads_per_rank, head_dim, epsilon, y, h, ffn_in)
+
+
+# qkv_projection_rmsnorm_rope_gate: the unfused projection. The head counts are decoded from the weight shape.
+#   x [1, rows, hidden], weight [(qHeads + 2 * kvHeads) * headDim + qHeads, hidden]; q, k, v [rows, heads, headDim]
+#   and gate [1, rows, qHeads] are written in place.
+def qkv_projection_rmsnorm_rope_gate_npu(x, weight, q_gamma, k_gamma, rope, k_shift, q, k, v, gate):
+    return custom_ops_lib.qkv_projection_rmsnorm_rope_gate(
+        x, weight, q_gamma, k_gamma, rope, k_shift, q, k, v, gate)
+
+
+# qkv_projection_rmsnorm_rope_gate_alltoall: the operator above fused with the Ulysses head all-to-all.
+#   q, k, v come out in the resharded layout [rows * rankSize, heads / rankSize, headDim], gate unchanged.
+#   call_tag must differ from call to call.
+def qkv_projection_rmsnorm_rope_gate_alltoall_npu(x, weight, q_gamma, k_gamma, rope, group, world_size, k_shift,
+                                                  call_tag, q, k, v, gate):
+    return custom_ops_lib.qkv_projection_rmsnorm_rope_gate_alltoall(
+        x, weight, q_gamma, k_gamma, rope, group, world_size, k_shift, call_tag, q, k, v, gate)
+
+
 # ==================== standalone metadata ops ====================
 
 # sparse_attn_sharedkv_metadata: AICPU metadata op for sparse_attn_sharedkv.
