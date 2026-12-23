@@ -23,7 +23,7 @@ SPDX-License-Identifier: Apache-2.0 -->
 `FusedQkvRmsnormRopePaKvCache` 把 QKV 投影、QK-RMSNorm、RoPE 与 paged KV cache 写入融合成一个 mixed kernel：
 
 ```text
-1. QKV Projection : x[1,rows,hidden] @ weight^T -> [rows,(qHeads+2*kvHeads)*128] bf16
+1. QKV Projection : x[batch,seq,hidden] @ weight^T -> [batch*seq,(qHeads+2*kvHeads)*128] bf16
 2. Q/K Bias       : 可选 q_bias / k_bias，在 fp32 上累加
 3. QK-RMSNorm     : q、k 按 head 做 RMSNorm（q_gamma / k_gamma 独立，eps=1e-6）
 4. RoPE           : q、k 做 NeoX 半分化旋转（cos/sin 由 positions 从 cache 直接 gather）
@@ -61,7 +61,9 @@ weight rows = [ Q_0 ... Q_(qHeads-1) | K_0 V_0 | K_1 V_1 | ... | K_(kvHeads-1) V
 ## 符号与形状
 
 ```text
-rows      = x.dim(1)，要求 > 0（rows=0 由 aclnn 封装短路返回空输出）
+batch     = x.dim(0)，要求 > 0
+seq       = x.dim(1)，要求 > 0
+rows      = batch * seq，要求 > 0 且 <= INT32_MAX（rows=0 由 aclnn 封装短路返回空输出）
 hidden    = x.dim(2) = weight.dim(1)，要求 > 0
 headDim   = 128（固定）
 qHeads    = Q 头数，要求 > 0
@@ -72,27 +74,27 @@ maxPos    = cosSinCache.dim(0)，要求 > 0
 cacheStride = cosSinCache.dim(1)，要求 == ropeDim * 2
 cosSinCache 每行布局：[cos(half), sin(half), 未使用区(ropeDim)]
             half = ropeDim / 2；kernel 只读每行前 ropeDim 个 float
-positions = [rows] int64，值必须在 [0, maxPos) 内
+positions = [rows] 或 [batch, seq] int64，按行展平后与 x 的 batch*seq 行一一对应，值必须在 [0, maxPos) 内
 hasBias   = 0/1；为 1 时 q_bias 与 k_bias 必须同时提供且形状精确匹配
 numBlocks = key_cache.dim(0) = value_cache.dim(0)，要求 > 0
 blockSize = key_cache.dim(1) = value_cache.dim(1)，要求 > 0
 totalSlots = numBlocks * blockSize（不允许 int64 溢出）
-slotMapping = [rows] int32 或 int64；slot < 0 或 slot >= totalSlots 的行跳过不写
+slotMapping = [rows] 或 [batch, seq] int32 或 int64，按行展平后与 x 对应；slot < 0 或 slot >= totalSlots 的行跳过不写
 ```
 
 张量形状与 dtype：
 
 | 张量 | 形状 | dtype | 说明 |
 | --- | --- | --- | --- |
-| `x` | `[1, rows, hidden]` | bf16 | batch 固定为 1 |
+| `x` | `[batch, seq, hidden]` | bf16 | `batch>=1`、`seq>=1`，内部按 `batch*seq` 展平 |
 | `weight` | `[columns, hidden]` | bf16 | Q 头后接 `(K_i, V_i)` 交错列布局 |
 | `q_gamma` | `[128]` | bf16 | Q RMSNorm gamma |
 | `k_gamma` | `[128]` | bf16 | K RMSNorm gamma |
 | `cos_sin_cache` | `[max_pos, 2*rope_dim]` | fp32 | 每行前 `rope_dim` 个有效 |
-| `positions` | `[rows]` | int64 | 位置索引 |
+| `positions` | `[rows]` 或 `[batch, seq]` | int64 | 位置索引，展平后与 `x` 行对应 |
 | `q_bias`（可选） | `[q_heads*128]` | bf16 | `has_bias=1` 时必填 |
 | `k_bias`（可选） | `[kv_heads*128]` | bf16 | `has_bias=1` 时必填 |
-| `slot_mapping`（可选） | `[rows]` | int32 / int64 | 与两个 cache 同时提供或同时省略 |
+| `slot_mapping`（可选） | `[rows]` 或 `[batch, seq]` | int32 / int64 | 展平后与 `x` 行对应；与两个 cache 同时提供或同时省略 |
 | `key_cache`（可选） | `[num_blocks, block_size, kv_heads, 128]` | bf16 | Norm 4D layout |
 | `value_cache`（可选） | `[num_blocks, block_size, kv_heads, 128]` | bf16 | Norm 4D layout |
 | `q` | `[rows, q_heads*128]` | bf16 | 2D 展平输出 |
@@ -107,8 +109,8 @@ slotMapping = [rows] int32 或 int64；slot < 0 或 slot >= totalSlots 的行跳
 | --- | --- | --- |
 | 输入 dtype | `x`/`weight`/`q_gamma`/`k_gamma` 必须 bf16；`cos_sin_cache` 必须 fp32；`positions` 必须 int64；`has_bias=1` 时 `q_bias`/`k_bias` 必须 bf16 | `GRAPH_FAILED`（tiling 内 `CheckDtype` 显式校验并打印期望/实际 dtype） |
 | 输出 dtype | `q`/`k`/`v` 必须 bf16 | `GRAPH_FAILED`（tiling 内 `CheckDtype` 显式校验） |
-| `x` rank / batch | rank=3，`x.dim(0) == 1` | `GRAPH_FAILED` |
-| `rows` | `> 0` 且 `<= INT32_MAX` | `GRAPH_FAILED`（rows=0 由 aclnn 封装短路） |
+| `x` rank / batch | rank=3，`batch > 0`、`seq > 0`，`batch*seq <= INT32_MAX` | `GRAPH_FAILED` |
+| `rows` | `batch * seq > 0` 且 `<= INT32_MAX` | `GRAPH_FAILED`（rows=0 由 aclnn 封装短路） |
 | `hidden` | `> 0` 且 `<= INT32_MAX`，`x.dim(2) == weight.dim(1)` | `GRAPH_FAILED` |
 | `weight` | rank=2，`weight.dim(0) > 0` 且 `<= INT32_MAX`，`weight.dim(0) == (qHeads+2*kvHeads)*128` | `GRAPH_FAILED` |
 | `q_heads` / `kv_heads` | 均 `> 0` 且 `<= INT32_MAX/128` | `GRAPH_FAILED` |
@@ -116,10 +118,10 @@ slotMapping = [rows] int32 或 int64；slot < 0 或 slot >= totalSlots 的行跳
 | `has_bias` | `0` 或 `1` | `GRAPH_FAILED` |
 | `q_gamma` / `k_gamma` | rank=1，形状 `[128]` | `GRAPH_FAILED` |
 | `cos_sin_cache` | rank=2，`maxPos > 0`，`stride == ropeDim*2` | `GRAPH_FAILED` |
-| `positions` | rank=1，形状 `[rows]` | `GRAPH_FAILED` |
+| `positions` | rank=1 形状 `[rows]`，或 rank=2 形状 `[batch, seq]` | `GRAPH_FAILED` |
 | `q_bias` / `k_bias` | `has_bias=1` 时 rank=1，形状分别为 `[qHeads*128]`、`[kvHeads*128]` | `GRAPH_FAILED` |
 | cache 可选输入 | `slot_mapping`/`key_cache`/`value_cache` 必须同时提供或同时省略 | `GRAPH_FAILED` |
-| `slot_mapping` | rank=1、长度 `rows`、dtype 为 int32 或 int64 | `GRAPH_FAILED` |
+| `slot_mapping` | rank=1 长度 `rows`，或 rank=2 形状 `[batch, seq]`，dtype 为 int32 或 int64 | `GRAPH_FAILED` |
 | `key_cache` / `value_cache` | 均 bf16、rank=4、形状 `[num_blocks, block_size, kv_heads, 128]`，`num_blocks/block_size > 0` 且两者一致 | `GRAPH_FAILED`（显式拒绝 rank 3/5 等非 Norm 4D layout） |
 | `key_cache_out` / `value_cache_out` | 与对应 cache 输入同时存在、dtype bf16、形状一致 | `GRAPH_FAILED` |
 | `totalSlots` | `num_blocks * block_size > 0` 且不溢出 int64；`kv_heads*128` 可放入 int32 | `GRAPH_FAILED` |
@@ -238,7 +240,7 @@ for r in [0, rows):
 
 ### 权重与输出
 
-- `x`：`[1, rows, hidden]` 行主序，行步长 `hidden`；
+- `x`：`[batch, seq, hidden]` 行主序（与 `[rows, hidden]` 展平等价），行步长 `hidden`；
 - `weight`：`[columns, hidden]` 行主序，每 128 行对应一个 head；
   Cube 计算 `x @ weight^T` 时把 `weight` 视为 `ColumnMajor(hidden, columns)`；
 - 输出 `q/k/v`：2D 展平行主序，行步长分别为 `qHeads*128`、`kvHeads*128`、`kvHeads*128`；
@@ -599,7 +601,7 @@ Vector 后处理已基本隐藏在 GEMM 流水内，kernel 时长与独立 `MatM
 
 ## 测试
 
-`test/python_test/test_fused_qkv_rmsnorm_rope_pa_kv_cache.py`，共 85 条用例：
+`test/python_test/test_fused_qkv_rmsnorm_rope_pa_kv_cache.py`，共 95 条用例：
 
 - **功能用例 41 条**：
   - Qwen 8B 主 shape 行数扫描：rows = 1/16/63/64/65/127/128/129/255/256/257/300/513/1000/9008；
@@ -610,23 +612,30 @@ Vector 后处理已基本隐藏在 GEMM 流水内，kernel 时长与独立 `MatM
   - hidden 变体：300/384/512/1024/2048/4096。
   - 参考实现用 torch 逐元素复算（投影先舍入 bf16，再做 fp32 bias/RMSNorm/RoPE），
     q/k/v 判据 `atol=2e-2, rtol=2e-2`。
+- **多 batch 功能用例 6 条**：`x` 为 `[batch, seq, hidden]`（batch = 2/3/4/5，
+  seq = 1/17/64/65/128/300），覆盖 flat `[rows]` 与 2D `[batch, seq]` 两种 positions 形状、
+  bias / partial rope / 多 head / hidden 变体，校验输出为 `[batch*seq, ...]` 2D 展平且数值一致。
 - **ScatterPaKvCache 功能用例 4 条**：
   - `scatter_i32_r16`（int32 slot，decode 行数）、`scatter_i64_r128`（int64 slot）、
     `scatter_i32_r300`（多 batch / 跨 block）、`scatter_rope64_bias_r64`（partial rope + bias）；
   - slot_mapping 同时包含合法唯一 slot、`-1`、`totalSlots`、`totalSlots+7`，校验非法 slot
     被跳过、cache 其余区域保持原值；同时校验 q/k/v 输出与 cache 更新值。
-- **host 拒绝用例 27 条**：非法 rope_dim（0/16/48/80/100/63/129）、cache stride
+- **多 batch ScatterPaKvCache 功能用例 2 条**：`x` 为 `[2,64,hidden]`（2D positions/slot）和
+  `[3,33,hidden]`（flat positions/slot、int64 slot、partial rope + bias），同时校验输出与 cache。
+- **host 拒绝用例 28 条**：非法 rope_dim（0/16/48/80/100/63/129）、cache stride
   不匹配、columns 不匹配、has_bias=1 但 bias 缺失或形状错误、positions 长度不匹配、
-  x hidden 不匹配、x batch=2、x rank=2、x dtype=fp32、weight dtype=fp16、
+  positions 2D 形状不匹配、positions rank=3、x hidden 不匹配、x rank=2、
+  x dtype=fp32、weight dtype=fp16、
   q_gamma dtype=fp32、k_gamma dtype=fp16、cache dtype=bf16、positions dtype=int32、
   q_bias dtype=fp32、k_bias dtype=fp16、q_heads/kv_heads=0。
-- **ScatterPaKvCache 拒绝用例 12 条**：只传部分 cache 输入（slot_mapping 缺失、
-  value_cache 缺失）、slot rank=2、slot 长度不匹配、slot dtype=fp32、cache rank=3、
+- **ScatterPaKvCache 拒绝用例 13 条**：只传部分 cache 输入（slot_mapping 缺失、
+  value_cache 缺失）、slot rank=3、slot 2D 形状与 `[batch, seq]` 不匹配、slot 长度不匹配、
+  slot dtype=fp32、cache rank=3、
   cache rank=5（PA_NZ layout 显式拒绝）、cache kv_heads 不匹配、cache head_dim 不匹配、
   cache dtype=fp16、key/value cache block 数不一致、key/value cache block_size 不一致。
 - **空 rows 用例 1 条**：rows=0 返回空输出。
 
-上板验证结果：Python UT **85 passed**；另用 C++ 直调 harness 运行 123 组用例，
+上板验证结果：Python UT **95 passed**；另用 C++ 直调 harness 运行 123 组用例，
 结果 `pass=123 fail=0`。
 
 端到端编译与验证（Ascend 950）：
@@ -667,7 +676,7 @@ python3 -m pytest -q test_fused_qkv_rmsnorm_rope_pa_kv_cache.py
 | --- | --- | --- |
 | `headDim` 固定 128 | 不支持其他 head 维度 | 如需泛化需同步修改 gamma/bias/输出布局与 Vector 模板 |
 | dtype 仅 bf16 | 不支持 fp16/fp32 输入输出 | 可按需增加 dtype 模板实例 |
-| `x` batch 固定为 1 | 仅支持 `[1, rows, hidden]` | 多 batch 可由调用方 flatten 到 rows |
+| 输出固定为 2D 展平 | 多 batch 输出为 `[batch*seq, ...]`，调用方需 reshape 为 `[batch, seq, ...]` | 保持与 `batch=1` 的既有调用兼容 |
 | `ropeDim` 仅支持 32 的倍数 | 不支持任意部分 rope 维度 | host 已显式校验并打印期望/实际值 |
 | `cos_sin_cache` 行布局为 `[cos, sin, padding]`，stride=2*ropeDim | 调用方必须按该布局准备 cache | 与上游 precompute 布局保持一致即可 |
 | `positions` 值范围未校验 | 越界索引会读越界 | 调用方保证 `0 <= pos < maxPos` |
@@ -683,7 +692,7 @@ python3 -m pytest -q test_fused_qkv_rmsnorm_rope_pa_kv_cache.py
 | --- | --- |
 | `CMakeLists.txt` | 算子目录入口，加入 `op_host` 子目录 |
 | `op_host/fused_qkv_rmsnorm_rope_pa_kv_cache_def.cpp` | OpDef：11 输入（5 可选，含 slot_mapping/key_cache/value_cache）、5 输出（2 可选）、4 属性；注册 ascend950 |
-| `op_host/fused_qkv_rmsnorm_rope_pa_kv_cache_infershape.cpp` | 输出形状 `[rows, qHeads*128]` / `[rows, kvHeads*128]`；cache 输出形状透传；dtype 固定 bf16 |
+| `op_host/fused_qkv_rmsnorm_rope_pa_kv_cache_infershape.cpp` | 输出形状 `[batch*seq, qHeads*128]` / `[batch*seq, kvHeads*128]`；cache 输出形状透传；dtype 固定 bf16 |
 | `op_host/fused_qkv_rmsnorm_rope_pa_kv_cache_tiling.cpp` | dtype/形状/属性/cache/平台校验、tiling data、workspace 大小、blockDim |
 | `op_host/fused_qkv_rmsnorm_rope_pa_kv_cache_tiling.h` | `FusedQkvRmsnormRopePaKvCacheTilingData` 字段定义（含 cache 相关字段） |
 | `op_host/fused_qkv_rmsnorm_rope_pa_kv_cache_contract.h` | 输入 shape 契约与校验公共函数 |
@@ -691,5 +700,5 @@ python3 -m pytest -q test_fused_qkv_rmsnorm_rope_pa_kv_cache.py
 | `op_kernel/fused_qkv_rmsnorm_rope_pa_kv_cache_common.h` | `kBlocks/kTileM/kTileN/kTileK/kL1Stages/kWorkspaceSlots` 与 workspace 字节数 |
 | `op_kernel/fused_qkv_rmsnorm_rope_pa_kv_cache.cpp` | mixed kernel：Cube GEMM、Vector norm/rope、cache scatter、任务调度与跨核同步 |
 | `xllm_ops/build_aclnn.sh` | `ascend950` 默认算子列表登记 `fused_qkv_rmsnorm_rope_pa_kv_cache` |
-| `test/python_test/test_fused_qkv_rmsnorm_rope_pa_kv_cache.py` | 85 条 pytest 用例（41 功能 + 4 scatter 功能 + 27 拒绝 + 12 scatter 拒绝 + 1 空 rows） |
+| `test/python_test/test_fused_qkv_rmsnorm_rope_pa_kv_cache.py` | 95 条 pytest 用例（41 功能 + 6 多 batch 功能 + 4 scatter 功能 + 2 多 batch scatter 功能 + 28 拒绝 + 13 scatter 拒绝 + 1 空 rows） |
 | `test/python_test/RegisterOps.cpp` / `custom_ops.py` | PyTorch 侧绑定与 `fused_qkv_rmsnorm_rope_pa_kv_cache_npu` 封装（含可选 cache 参数） |

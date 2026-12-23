@@ -336,10 +336,11 @@ def split_qkv_norm_rope_npu(qkv, q_gamma, k_gamma, cos, sin, num_q_heads,
 
 
 # fused_qkv_rmsnorm_rope_pa_kv_cache: fused QKV projection + QK-RMSNorm + RoPE.
-#   x:[1,rows,hidden], weight:[(q_heads+2*kv_heads)*128,hidden],
+#   x:[batch,seq,hidden], weight:[(q_heads+2*kv_heads)*128,hidden],
 #   q_gamma/k_gamma:[128], cos_sin_cache:[max_pos,2*rope_dim] fp32,
-#   positions:[rows] int64, optional q_bias:[q_heads*128], k_bias:[kv_heads*128].
-#   Returns (q, k, v) flattened [rows, q_heads*128] / [rows, kv_heads*128].
+#   positions:[batch*seq] or [batch,seq] int64,
+#   optional q_bias:[q_heads*128], k_bias:[kv_heads*128].
+#   Returns (q, k, v) flattened [batch*seq, q_heads*128] / [batch*seq, kv_heads*128].
 def fused_qkv_rmsnorm_rope_pa_kv_cache_npu(
         x, weight, q_gamma, k_gamma, cos_sin_cache, positions, q_bias=None,
         k_bias=None, q_heads=32, kv_heads=8, rope_dim=128, has_bias=0,

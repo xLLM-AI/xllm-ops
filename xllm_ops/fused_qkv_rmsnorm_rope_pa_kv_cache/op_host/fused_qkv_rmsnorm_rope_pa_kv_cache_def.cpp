@@ -6,9 +6,10 @@ class FusedQkvRmsnormRopePaKvCache : public OpDef {
 public:
     explicit FusedQkvRmsnormRopePaKvCache(const char* name) : OpDef(name)
     {
-        // Inputs: x [1,rows,hidden] BF16, weight [total_hidden,hidden] BF16,
+        // Inputs: x [batch,seq,hidden] BF16, weight [total_hidden,hidden] BF16,
         // q_gamma [128] BF16, k_gamma [128] BF16,
-        // cos_sin_cache [max_pos,rope_dim*2] FP32, positions [rows] INT64,
+        // cos_sin_cache [max_pos,rope_dim*2] FP32,
+        // positions [batch*seq] or [batch,seq] INT64,
         // q_bias [q_hidden] BF16 (optional), k_bias [kv_hidden] BF16 (optional).
         for (auto input : {"x", "weight", "q_gamma", "k_gamma"}) {
             this->Input(input)

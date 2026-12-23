@@ -42,8 +42,11 @@ ge::graphStatus InferShape(gert::InferShapeContext* context)
     if (q == nullptr || k == nullptr || v == nullptr) {
         return ge::GRAPH_FAILED;
     }
-    const auto rows = x->GetDim(1);
-    // 2D flattened output: [rows, q_heads*128] / [rows, kv_heads*128]
+    int64_t rows = 0;
+    if (!ResolveRows(*x, true, rows)) {
+        return ge::GRAPH_FAILED;
+    }
+    // 2D flattened output: [batch*seq, q_heads*128] / [batch*seq, kv_heads*128]
     *q = gert::Shape{rows, qHeads * kHeadDim};
     *k = gert::Shape{rows, kvHeads * kHeadDim};
     *v = *k;

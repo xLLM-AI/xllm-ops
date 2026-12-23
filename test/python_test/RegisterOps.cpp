@@ -1438,8 +1438,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_qkv_rmsnorm_rope_pa_kv_cach
     const c10::optional<at::Tensor>& key_cache,
     const c10::optional<at::Tensor>& value_cache) {
   constexpr int64_t kHeadDim = 128;
-  TORCH_CHECK(x.dim() == 3, "x must be rank-3 [1,rows,hidden], got rank ", x.dim());
-  const int64_t rows = x.size(1);
+  TORCH_CHECK(x.dim() == 3, "x must be rank-3 [batch,seq,hidden], got rank ", x.dim());
+  const int64_t rows = x.size(0) * x.size(1);
   at::Tensor q = at::empty({rows, q_heads * kHeadDim}, x.options());
   at::Tensor k = at::empty({rows, kv_heads * kHeadDim}, x.options());
   at::Tensor v = at::empty({rows, kv_heads * kHeadDim}, x.options());

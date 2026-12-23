@@ -105,22 +105,22 @@ ge::graphStatus Tiling(gert::TilingContext* context)
         return ge::GRAPH_FAILED;
     }
     if (x->GetStorageShape().GetDimNum() != 3) {
-        OPS_LOG_E(kOpName, "x rank=%zu, expected 3 ([1,rows,hidden])",
+        OPS_LOG_E(kOpName, "x rank=%zu, expected 3 ([batch,seq,hidden])",
                   x->GetStorageShape().GetDimNum());
         return ge::GRAPH_FAILED;
     }
-    if (x->GetStorageShape().GetDim(0) != 1) {
-        OPS_LOG_E(kOpName, "x batch=%lld, expected 1",
-                  static_cast<long long>(x->GetStorageShape().GetDim(0)));
+    const auto batch = x->GetStorageShape().GetDim(0);
+    const auto seq = x->GetStorageShape().GetDim(1);
+    const auto maxRows = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+    if (batch <= 0 || seq <= 0 || batch > maxRows || seq > maxRows
+        || batch > maxRows / seq) {
+        OPS_LOG_E(kOpName,
+                  "x batch=%lld seq=%lld, expected batch>0 seq>0 and batch*seq in [1,%lld]",
+                  static_cast<long long>(batch), static_cast<long long>(seq),
+                  static_cast<long long>(maxRows));
         return ge::GRAPH_FAILED;
     }
-    const auto rows = x->GetStorageShape().GetDim(1);
-    if (rows <= 0 || rows > std::numeric_limits<int32_t>::max()) {
-        OPS_LOG_E(kOpName, "x rows=%lld, expected in [1,%d]",
-                  static_cast<long long>(rows),
-                  std::numeric_limits<int32_t>::max());
-        return ge::GRAPH_FAILED;
-    }
+    const auto rows = batch * seq;
     if (weight->GetStorageShape().GetDimNum() != 2) {
         OPS_LOG_E(kOpName, "weight rank=%zu, expected 2 ([columns,hidden])",
                   weight->GetStorageShape().GetDimNum());
@@ -141,8 +141,8 @@ ge::graphStatus Tiling(gert::TilingContext* context)
         OPS_LOG_E(kOpName,
                   "invalid input shapes: x dims=%zu weight dims=%zu qGamma dims=%zu "
                   "kGamma dims=%zu cosSinCache dims=%zu positions dims=%zu; expected "
-                  "x[1,rows,hidden], weight[cols,hidden], qGamma[128], kGamma[128], "
-                  "cosSinCache[max_pos,rope_dim*2], positions[rows]",
+                  "x[batch,seq,hidden], weight[cols,hidden], qGamma[128], kGamma[128], "
+                  "cosSinCache[max_pos,rope_dim*2], positions[rows] or [batch,seq]",
                   x->GetStorageShape().GetDimNum(),
                   weight->GetStorageShape().GetDimNum(),
                   qGamma->GetStorageShape().GetDimNum(),
@@ -282,12 +282,19 @@ ge::graphStatus Tiling(gert::TilingContext* context)
             return ge::GRAPH_FAILED;
         }
         const auto& slotShape = slotMapping->GetStorageShape();
-        if (slotShape.GetDimNum() != 1 || slotShape.GetDim(0) != rows) {
+        const bool slotFlat = slotShape.GetDimNum() == 1 && slotShape.GetDim(0) == rows;
+        const bool slotBatched = slotShape.GetDimNum() == 2
+            && slotShape.GetDim(0) == batch && slotShape.GetDim(1) == seq;
+        if (!slotFlat && !slotBatched) {
             OPS_LOG_E(kOpName,
-                      "slot_mapping rank=%zu dim0=%lld, expected 1D [%lld]",
+                      "slot_mapping rank=%zu dim0=%lld dim1=%lld, expected 1D [%lld] "
+                      "or 2D [%lld,%lld]",
                       slotShape.GetDimNum(),
-                      slotShape.GetDimNum() == 1 ? static_cast<long long>(slotShape.GetDim(0)) : -1LL,
-                      static_cast<long long>(rows));
+                      slotShape.GetDimNum() >= 1 ? static_cast<long long>(slotShape.GetDim(0)) : -1LL,
+                      slotShape.GetDimNum() >= 2 ? static_cast<long long>(slotShape.GetDim(1)) : -1LL,
+                      static_cast<long long>(rows),
+                      static_cast<long long>(batch),
+                      static_cast<long long>(seq));
             return ge::GRAPH_FAILED;
         }
         const auto& keyCacheShape = keyCache->GetStorageShape();
@@ -413,7 +420,7 @@ ge::graphStatus Tiling(gert::TilingContext* context)
         return ge::GRAPH_FAILED;
     }
     FusedQkvRmsnormRopePaKvCacheTilingData data;
-    data.set_rows(static_cast<int32_t>(x->GetStorageShape().GetDim(1)));
+    data.set_rows(static_cast<int32_t>(rows));
     data.set_hiddenSize(static_cast<int32_t>(weight->GetStorageShape().GetDim(1)));
     data.set_qHeads(static_cast<int32_t>(qHeads));
     data.set_kvHeads(static_cast<int32_t>(kvHeads));
