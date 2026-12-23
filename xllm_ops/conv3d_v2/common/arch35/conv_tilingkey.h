@@ -1,0 +1,208 @@
+/**
+ * Copyright (c) 2025 Huawei Technologies Co., Ltd.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ */
+
+#ifndef CONV_TILINGKEY_H
+#define CONV_TILINGKEY_H
+
+#include "ascendc/host_api/tiling/template_argument.h"
+#if defined(ASCENDC_TPL_PRE) || defined(ASCENDC_TPL_KERNEL)
+#include "kernel_type.h"
+#endif
+
+namespace ConvKey {
+
+#if defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202) && defined(ASCENDC_TPL_MIX_AIC_1_1)
+#define ASCENDC_TPL_MIX_AIC_AUTO ASCENDC_TPL_MIX_AIC_1_1
+#elif defined(ASCENDC_TPL_MIX_AIC_1_2)
+#define ASCENDC_TPL_MIX_AIC_AUTO ASCENDC_TPL_MIX_AIC_1_2
+#endif
+
+#define CONV_FMAP_TILING_FULLLOAD_AL1 0
+#define CONV_FMAP_TILING_ONLY_M_FULLLOAD_AL1_AL0 1
+#define CONV_FMAP_TILING_OTHER 2
+
+#define CONV_WEIGHT_TILING_FULLLOAD_BL1 0
+#define CONV_WEIGHT_TILING_ONLY_N_FULLLOAD_BL1_BL0 1
+#define CONV_WEIGHT_TILING_OTHER 2
+
+#define CONV_L1_PINGPONG_ALL_CLOSE 0
+#define CONV_L1_PINGPONG_AL1_OPEN 1
+#define CONV_L1_PINGPONG_BL1_OPEN 2
+#define CONV_L1_PINGPONG_ALL_OPEN 3
+
+#define CONV_L0_PINGPONG_ALL_CLOSE 0
+#define CONV_L0_PINGPONG_AL0_OPEN 1
+#define CONV_L0_PINGPONG_BL0_OPEN 2
+#define CONV_L0_PINGPONG_ALL_OPEN 3
+
+#define CONV_OUTPUT_ORDER_HW_MODE 0
+#define CONV_OUTPUT_ORDER_M_MODE 1
+
+#define CONV_ITER_ORDER_MITER_FIRST 0
+#define CONV_ITER_ORDER_NITER_FIRST 1
+
+#define CONV_GROUP_TYPE_NORMAL_CONV 0
+#define CONV_GROUP_TYPE_ORI_GROUP_CONV 1
+#define CONV_GROUP_TYPE_OPT_GROUP_CONV 2
+#define CONV_GROUP_TYPE_OPT_SIMPLIFIED_GROUP_CONV 3
+
+#define CONV_ENABLE_SMALL_CHANNEL_CLOSE 0
+#define CONV_ENABLE_SMALL_CHANNEL_OPEN 1
+
+#define CONV_WEIGHT_UB_TRANS_CLOSE 0
+#define CONV_WEIGHT_UB_TRANS_OPEN 1
+
+#define CONV_FMAP_LOAD3D_MODE 0
+#define CONV_FMAP_DMA_MODE 1
+
+#define CONV_INNER_BATCH_SINGLE 0
+#define CONV_INNER_BATCH_KERNEL_1X1_MULTI 1
+#define CONV_INNER_BATCH_MULTI 2
+
+#define CONV_DIS_CONTINUOUS_CLOSE 0
+#define CONV_DIS_CONTINUOUS_INPUT_HWNC 1
+
+#define CONV_ASWT_DISABLE 0
+#define CONV_ASWT_ENABLE 1
+#define CONV_ASWT_TAIL_REGION_0 1
+#define CONV_ASWT_TAIL_REGION_1 2
+#define CONV_ASWT_TAIL_REGION_2 4
+#define CONV_ASWT_TAIL_REGION_0_1 3
+#define CONV_ASWT_TAIL_REGION_1_2 6
+
+#if (!defined(ASCENDC_TPL_PRE) && !defined(ASCENDC_TPL_KERNEL)) || \
+    (defined(__NPU_ARCH__) && (__NPU_ARCH__ == 9201 || __NPU_ARCH__ == 9202))
+#define CONV_ASWT_SEL() ASCENDC_TPL_UINT_SEL(IsASWT, ASCENDC_TPL_UI_LIST, CONV_ASWT_DISABLE, CONV_ASWT_ENABLE)
+#else
+#define CONV_ASWT_SEL() ASCENDC_TPL_UINT_SEL(IsASWT, ASCENDC_TPL_UI_LIST, CONV_ASWT_DISABLE)
+#endif
+
+#define CONV_HAS_PAD 0
+#define CONV_NO_PAD 1
+
+#define CONV_MULTI_BATCH 0
+#define CONV_ONE_BATCH 1
+
+#define CONV_NOT_SMALL_WEIGHT 0
+#define CONV_FULLLOAD_KL1_NL0 1
+#define CONV_WEIGHT_SMALLER_THAN_BL0 2
+
+#define CONV_NOT_SMALL_KERNEL 0
+#define CONV_SMALL_KERNEL 1
+#define CONV_SMALL_KERNEL_FM_PARTLOAD 2
+#define CONV_SMALL_KERNEL_WEIGHT_PARTLOAD 3
+
+#define CONV_NORMAL_KERNEL 0
+#define CONV_BIG_KERNEL 1
+
+#define CONV_TO_L1_DISABLE 0
+#define CONV_TO_L1_ENABLE_WEIGHT_BY_PASS 1
+#define CONV_TO_L1_ENABLE_L1 2
+#define CONV_TO_L1_ENABLE_TILING_KH 3
+
+#if defined(FORMAT_FILTER) && (FORMAT_FILTER == FORMAT_FRACTAL_Z || FORMAT_FILTER == FORMAT_FRACTAL_Z_C04)
+#define CONV2D_SCALAR_OPT_SEL(...)                                                                       \
+    , ASCENDC_TPL_UINT_SEL(BatchOne, ASCENDC_TPL_UI_LIST, CONV_MULTI_BATCH, CONV_ONE_BATCH),             \
+        ASCENDC_TPL_UINT_SEL(NoPad, ASCENDC_TPL_UI_LIST, CONV_HAS_PAD, CONV_NO_PAD),                     \
+        ASCENDC_TPL_UINT_SEL(SmallWeight, ASCENDC_TPL_UI_LIST, __VA_ARGS__),                             \
+        ASCENDC_TPL_UINT_SEL(SmallKernel, ASCENDC_TPL_UI_LIST, CONV_NOT_SMALL_KERNEL, CONV_SMALL_KERNEL, \
+                             CONV_SMALL_KERNEL_FM_PARTLOAD),                                             \
+        ASCENDC_TPL_UINT_SEL(ConvToL1, ASCENDC_TPL_UI_LIST, CONV_TO_L1_DISABLE)
+#else
+#define CONV2D_SCALAR_OPT_SEL(...)                                                                                 \
+    , ASCENDC_TPL_UINT_SEL(BatchOne, ASCENDC_TPL_UI_LIST, 0), ASCENDC_TPL_UINT_SEL(NoPad, ASCENDC_TPL_UI_LIST, 0), \
+        ASCENDC_TPL_UINT_SEL(SmallWeight, ASCENDC_TPL_UI_LIST, 0),                                                 \
+        ASCENDC_TPL_UINT_SEL(SmallKernel, ASCENDC_TPL_UI_LIST, 0),                                                 \
+        ASCENDC_TPL_UINT_SEL(ConvToL1, ASCENDC_TPL_UI_LIST, CONV_TO_L1_DISABLE)
+#endif
+
+#define CONV_COMMON_ONLY_MN_FULLLOAD_SEL()                                                                           \
+    ASCENDC_TPL_UINT_SEL(FmapTiling, ASCENDC_TPL_UI_LIST, CONV_FMAP_TILING_ONLY_M_FULLLOAD_AL1_AL0),                 \
+        ASCENDC_TPL_UINT_SEL(WeightTiling, ASCENDC_TPL_UI_LIST, CONV_WEIGHT_TILING_ONLY_N_FULLLOAD_BL1_BL0),         \
+        ASCENDC_TPL_UINT_SEL(L1PingPong, ASCENDC_TPL_UI_LIST, CONV_L1_PINGPONG_ALL_CLOSE, CONV_L1_PINGPONG_AL1_OPEN, \
+                             CONV_L1_PINGPONG_BL1_OPEN, CONV_L1_PINGPONG_ALL_OPEN),                                  \
+        ASCENDC_TPL_UINT_SEL(L0PingPong, ASCENDC_TPL_UI_LIST, CONV_L0_PINGPONG_ALL_OPEN),                            \
+        ASCENDC_TPL_UINT_SEL(OutputOrder, ASCENDC_TPL_UI_LIST, CONV_OUTPUT_ORDER_M_MODE),                            \
+        ASCENDC_TPL_UINT_SEL(GroupType, ASCENDC_TPL_UI_LIST, CONV_GROUP_TYPE_NORMAL_CONV)
+
+#define CONV_COMMON_NO_FULLLOAD_AL0_OPEN_SEL()                                                                       \
+    ASCENDC_TPL_UINT_SEL(FmapTiling, ASCENDC_TPL_UI_LIST, CONV_FMAP_TILING_OTHER),                                   \
+        ASCENDC_TPL_UINT_SEL(WeightTiling, ASCENDC_TPL_UI_LIST, CONV_WEIGHT_TILING_OTHER),                           \
+        ASCENDC_TPL_UINT_SEL(L1PingPong, ASCENDC_TPL_UI_LIST, CONV_L1_PINGPONG_ALL_CLOSE, CONV_L1_PINGPONG_AL1_OPEN, \
+                             CONV_L1_PINGPONG_BL1_OPEN, CONV_L1_PINGPONG_ALL_OPEN),                                  \
+        ASCENDC_TPL_UINT_SEL(L0PingPong, ASCENDC_TPL_UI_LIST, CONV_L0_PINGPONG_AL0_OPEN),                            \
+        ASCENDC_TPL_UINT_SEL(OutputOrder, ASCENDC_TPL_UI_LIST, CONV_OUTPUT_ORDER_HW_MODE, CONV_OUTPUT_ORDER_M_MODE), \
+        ASCENDC_TPL_UINT_SEL(GroupType, ASCENDC_TPL_UI_LIST, CONV_GROUP_TYPE_NORMAL_CONV)
+
+#define CONV_COMMON_NO_FULLLOAD_BL0_OPEN_SEL()                                                                       \
+    ASCENDC_TPL_UINT_SEL(FmapTiling, ASCENDC_TPL_UI_LIST, CONV_FMAP_TILING_OTHER),                                   \
+        ASCENDC_TPL_UINT_SEL(WeightTiling, ASCENDC_TPL_UI_LIST, CONV_WEIGHT_TILING_OTHER),                           \
+        ASCENDC_TPL_UINT_SEL(L1PingPong, ASCENDC_TPL_UI_LIST, CONV_L1_PINGPONG_ALL_CLOSE, CONV_L1_PINGPONG_AL1_OPEN, \
+                             CONV_L1_PINGPONG_BL1_OPEN, CONV_L1_PINGPONG_ALL_OPEN),                                  \
+        ASCENDC_TPL_UINT_SEL(L0PingPong, ASCENDC_TPL_UI_LIST, CONV_L0_PINGPONG_BL0_OPEN),                            \
+        ASCENDC_TPL_UINT_SEL(OutputOrder, ASCENDC_TPL_UI_LIST, CONV_OUTPUT_ORDER_HW_MODE, CONV_OUTPUT_ORDER_M_MODE), \
+        ASCENDC_TPL_UINT_SEL(GroupType, ASCENDC_TPL_UI_LIST, CONV_GROUP_TYPE_NORMAL_CONV)
+
+#define CONV_COMMON_NO_FULLLOAD_ALL_OPEN_SEL()                                                                       \
+    ASCENDC_TPL_UINT_SEL(FmapTiling, ASCENDC_TPL_UI_LIST, CONV_FMAP_TILING_OTHER),                                   \
+        ASCENDC_TPL_UINT_SEL(WeightTiling, ASCENDC_TPL_UI_LIST, CONV_WEIGHT_TILING_OTHER),                           \
+        ASCENDC_TPL_UINT_SEL(L1PingPong, ASCENDC_TPL_UI_LIST, CONV_L1_PINGPONG_ALL_CLOSE, CONV_L1_PINGPONG_AL1_OPEN, \
+                             CONV_L1_PINGPONG_BL1_OPEN, CONV_L1_PINGPONG_ALL_OPEN),                                  \
+        ASCENDC_TPL_UINT_SEL(L0PingPong, ASCENDC_TPL_UI_LIST, CONV_L0_PINGPONG_ALL_OPEN),                            \
+        ASCENDC_TPL_UINT_SEL(OutputOrder, ASCENDC_TPL_UI_LIST, CONV_OUTPUT_ORDER_HW_MODE, CONV_OUTPUT_ORDER_M_MODE), \
+        ASCENDC_TPL_UINT_SEL(GroupType, ASCENDC_TPL_UI_LIST, CONV_GROUP_TYPE_NORMAL_CONV)
+
+#define CONV_COMMON_ONLY_AL1_FULLLOAD_SEL()                                                                           \
+    ASCENDC_TPL_UINT_SEL(FmapTiling, ASCENDC_TPL_UI_LIST, CONV_FMAP_TILING_FULLLOAD_AL1),                             \
+        ASCENDC_TPL_UINT_SEL(WeightTiling, ASCENDC_TPL_UI_LIST, CONV_WEIGHT_TILING_OTHER),                            \
+        ASCENDC_TPL_UINT_SEL(L1PingPong, ASCENDC_TPL_UI_LIST, CONV_L1_PINGPONG_ALL_CLOSE, CONV_L1_PINGPONG_BL1_OPEN), \
+        ASCENDC_TPL_UINT_SEL(L0PingPong, ASCENDC_TPL_UI_LIST, CONV_L0_PINGPONG_BL0_OPEN, CONV_L0_PINGPONG_ALL_OPEN),  \
+        ASCENDC_TPL_UINT_SEL(OutputOrder, ASCENDC_TPL_UI_LIST, CONV_OUTPUT_ORDER_HW_MODE, CONV_OUTPUT_ORDER_M_MODE),  \
+        ASCENDC_TPL_UINT_SEL(GroupType, ASCENDC_TPL_UI_LIST, CONV_GROUP_TYPE_NORMAL_CONV)
+
+#define CONV_COMMON_ONLY_BL1_FULLLOAD_SEL()                                                                           \
+    ASCENDC_TPL_UINT_SEL(FmapTiling, ASCENDC_TPL_UI_LIST, CONV_FMAP_TILING_OTHER),                                    \
+        ASCENDC_TPL_UINT_SEL(WeightTiling, ASCENDC_TPL_UI_LIST, CONV_WEIGHT_TILING_FULLLOAD_BL1),                     \
+        ASCENDC_TPL_UINT_SEL(L1PingPong, ASCENDC_TPL_UI_LIST, CONV_L1_PINGPONG_ALL_CLOSE, CONV_L1_PINGPONG_AL1_OPEN), \
+        ASCENDC_TPL_UINT_SEL(L0PingPong, ASCENDC_TPL_UI_LIST, CONV_L0_PINGPONG_AL0_OPEN, CONV_L0_PINGPONG_ALL_OPEN),  \
+        ASCENDC_TPL_UINT_SEL(OutputOrder, ASCENDC_TPL_UI_LIST, CONV_OUTPUT_ORDER_HW_MODE, CONV_OUTPUT_ORDER_M_MODE),  \
+        ASCENDC_TPL_UINT_SEL(GroupType, ASCENDC_TPL_UI_LIST, CONV_GROUP_TYPE_NORMAL_CONV)
+
+#define CONV_COMMON_ABL1_FULLLOAD_M_FIRST_SEL()                                                                      \
+    ASCENDC_TPL_UINT_SEL(FmapTiling, ASCENDC_TPL_UI_LIST, CONV_FMAP_TILING_FULLLOAD_AL1),                            \
+        ASCENDC_TPL_UINT_SEL(WeightTiling, ASCENDC_TPL_UI_LIST, CONV_WEIGHT_TILING_FULLLOAD_BL1),                    \
+        ASCENDC_TPL_UINT_SEL(L1PingPong, ASCENDC_TPL_UI_LIST, CONV_L1_PINGPONG_ALL_CLOSE),                           \
+        ASCENDC_TPL_UINT_SEL(L0PingPong, ASCENDC_TPL_UI_LIST, CONV_L0_PINGPONG_ALL_CLOSE, CONV_L0_PINGPONG_AL0_OPEN, \
+                             CONV_L0_PINGPONG_BL0_OPEN, CONV_L0_PINGPONG_ALL_OPEN),                                  \
+        ASCENDC_TPL_UINT_SEL(OutputOrder, ASCENDC_TPL_UI_LIST, CONV_OUTPUT_ORDER_HW_MODE, CONV_OUTPUT_ORDER_M_MODE), \
+        ASCENDC_TPL_UINT_SEL(GroupType, ASCENDC_TPL_UI_LIST, CONV_GROUP_TYPE_NORMAL_CONV)
+
+#define CONV_COMMON_ABL1_FULLLOAD_N_FIRST_SEL() CONV_COMMON_ABL1_FULLLOAD_M_FIRST_SEL()
+
+#define CONV_COMMON_OPT_GROUP_SEL()                                                                                   \
+    ASCENDC_TPL_UINT_SEL(FmapTiling, ASCENDC_TPL_UI_LIST, CONV_FMAP_TILING_OTHER),                                    \
+        ASCENDC_TPL_UINT_SEL(WeightTiling, ASCENDC_TPL_UI_LIST, CONV_WEIGHT_TILING_OTHER),                            \
+        ASCENDC_TPL_UINT_SEL(L1PingPong, ASCENDC_TPL_UI_LIST, CONV_L1_PINGPONG_ALL_CLOSE, CONV_L1_PINGPONG_ALL_OPEN), \
+        ASCENDC_TPL_UINT_SEL(L0PingPong, ASCENDC_TPL_UI_LIST, CONV_L0_PINGPONG_ALL_CLOSE, CONV_L0_PINGPONG_AL0_OPEN,  \
+                             CONV_L0_PINGPONG_BL0_OPEN, CONV_L0_PINGPONG_ALL_OPEN),                                   \
+        ASCENDC_TPL_UINT_SEL(OutputOrder, ASCENDC_TPL_UI_LIST, CONV_OUTPUT_ORDER_HW_MODE, CONV_OUTPUT_ORDER_M_MODE),  \
+        ASCENDC_TPL_UINT_SEL(GroupType, ASCENDC_TPL_UI_LIST, CONV_GROUP_TYPE_OPT_GROUP_CONV)
+
+#define CONV_COMMON_ORI_GROUP_SEL()                                                                                   \
+    ASCENDC_TPL_UINT_SEL(FmapTiling, ASCENDC_TPL_UI_LIST, CONV_FMAP_TILING_OTHER),                                    \
+        ASCENDC_TPL_UINT_SEL(WeightTiling, ASCENDC_TPL_UI_LIST, CONV_WEIGHT_TILING_OTHER),                            \
+        ASCENDC_TPL_UINT_SEL(L1PingPong, ASCENDC_TPL_UI_LIST, CONV_L1_PINGPONG_ALL_CLOSE, CONV_L1_PINGPONG_ALL_OPEN), \
+        ASCENDC_TPL_UINT_SEL(L0PingPong, ASCENDC_TPL_UI_LIST, CONV_L0_PINGPONG_ALL_CLOSE, CONV_L0_PINGPONG_AL0_OPEN,  \
+                             CONV_L0_PINGPONG_BL0_OPEN, CONV_L0_PINGPONG_ALL_OPEN),                                   \
+        ASCENDC_TPL_UINT_SEL(OutputOrder, ASCENDC_TPL_UI_LIST, CONV_OUTPUT_ORDER_HW_MODE, CONV_OUTPUT_ORDER_M_MODE),  \
+        ASCENDC_TPL_UINT_SEL(GroupType, ASCENDC_TPL_UI_LIST, CONV_GROUP_TYPE_ORI_GROUP_CONV)
+} // namespace ConvKey
+
+#endif // CONV_TILINGKEY_H
