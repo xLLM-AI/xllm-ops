@@ -45,6 +45,85 @@ INPUT_ORDER = [
 ]
 OUTPUT_ORDER = ["qOut", "kOut", "vOut", "gOut", "betaOut", "convCacheOut"]
 
+# Official task_package/case.json uses snake_case names; the ACLNN runner uses
+# the camelCase names from the operator interface contract.
+OFFICIAL_TO_CANON_IN = {
+    "qkv": "qkv", "conv_weight": "convWeight", "conv_cache": "convCache",
+    "cu_seqlens": "cuSeqlens", "conv_read_indices": "convReadIndices",
+    "conv_write_indices": "convWriteIndices", "initial_state": "initialState",
+    "a": "a", "b": "b", "a_log": "aLog", "dt_bias": "dtBias",
+}
+CANON_TO_OFFICIAL_IN = {v: k for k, v in OFFICIAL_TO_CANON_IN.items()}
+OFFICIAL_TO_CANON_OUT = {
+    "q_out": "qOut", "k_out": "kOut", "v_out": "vOut",
+    "g_out": "gOut", "beta_out": "betaOut", "conv_cache_out": "convCacheOut",
+}
+CANON_TO_OFFICIAL_OUT = {v: k for k, v in OFFICIAL_TO_CANON_OUT.items()}
+
+CORE_CASES = {
+    "dec_b1_d4096", "dec_b4_d4096", "dec_b8_d4096", "dec_b16_d4096",
+    "mtp_b4_w4_d4096", "mtp_b16_w4_d4096",
+}
+GENERAL_CASES = {
+    "prefill_b1_t256", "prefill_b1_t1024", "prefill_b1_t1024_cont",
+    "prefill_b1_t2048", "prefill_b1_t4096", "varlen_b4_mixed",
+    "varlen_b8_t2048", "tp1_d8192_t1024", "stride_offset_t1024", "fp16_b1_t1024",
+}
+FIXED_CASES = CORE_CASES | GENERAL_CASES
+
+
+def case_category(name: str) -> str:
+    if name in CORE_CASES:
+        return "core"
+    if name in GENERAL_CASES:
+        return "general"
+    if name.startswith("random_"):
+        return "random"
+    return "combination"
+
+
+def derive_meta(case: dict) -> dict:
+    if "meta" in case:
+        meta = dict(case["meta"])
+        meta.setdefault("dtype", next(d["data_type"] for d in case["input_desc"] if d["name"] == "qkv"))
+        return meta
+    attrs = {a["name"]: a["value"] for a in case["attr_desc"]}
+    ins = {d["name"]: d for d in case["input_desc"]}
+    qkv, weight, cache, a, reads = ins["qkv"], ins["conv_weight"], ins["conv_cache"], ins["a"], ins["conv_read_indices"]
+    return {
+        "dtype": qkv["data_type"],
+        "num_tokens": int(qkv["shape"][0]),
+        "num_seqs": int(reads["shape"][0]),
+        "kernel_size": int(weight["shape"][0]),
+        "key_dim": int(attrs["key_dim"]),
+        "value_dim": int(attrs["value_dim"]),
+        "num_value_heads": int(a["shape"][1]),
+        "cache_hist": int(cache["shape"][1]),
+        "cache_stride": int(cache["shape"][2]),
+        "num_cache_slots": int(cache["shape"][0]),
+        "cache_col_offset": int(attrs["cache_col_offset"]),
+        "compute_gate": bool(attrs["compute_gate"]),
+    }
+
+
+def resolve_input_path(task_dir: Path, case: dict, desc: dict) -> Path:
+    p = Path(desc["data_path"])
+    if p.is_absolute():
+        return p
+    case_path = Path(case.get("case_path") or ".")
+    cand = (task_dir / case_path / p).resolve()
+    if cand.exists():
+        return cand
+    return (task_dir / p).resolve()
+
+
+def resolve_golden_path(task_dir: Path, case: dict, desc: dict) -> Path:
+    gp = desc.get("golden_path")
+    if gp:
+        p = Path(gp)
+        return p if p.is_absolute() else (task_dir / p).resolve()
+    return task_dir / "golden" / case["case_name"] / (desc["name"] + ".bin")
+
 # Task book §3.2: (rtol, atol, required_matched_ratio, max_abs_error_limit)
 # max_abs_error_limit = max(fixed limit, 32 * ULP_at_one)
 TOLERANCE = {
@@ -191,21 +270,27 @@ def run_precision_suite(task_dir: Path, work_root: Path, out_dir: Path,
         name = case["case_name"]
         if case_filter and not any(f in name for f in case_filter):
             continue
-        meta = case["meta"]
+        meta = derive_meta(case)
         dtype_name = meta["dtype"]
         work = work_root / name
         if work.exists():
             shutil.rmtree(work)
         work.mkdir(parents=True)
 
-        inputs = []
+        in_by_canon = {}
         for desc in case["input_desc"]:
-            src = task_dir / desc["data_path"]
-            inputs.append((desc["name"], desc["data_type"], desc["shape"], str(src)))
+            canon = OFFICIAL_TO_CANON_IN.get(desc["name"], desc["name"])
+            src = resolve_input_path(task_dir, case, desc)
+            in_by_canon[canon] = (canon, desc["data_type"], desc["shape"], str(src))
+        inputs = [in_by_canon[c] for c in INPUT_ORDER]
+
         outputs = []
+        out_descs = {}
         for desc in case["output_desc"]:
-            dst = work / f"{desc['name']}.bin"
-            outputs.append((desc["name"], desc["data_type"], desc["shape"], str(dst)))
+            canon = OFFICIAL_TO_CANON_OUT.get(desc["name"], desc["name"])
+            dst = work / f"{canon}.bin"
+            outputs.append((canon, desc["data_type"], desc["shape"], str(dst)))
+            out_descs[canon] = desc
 
         manifest = work / "manifest.txt"
         write_manifest(manifest, inputs, outputs,
@@ -213,18 +298,19 @@ def run_precision_suite(task_dir: Path, work_root: Path, out_dir: Path,
                        meta["cache_col_offset"])
         run_info = run_runner(manifest)
 
-        entry = {"case": name, "category": case["category"], "dtype": dtype_name,
-                 "workspace": run_info["workspace"], "outputs": {}, "passed": True}
+        entry = {"case": name, "category": case.get("category") or case_category(name),
+                 "dtype": dtype_name, "workspace": run_info["workspace"],
+                 "outputs": {}, "passed": True}
         if run_info["ret_get"] != 0 or run_info["ret_run"] != 0:
             entry["passed"] = False
             entry["error"] = f"ret_get={run_info['ret_get']} ret_run={run_info['ret_run']}"
             report["cases"].append(entry)
             print(f"[FAIL] {name}: {entry['error']}")
             continue
-        for desc in case["output_desc"]:
-            oname = desc["name"]
+        for oname, desc in out_descs.items():
             actual = load_bin(work / f"{oname}.bin", desc["data_type"], desc["shape"])
-            golden = load_bin(task_dir / desc["golden_path"], desc["data_type"], desc["shape"])
+            golden = load_bin(resolve_golden_path(task_dir, case, desc),
+                              desc["data_type"], desc["shape"])
             r = normalize_output(actual, golden, desc["data_type"], oname == "convCacheOut")
             entry["outputs"][oname] = r
             if not r["passed"]:

@@ -104,11 +104,16 @@ bash build.sh -n "causal_conv1d_qkv;fused_gdn_conv_qkv_gate" -c ascend910_93 \
 
 ## 6. 测试
 
-- `tests/test_fused_gdn_conv_qkv_gate.py`：基于 `task_package` 的用例/黄金结果驱动 ACLNN 调用，
-  按任务书 §3.2 精度口径逐输出判定（matched_ratio、max_abs_error、`conv_cache_out` 精确一致），
-  并包含 `compute_gate=false` 与空 Tensor 单测。
-- `examples/example_fused_gdn_conv_qkv_gate.py`：最小调用示例（构造输入、调用 ACLNN、读取输出）。
+- `tests/test_fused_gdn_conv_qkv_gate.py`：基于官方 `task_package`（`case.json` / `generated_data/v1` / `golden/`）
+  驱动 ACLNN 调用，按任务书 §3.2 精度口径逐输出判定（matched_ratio、max_abs_error、`conv_cache_out` 精确一致），
+  并包含 `compute_gate=false`、空 Tensor、`L==0`、`read==write` 隔离与非法参数单测。
+- `tests/bench_fused_gdn_conv_qkv_gate.py`：基于官方 16 条固定性能用例的端到端性能与内存采集脚本
+  （ACLNN 异步直调 + `torch_npu.profiler` Level0 `kernel_details.csv` Device Duration）。
+- `tests/aclnn_gate_runner.cpp`：C++ ACLNN runner（按 manifest 构造任意 shape/dtype，原地共享 `conv_cache` 缓冲）。
+- `examples/test_aclnn_fused_gdn_conv_qkv_gate.cpp`：最小 C++ 调用示例（构造输入、调用 ACLNN、读取输出）。
 
 ## 7. 验收记录
 
-精度、性能、内存与 workspace 的实测结果归档于 `/workspace/results/` 与 `/workspace/task_submission/`。
+官方原始自验包（核心文件逐字节一致 + 补齐脚本/资产）重跑结果：精度 66/66、边界单测 13/13、
+性能 core min 25.43× / avg 29.96×、general min 5.96× / avg 12.89×、workspace 恒 512 B；
+原始结果归档于 `/workspace/results/` 与 `/workspace/task_submission/`。

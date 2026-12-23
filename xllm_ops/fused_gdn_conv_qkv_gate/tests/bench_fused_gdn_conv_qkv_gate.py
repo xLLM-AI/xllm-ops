@@ -70,6 +70,61 @@ INPUT_ORDER = ["qkv", "convWeight", "convCache", "cuSeqlens", "convReadIndices",
                "convWriteIndices", "initialState", "a", "b", "aLog", "dtBias"]
 OUTPUT_ORDER = ["qOut", "kOut", "vOut", "gOut", "betaOut", "convCacheOut"]
 
+OFFICIAL_TO_CANON_IN = {
+    "qkv": "qkv", "conv_weight": "convWeight", "conv_cache": "convCache",
+    "cu_seqlens": "cuSeqlens", "conv_read_indices": "convReadIndices",
+    "conv_write_indices": "convWriteIndices", "initial_state": "initialState",
+    "a": "a", "b": "b", "a_log": "aLog", "dt_bias": "dtBias",
+}
+CANON_TO_OFFICIAL_IN = {v: k for k, v in OFFICIAL_TO_CANON_IN.items()}
+OFFICIAL_TO_CANON_OUT = {
+    "q_out": "qOut", "k_out": "kOut", "v_out": "vOut",
+    "g_out": "gOut", "beta_out": "betaOut", "conv_cache_out": "convCacheOut",
+}
+
+
+def case_category(name: str) -> str:
+    if name in TIERS["core"]["cases"]:
+        return "core"
+    if name in TIERS["general"]["cases"]:
+        return "general"
+    return "other"
+
+
+def derive_meta(case: dict) -> dict:
+    if "meta" in case:
+        meta = dict(case["meta"])
+        meta.setdefault("dtype", next(d["data_type"] for d in case["input_desc"] if d["name"] == "qkv"))
+        return meta
+    attrs = {a["name"]: a["value"] for a in case["attr_desc"]}
+    ins = {d["name"]: d for d in case["input_desc"]}
+    qkv, weight, cache, a, reads = ins["qkv"], ins["conv_weight"], ins["conv_cache"], ins["a"], ins["conv_read_indices"]
+    return {
+        "dtype": qkv["data_type"],
+        "num_tokens": int(qkv["shape"][0]),
+        "num_seqs": int(reads["shape"][0]),
+        "kernel_size": int(weight["shape"][0]),
+        "key_dim": int(attrs["key_dim"]),
+        "value_dim": int(attrs["value_dim"]),
+        "num_value_heads": int(a["shape"][1]),
+        "cache_hist": int(cache["shape"][1]),
+        "cache_stride": int(cache["shape"][2]),
+        "num_cache_slots": int(cache["shape"][0]),
+        "cache_col_offset": int(attrs["cache_col_offset"]),
+        "compute_gate": bool(attrs["compute_gate"]),
+    }
+
+
+def resolve_input_path(task_dir: Path, case: dict, desc: dict) -> Path:
+    p = Path(desc["data_path"])
+    if p.is_absolute():
+        return p
+    case_path = Path(case.get("case_path") or ".")
+    cand = (task_dir / case_path / p).resolve()
+    if cand.exists():
+        return cand
+    return (task_dir / p).resolve()
+
 
 def load_npu_tensor(path: Path, dtype_name: str, shape, device="npu"):
     shape = tuple(int(x) for x in shape)
@@ -130,21 +185,23 @@ class AclnnGate:
 
 
 def build_case_inputs(task_dir: Path, case: dict):
-    meta = case["meta"]
+    meta = derive_meta(case)
     dtype_name = meta["dtype"]
     tensors = {}
     for desc in case["input_desc"]:
-        tensors[desc["name"]] = load_npu_tensor(task_dir / desc["data_path"],
-                                                 desc["data_type"], desc["shape"])
+        canon = OFFICIAL_TO_CANON_IN.get(desc["name"], desc["name"])
+        tensors[canon] = load_npu_tensor(resolve_input_path(task_dir, case, desc),
+                                         desc["data_type"], desc["shape"])
     outs = {}
     for desc in case["output_desc"]:
-        outs[desc["name"]] = torch.empty(tuple(desc["shape"]), dtype=ACL_DTYPE[dtype_name][1],
-                                         device="npu")
+        canon = OFFICIAL_TO_CANON_OUT.get(desc["name"], desc["name"])
+        outs[canon] = torch.empty(tuple(desc["shape"]), dtype=ACL_DTYPE[dtype_name][1],
+                                  device="npu")
     return tensors, outs
 
 
 def make_callable(gate: AclnnGate, case: dict, tensors: dict, outs: dict):
-    meta = case["meta"]
+    meta = derive_meta(case)
     dtype_name = meta["dtype"]
     handles_in = [gate.create_handle(tensors[name], name_dtype(case, name))
                   for name in INPUT_ORDER]
@@ -204,8 +261,9 @@ def make_callable(gate: AclnnGate, case: dict, tensors: dict, outs: dict):
 def name_dtype(meta_or_case, name):
     # lightweight mapper for input dtypes as in case.json
     if isinstance(meta_or_case, dict) and "input_desc" in meta_or_case:
+        wanted = CANON_TO_OFFICIAL_IN.get(name, name)
         for d in meta_or_case["input_desc"]:
-            if d["name"] == name:
+            if d["name"] == wanted:
                 return d["data_type"]
     meta = meta_or_case
     if name in ("cuSeqlens", "convReadIndices", "convWriteIndices"):
@@ -261,7 +319,8 @@ def compute_memory_bytes(case: dict, workspace_bytes: int):
                                           "int32": 4, "bool": 1}[d["data_type"]]
                     for d in case["output_desc"])
     # conv_cache_out aliases conv_cache storage, so unique allocated bytes exclude one copy.
-    cache_desc = [d for d in case["input_desc"] if d["name"] == "convCache"][0]
+    cache_desc = [d for d in case["input_desc"]
+                  if d["name"] in ("convCache", "conv_cache")][0]
     cache_bytes = numel(cache_desc["shape"]) * {"bfloat16": 2, "float16": 2, "float32": 4}[cache_desc["data_type"]]
     return {
         "input_bytes": in_bytes,
@@ -292,7 +351,7 @@ def main():
     prof_base.mkdir(parents=True, exist_ok=True)
 
     cases = json.loads((task_dir / "case.json").read_text())
-    perf_cases = [c for c in cases if c.get("performance")]
+    perf_cases = [c for c in cases if c.get("performance") or c["case_name"] in BASELINES_US]
     if args.cases:
         perf_cases = [c for c in perf_cases if c["case_name"] in set(args.cases)]
     gate = AclnnGate()
@@ -304,7 +363,7 @@ def main():
 
     for case in perf_cases:
         name = case["case_name"]
-        meta = case["meta"]
+        meta = derive_meta(case)
         tensors, outs = build_case_inputs(task_dir, case)
         launch, state, h_in, h_out = make_callable(gate, case, tensors, outs)
 
@@ -336,7 +395,7 @@ def main():
         speedup = baseline / timing["avg_us"] if timing["avg_us"] > 0 else float("inf")
         total = timing["total_us"]
         entry = {
-            "case": name, "category": case["category"], "dtype": meta["dtype"],
+            "case": name, "category": case.get("category") or case_category(name), "dtype": meta["dtype"],
             "baseline_us": baseline, "iters": iters, "warmup": args.warmup,
             "device_total_us": total, "avg_us": timing["avg_us"],
             "speedup": speedup, "kernel_rows": timing["kernel_rows"],
