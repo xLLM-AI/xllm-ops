@@ -22,7 +22,7 @@ The device kernels read local dimensions from tiling data.
 | XvaeResidualHalo | Optionally add a residual, normalize and apply SiLU. Return a padded tile, residual sum when supplied, and two pairs of edge strips. Radius is one or two. |
 | XvaeFillHalo | Fill the current frames' outer rim in place. Supply left/right strips and top/bottom strips including the corners. |
 | XvaeMaskedNorm | Normalize with an optional FP32 spatial mask, activate and prepend two history planes. |
-| XvaeConv | Apply a 3×3×3 convolution to 26 planes to produce 24, using the packed FRACTAL_Z_3D weights and FP32 bias. Other batch lengths use the framework convolution. |
+| XvaeConv | Apply a 3×3×3 convolution to 26, 10 or 3 planes (including two history planes) to produce 24, 8 or 1 respectively, using the packed FRACTAL_Z_3D weights and FP32 bias. Other batch lengths use the framework convolution. |
 | XvaeResidualAdd | Add matching BF16 tiles into an existing output range. |
 | XvaeRepeatRows | Double both spatial dimensions of a tile including the halo. |
 | XvaePhaseAdd | Add a phase-ordered shortcut to the interior of a convolution result. The temporal factor is one or two. |

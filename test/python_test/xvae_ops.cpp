@@ -52,10 +52,15 @@ void register_xvae_ops(pybind11::module_& m) {
            const Tensor& weight,
            const Tensor& bias,
            const Tensor& y) {
-          TORCH_CHECK(y.sizes() ==
-                          at::IntArrayRef(
-                              {1, x.size(1), 24, x.size(3) - 2, x.size(4) - 2}),
-                      "Invalid output shape");
+          TORCH_CHECK(x.dim() == 5);
+          const auto frames = x.size(2) - 2;
+          TORCH_CHECK(frames == 24 || frames == 8 || frames == 1,
+                      "Invalid input length");
+          TORCH_CHECK(
+              y.sizes() ==
+                  at::IntArrayRef(
+                      {1, x.size(1), frames, x.size(3) - 2, x.size(4) - 2}),
+              "Invalid output shape");
           TORCH_CHECK(bias.dim() == 1 && bias.numel() == x.size(1),
                       "Invalid bias shape");
           const Tile x_view{&x};

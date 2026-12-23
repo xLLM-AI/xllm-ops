@@ -7,7 +7,6 @@ if (BUILD_OPEN_PROJECT)
 endif()
 
 set(XVAE_ASC_INCLUDE "${ASCEND_CANN_PACKAGE_PATH}/${SYSTEM_PREFIX}/asc/include")
-set_property(SOURCE xvae_conv_tiling.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${XVAE_ASC_INCLUDE}")
 
 add_ops_compile_options(
     OP_NAME XvaeConv
@@ -16,4 +15,5 @@ add_ops_compile_options(
 
 if (NOT BUILD_OPS_RTY_KERNEL)
     add_modules_sources(OPTYPE xvae_conv ACLNNTYPE aclnn)
+    target_include_directories(ophost_xllm_tiling_obj PRIVATE "${XVAE_ASC_INCLUDE}")
 endif()

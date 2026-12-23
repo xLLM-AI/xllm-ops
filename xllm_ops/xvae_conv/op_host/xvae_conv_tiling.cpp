@@ -3,6 +3,7 @@
 
 #include "xvae_conv_tiling.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "adv_api/conv/conv3d/conv3d_tiling.h"
@@ -23,12 +24,13 @@ static ge::graphStatus TilingFunc(gert::TilingContext* ctx) {
   }
   const int64_t c = x.GetDim(1) * 16, h = x.GetDim(2), w = x.GetDim(3);
 
-  if (x.GetDim(0) != 26 || (c != 160 && c != 320) || h < 3 || w < 3 ||
-      h > 276 || w > 244 ||
+  const int64_t frames = x.GetDim(0) - 2;
+  if ((frames != 24 && frames != 8 && frames != 1) || (c != 160 && c != 320) ||
+      h < 3 || w < 3 || h > 276 || w > 244 ||
       ctx->GetInputShape(1)->GetStorageShape().GetShapeSize() != c * c * 27 ||
       ctx->GetInputShape(2)->GetStorageShape().GetShapeSize() != c ||
       ctx->GetOutputShape(0)->GetStorageShape() !=
-          gert::Shape({24, c / 16, h - 2, w - 2, 16})) {
+          gert::Shape({frames, c / 16, h - 2, w - 2, 16})) {
     return ge::GRAPH_FAILED;
   }
   using namespace ConvCommonApi;
@@ -86,7 +88,11 @@ static ge::graphStatus TilingFunc(gert::TilingContext* ctx) {
   std::memcpy(raw, &t, sizeof(t));
   data.set_descriptor(raw);
 
-  ctx->SetBlockDim(24);
+  // Keep one full plane per core for 24 frames. Share shorter batches
+  // across the same 24 A3 cube cores by splitting output rows.
+  const auto stripes = std::min(24 / frames, h - 2);
+  data.set_stripes(stripes);
+  ctx->SetBlockDim(frames * stripes);
   ctx->SetTilingKey(0);
   auto* buffer = ctx->GetRawTilingData();
   auto* workspace = ctx->GetWorkspaceSizes(1);

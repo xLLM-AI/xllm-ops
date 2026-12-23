@@ -13,8 +13,18 @@ static graphStatus InferShape(gert::InferShapeContext* ctx) {
   if (x->GetDimNum() != 5) {
     return GRAPH_FAILED;
   }
-  *ctx->GetOutputShape(0) =
-      gert::Shape({24, x->GetDim(1), x->GetDim(2) - 2, x->GetDim(3) - 2, 16});
+  const auto t = x->GetDim(0);
+  if (t != -1 && t != 26 && t != 10 && t != 3) {
+    return GRAPH_FAILED;
+  }
+  auto shape = *x;
+  for (int i : {0, 2, 3}) {
+    if (shape.GetDim(i) != -1) {
+      if (shape.GetDim(i) < 3) return GRAPH_FAILED;
+      shape.SetDim(i, shape.GetDim(i) - 2);
+    }
+  }
+  *ctx->GetOutputShape(0) = shape;
   return GRAPH_SUCCESS;
 }
 

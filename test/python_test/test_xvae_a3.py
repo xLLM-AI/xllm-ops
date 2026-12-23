@@ -51,13 +51,14 @@ def tile(c, t, h, w):
         (160, 36, 52),
     ],
 )
-def test_conv24(c, h, w):
-    x = tile(c, 26, h, w)
+@pytest.mark.parametrize("frames", [24, 8, 1])
+def test_conv(c, h, w, frames):
+    x = tile(c, frames + 2, h, w)
     weight = npu.npu_format_cast(
         torch.randn(c, c, 3, 3, 3, device="npu", dtype=x.dtype), 33
     )
     bias = torch.randn(c, device="npu", dtype=x.dtype)
-    out = tile(c, 24, h - 2, w - 2)
+    out = tile(c, frames, h - 2, w - 2)
     ops.xvae_conv(x, weight, bias.float(), out)
     ref = F.conv3d(x, weight, bias)
     torch.testing.assert_close(
@@ -141,13 +142,15 @@ def test_large_tile_strides_match_narrow_transfers():
     torch.testing.assert_close(outputs[1], ref, rtol=0, atol=0)
 
 
-def test_conv24_rejects_equal_numel_with_wrong_shape():
+def test_conv_rejects_invalid_geometry():
     c, h, w = 160, 66, 122
     x = tile(c, 26, h, w)
     weight = npu.npu_format_cast(
         torch.randn(c, c, 3, 3, 3, device="npu", dtype=x.dtype), 33
     )
     bias = torch.zeros(c, device="npu")
+    with pytest.raises(RuntimeError, match="input length"):
+        ops.xvae_conv(tile(c, 6, h, w), weight, bias, tile(c, 4, h - 2, w - 2))
     with pytest.raises(RuntimeError, match="output shape"):
         ops.xvae_conv(x, weight, bias, tile(c, 24, w - 2, h - 2))
     with pytest.raises(RuntimeError, match="bias"):

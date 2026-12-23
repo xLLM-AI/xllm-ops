@@ -7,6 +7,7 @@
 namespace optiling {
 BEGIN_TILING_DATA_DEF(XvaeConvTilingData)
 TILING_DATA_FIELD_DEF_ARR(uint32_t, 78, descriptor);
+TILING_DATA_FIELD_DEF(uint64_t, stripes);
 END_TILING_DATA_DEF;
 REGISTER_TILING_DATA_CLASS(XvaeConv, XvaeConvTilingData)
 }  // namespace optiling

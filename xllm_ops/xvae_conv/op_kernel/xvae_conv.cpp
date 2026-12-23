@@ -30,6 +30,10 @@ using W = ConvApi::ConvType<TPosition::GM, DFormat::FRACTAL_Z_3D, BF>;
 using Bias = ConvApi::ConvType<TPosition::GM, DFormat::ND, float>;
 #endif
 static_assert(sizeof(Tile) == 312);
+struct ConvTiling {
+  Tile tile;
+  uint64_t stripes;
+};
 extern "C" __global__ __aicore__ void xvae_conv(GM_ADDR input,
                                                 GM_ADDR weight,
                                                 GM_ADDR bias,
@@ -37,7 +41,7 @@ extern "C" __global__ __aicore__ void xvae_conv(GM_ADDR input,
                                                 GM_ADDR workspace,
                                                 GM_ADDR tiling) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
-  GET_TILING_DATA_WITH_STRUCT(Tile, tile, tiling);
+  GET_TILING_DATA_WITH_STRUCT(ConvTiling, data, tiling);
 
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
   if ASCEND_IS_AIC {
@@ -47,13 +51,20 @@ extern "C" __global__ __aicore__ void xvae_conv(GM_ADDR input,
     static_assert(decltype(op)::bl1bypass == XvaeConfig::bl1bypass);
     GlobalTensor<BF> x, w, y;
     GlobalTensor<float> b;
-    uint64_t index = GetBlockIdx();
-    x.SetGlobalBuffer((__gm__ BF*)input +
-                      index * tile.orgCi * tile.orgHi * tile.orgWi);
+    auto& tile = data.tile;
+    const uint32_t stripes = data.stripes;
+    const uint32_t frame = GetBlockIdx() / stripes;
+    const uint32_t stripe = GetBlockIdx() % stripes;
+    const uint32_t begin = stripe * tile.orgHo / stripes;
+    const uint32_t end = (stripe + 1) * tile.orgHo / stripes;
+    // NDC1HWC0 keeps the full plane stride. Adjacent stripes share two
+    // input rows and write disjoint output rows.
+    x.SetGlobalBuffer((__gm__ BF*)input + frame * tile.orgCi * tile.orgHixWi +
+                      begin * tile.orgWi * 16);
     w.SetGlobalBuffer((__gm__ BF*)weight);
     b.SetGlobalBuffer((__gm__ float*)bias);
-    y.SetGlobalBuffer((__gm__ BF*)output +
-                      index * tile.orgCo * tile.orgHo * tile.orgWo);
+    y.SetGlobalBuffer((__gm__ BF*)output + frame * tile.orgCo * tile.orgHoxWo +
+                      begin * tile.orgWo * 16);
     // Conv3D::Init reads the current pipe via GetTPipePtr(). Keep the
     // binding explicit on A3 when the tiling comes from the ACLNN kernel.
     if (GetTPipePtr() != &pipe) return;
@@ -61,8 +72,8 @@ extern "C" __global__ __aicore__ void xvae_conv(GM_ADDR input,
     op.SetInput(x);
     op.SetWeight(w);
     op.SetBias(b);
-    op.SetSingleOutputShape(tile.orgCo, 1, tile.orgHo * tile.orgWo);
-    op.SetInputStartPosition(0, 0);
+    op.SetSingleOutputShape(tile.orgCo, 1, (end - begin) * tile.orgWo);
+    op.SetInputStartPosition(0, begin * tile.orgWo);
     op.IterateAll(y);
     op.End();
   }
