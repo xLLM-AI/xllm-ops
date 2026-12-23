@@ -479,7 +479,7 @@ torch_npu profiler kernel 时长中位数（30 次，warm），同脚本配对�
 
 ## 测试
 
-`test/python_test/test_fused_matmul_add_rms_norm_bias.py`，共 63 条用例：
+`test/python_test/test_fused_matmul_add_rms_norm_bias.py`，共 69 条用例：
 
 - **2D 功能用例 32 条**：
   - profiling 形态：`decode_r16_c4096`（含/不含 beta）；
@@ -492,10 +492,11 @@ torch_npu profiler kernel 时长中位数（30 次，warm），同脚本配对�
   - 参考实现用 torch 逐元素复算（投影先舍入 bf16，再做 fp32 add/RMSNorm/scale），
     `y`/`x_out` 判据 `atol=2e-2, rtol=2e-2`，`rstd` 判据
     `atol=2e-3, rtol=2e-3`。
-- **多 batch（3D）功能用例 10 条**：`x` 为 `[batch, seq, hidden]`、`residual` 为
+- **多 batch（3D）功能用例 16 条**：`x` 为 `[batch, seq, hidden]`、`residual` 为
   `[batch, seq, columns]`，batch/seq = 2/17、3/65、4/128、5/1、2/300、2/64、1/63、
-  8/16、2/16、3/33，覆盖 beta、decode 小行、columns 尾块、hidden 尾块与 8192 上限；
-  校验输出为 `[batch*seq, columns]`/`[batch*seq, 1]` 2D 展平且数值与参考一致。
+  8/16、2/16、3/33、16/16、32/1、32/16、32/17、32/33、32/64，覆盖 beta、decode 小行、
+  columns 尾块、hidden 尾块、8192 上限与 batch=32 边界；校验输出为
+  `[batch*seq, columns]`/`[batch*seq, 1]` 2D 展平且数值与参考一致。
 - **host 拒绝用例 20 条**：x rank=1/rank=4、x hidden 不匹配、x/weight/residual/gamma/
   beta dtype 错误、weight rank=3、residual 行数/列数不匹配、residual rank 与 3D x
   不匹配、3D x 的 residual batch/seq/columns 不匹配、gamma 长度/rank 错误、beta 长度
@@ -503,7 +504,7 @@ torch_npu profiler kernel 时长中位数（30 次，warm），同脚本配对�
 - **空 rows 用例 1 条**：2D `(0, hidden)` 与 3D `(1, 0, hidden)`，校验返回
   `(0, columns)`、`(0, 1)`、`(0, columns)` 空输出。
 
-上板验证结果（Ascend 950DT）：Python UT **63 passed**（`27.56s`）。
+上板验证结果（Ascend 950DT）：Python UT **69 passed**（`29.21s`）。
 
 端到端编译与验证（Ascend 950）：
 

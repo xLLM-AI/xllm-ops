@@ -179,6 +179,13 @@ MULTIBATCH_CASES = [
     ("mb_b8_s16_decode_c4096_beta", 8, 16, 4096, 4096, 1, 1e-6, True),
     ("mb_b2_s16_c300_tail", 2, 16, 512, 300, 0, 1e-6, True),
     ("mb_b3_s33_h300_c8192", 3, 33, 300, 8192, 0, 1e-6, False),
+    # batch up to 32 (rows = batch*seq flattened)
+    ("mb_b16_s16_c4096", 16, 16, 4096, 4096, 0, 1e-6, False),
+    ("mb_b32_s1_decode_c4096_beta", 32, 1, 4096, 4096, 1, 1e-6, True),
+    ("mb_b32_s16_c4096_beta", 32, 16, 4096, 4096, 1, 1e-6, False),
+    ("mb_b32_s17_c300_tail", 32, 17, 512, 300, 0, 1e-6, True),
+    ("mb_b32_s33_h300_c8192", 32, 33, 300, 8192, 0, 1e-6, False),
+    ("mb_b32_s64_c2048_h2048", 32, 64, 2048, 2048, 0, 1e-6, False),
 ]
 
 
