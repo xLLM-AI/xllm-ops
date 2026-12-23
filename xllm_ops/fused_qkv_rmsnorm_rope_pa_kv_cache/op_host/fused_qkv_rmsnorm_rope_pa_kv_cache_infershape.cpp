@@ -1,6 +1,6 @@
 /* Copyright 2026 The xLLM Authors. SPDX-License-Identifier: Apache-2.0 */
 #include "register/op_impl_registry.h"
-#include "fused_qkv_rmsnorm_rope_contract.h"
+#include "fused_qkv_rmsnorm_rope_pa_kv_cache_contract.h"
 
 namespace ops {
 namespace {
@@ -82,5 +82,5 @@ ge::graphStatus InferDataType(gert::InferDataTypeContext* context)
 }
 }  // namespace
 
-IMPL_OP_INFERSHAPE(FusedQkvRmsnormRope).InferShape(InferShape).InferDataType(InferDataType);
+IMPL_OP_INFERSHAPE(FusedQkvRmsnormRopePaKvCache).InferShape(InferShape).InferDataType(InferDataType);
 }  // namespace ops

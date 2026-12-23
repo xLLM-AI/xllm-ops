@@ -335,17 +335,16 @@ def split_qkv_norm_rope_npu(qkv, q_gamma, k_gamma, cos, sin, num_q_heads,
         gqa_expand, layout_bnsd, kv_interleaved, rope_dim)
 
 
-# fused_qkv_rmsnorm_rope: fused QKV projection + QK-RMSNorm + RoPE.
+# fused_qkv_rmsnorm_rope_pa_kv_cache: fused QKV projection + QK-RMSNorm + RoPE.
 #   x:[1,rows,hidden], weight:[(q_heads+2*kv_heads)*128,hidden],
 #   q_gamma/k_gamma:[128], cos_sin_cache:[max_pos,2*rope_dim] fp32,
 #   positions:[rows] int64, optional q_bias:[q_heads*128], k_bias:[kv_heads*128].
 #   Returns (q, k, v) flattened [rows, q_heads*128] / [rows, kv_heads*128].
-def fused_qkv_rmsnorm_rope_npu(x, weight, q_gamma, k_gamma, cos_sin_cache,
-                               positions, q_bias=None, k_bias=None,
-                               q_heads=32, kv_heads=8, rope_dim=128,
-                               has_bias=0, slot_mapping=None, key_cache=None,
-                               value_cache=None):
-    return custom_ops_lib.fused_qkv_rmsnorm_rope(
+def fused_qkv_rmsnorm_rope_pa_kv_cache_npu(
+        x, weight, q_gamma, k_gamma, cos_sin_cache, positions, q_bias=None,
+        k_bias=None, q_heads=32, kv_heads=8, rope_dim=128, has_bias=0,
+        slot_mapping=None, key_cache=None, value_cache=None):
+    return custom_ops_lib.fused_qkv_rmsnorm_rope_pa_kv_cache(
         x, weight, q_gamma, k_gamma, cos_sin_cache, positions, q_bias,
         k_bias, q_heads, kv_heads, rope_dim, has_bias, slot_mapping,
         key_cache, value_cache)

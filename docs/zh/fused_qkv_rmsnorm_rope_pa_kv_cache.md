@@ -1,7 +1,7 @@
 <!-- Copyright 2026 The xLLM Authors. All Rights Reserved.
 SPDX-License-Identifier: Apache-2.0 -->
 
-# FusedQkvRmsnormRope 算子设计
+# FusedQkvRmsnormRopePaKvCache 算子设计
 
 ## 产品支持情况
 
@@ -20,7 +20,7 @@ SPDX-License-Identifier: Apache-2.0 -->
 
 ## 功能说明
 
-`FusedQkvRmsnormRope` 把 QKV 投影、QK-RMSNorm、RoPE 与 paged KV cache 写入融合成一个 mixed kernel：
+`FusedQkvRmsnormRopePaKvCache` 把 QKV 投影、QK-RMSNorm、RoPE 与 paged KV cache 写入融合成一个 mixed kernel：
 
 ```text
 1. QKV Projection : x[1,rows,hidden] @ weight^T -> [rows,(qHeads+2*kvHeads)*128] bf16
@@ -133,7 +133,7 @@ aclnn 接口由 opbuild 依据 OpDef 自动生成（本算子不手写 `op_api/`
 
 ```cpp
 // 生成物，签名由 OpDef 的 input/attr/output 顺序决定
-aclnnStatus aclnnFusedQkvRmsnormRopeGetWorkspaceSize(
+aclnnStatus aclnnFusedQkvRmsnormRopePaKvCacheGetWorkspaceSize(
     const aclTensor *x, const aclTensor *weight,
     const aclTensor *qGamma, const aclTensor *kGamma,
     const aclTensor *cosSinCache, const aclTensor *positions,
@@ -145,7 +145,7 @@ aclnnStatus aclnnFusedQkvRmsnormRopeGetWorkspaceSize(
     aclTensor *keyCacheOut, aclTensor *valueCacheOut,
     uint64_t *workspaceSize, aclOpExecutor **executor);
 
-aclnnStatus aclnnFusedQkvRmsnormRope(
+aclnnStatus aclnnFusedQkvRmsnormRopePaKvCache(
     void *workspace, uint64_t workspaceSize, aclOpExecutor *executor,
     aclrtStream stream);
 ```
@@ -168,7 +168,7 @@ workspace：
 PyTorch 侧封装（`test/python_test/RegisterOps.cpp` + `custom_ops.py`）：
 
 ```python
-custom_ops.fused_qkv_rmsnorm_rope_npu(
+custom_ops.fused_qkv_rmsnorm_rope_pa_kv_cache_npu(
     x, weight, q_gamma, k_gamma, cos_sin_cache, positions,
     q_bias=None, k_bias=None,
     q_heads=32, kv_heads=8, rope_dim=128, has_bias=0,
@@ -395,7 +395,7 @@ v_column = (kv_col/2) * 128
 ### 入口与总体结构
 
 ```text
-fused_qkv_rmsnorm_rope(...)
+fused_qkv_rmsnorm_rope_pa_kv_cache(...)
  ├─ KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_MIX_AIC_1_2)
  ├─ GET_TILING_DATA
  └─ FusedQkvCv<kTileM, kTileN, kTileK>::operator()
@@ -599,7 +599,7 @@ Vector 后处理已基本隐藏在 GEMM 流水内，kernel 时长与独立 `MatM
 
 ## 测试
 
-`test/python_test/test_fused_qkv_rmsnorm_rope.py`，共 85 条用例：
+`test/python_test/test_fused_qkv_rmsnorm_rope_pa_kv_cache.py`，共 85 条用例：
 
 - **功能用例 41 条**：
   - Qwen 8B 主 shape 行数扫描：rows = 1/16/63/64/65/127/128/129/255/256/257/300/513/1000/9008；
@@ -633,23 +633,23 @@ Vector 后处理已基本隐藏在 GEMM 流水内，kernel 时长与独立 `MatM
 
 ```bash
 # 1) 改过 kernel 后清理对应 soc 的源码拷贝缓存和已生成 kernel .o（框架只拷贝/编译一次）
-rm -rf <build_dir>/binary/ascend950/src/fused_qkv_rmsnorm_rope \
-       <build_dir>/binary/ascend950/bin/fused_qkv_rmsnorm_rope
+rm -rf <build_dir>/binary/ascend950/src/fused_qkv_rmsnorm_rope_pa_kv_cache \
+       <build_dir>/binary/ascend950/bin/fused_qkv_rmsnorm_rope_pa_kv_cache
 
 # 若修改了 OpDef（输入/输出签名），opbuild 生成物不会因源码变新而自动重跑，
 # 需一并清理该算子的 autogen 产物后重新构建：
-rm -f  <build_dir>/autogen/aclnn_fused_qkv_rmsnorm_rope.* \
-       <build_dir>/autogen/fused_qkv_rmsnorm_rope_proto.* \
+rm -f  <build_dir>/autogen/aclnn_fused_qkv_rmsnorm_rope_pa_kv_cache.* \
+       <build_dir>/autogen/fused_qkv_rmsnorm_rope_pa_kv_cache_proto.* \
        <build_dir>/autogen/aic-ascend950-ops-info.ini \
        <build_dir>/autogen/aic-ascend950-ops-info.json
-rm -rf <build_dir>/impl/dynamic/fused_qkv_rmsnorm_rope.py \
-       <build_dir>/prepare_build/fused_qkv_rmsnorm_rope
+rm -rf <build_dir>/impl/dynamic/fused_qkv_rmsnorm_rope_pa_kv_cache.py \
+       <build_dir>/prepare_build/fused_qkv_rmsnorm_rope_pa_kv_cache
 
 # 2) 编译并安装算子包
 # 单算子编译：
-bash build.sh -n fused_qkv_rmsnorm_rope -c ascend950 \
+bash build.sh -n fused_qkv_rmsnorm_rope_pa_kv_cache -c ascend950 \
     --no-build-transformer --no-build-flash
-# 或通过 ascend950 默认算子列表全量编译（已登记 fused_qkv_rmsnorm_rope）：
+# 或通过 ascend950 默认算子列表全量编译（已登记 fused_qkv_rmsnorm_rope_pa_kv_cache）：
 bash xllm_ops/build_aclnn.sh "$PWD/xllm_ops" ascend950
 bash output/cann-ops-xllm-custom_linux-aarch64.run --install-path=<install_dir>
 
@@ -658,7 +658,7 @@ export VEND=<install_dir>/vendors/custom_xllm_math
 export ASCEND_CUSTOM_OPP_PATH=$VEND
 export LD_LIBRARY_PATH=$VEND/op_api/lib:$LD_LIBRARY_PATH
 cd test/python_test
-python3 -m pytest -q test_fused_qkv_rmsnorm_rope.py
+python3 -m pytest -q test_fused_qkv_rmsnorm_rope_pa_kv_cache.py
 ```
 
 ## 已知限制与后续工作
@@ -682,14 +682,14 @@ python3 -m pytest -q test_fused_qkv_rmsnorm_rope.py
 | 文件 | 作用 |
 | --- | --- |
 | `CMakeLists.txt` | 算子目录入口，加入 `op_host` 子目录 |
-| `op_host/fused_qkv_rmsnorm_rope_def.cpp` | OpDef：11 输入（5 可选，含 slot_mapping/key_cache/value_cache）、5 输出（2 可选）、4 属性；注册 ascend950 |
-| `op_host/fused_qkv_rmsnorm_rope_infershape.cpp` | 输出形状 `[rows, qHeads*128]` / `[rows, kvHeads*128]`；cache 输出形状透传；dtype 固定 bf16 |
-| `op_host/fused_qkv_rmsnorm_rope_tiling.cpp` | dtype/形状/属性/cache/平台校验、tiling data、workspace 大小、blockDim |
-| `op_host/fused_qkv_rmsnorm_rope_tiling.h` | `FusedQkvRmsnormRopeTilingData` 字段定义（含 cache 相关字段） |
-| `op_host/fused_qkv_rmsnorm_rope_contract.h` | 输入 shape 契约与校验公共函数 |
+| `op_host/fused_qkv_rmsnorm_rope_pa_kv_cache_def.cpp` | OpDef：11 输入（5 可选，含 slot_mapping/key_cache/value_cache）、5 输出（2 可选）、4 属性；注册 ascend950 |
+| `op_host/fused_qkv_rmsnorm_rope_pa_kv_cache_infershape.cpp` | 输出形状 `[rows, qHeads*128]` / `[rows, kvHeads*128]`；cache 输出形状透传；dtype 固定 bf16 |
+| `op_host/fused_qkv_rmsnorm_rope_pa_kv_cache_tiling.cpp` | dtype/形状/属性/cache/平台校验、tiling data、workspace 大小、blockDim |
+| `op_host/fused_qkv_rmsnorm_rope_pa_kv_cache_tiling.h` | `FusedQkvRmsnormRopePaKvCacheTilingData` 字段定义（含 cache 相关字段） |
+| `op_host/fused_qkv_rmsnorm_rope_pa_kv_cache_contract.h` | 输入 shape 契约与校验公共函数 |
 | `op_host/CMakeLists.txt` | A5 编译配置（`CATLASS_ARCH=3510` 与编译选项） |
-| `op_kernel/fused_qkv_rmsnorm_rope_common.h` | `kBlocks/kTileM/kTileN/kTileK/kL1Stages/kWorkspaceSlots` 与 workspace 字节数 |
-| `op_kernel/fused_qkv_rmsnorm_rope.cpp` | mixed kernel：Cube GEMM、Vector norm/rope、cache scatter、任务调度与跨核同步 |
-| `xllm_ops/build_aclnn.sh` | `ascend950` 默认算子列表登记 `fused_qkv_rmsnorm_rope` |
-| `test/python_test/test_fused_qkv_rmsnorm_rope.py` | 85 条 pytest 用例（41 功能 + 4 scatter 功能 + 27 拒绝 + 12 scatter 拒绝 + 1 空 rows） |
-| `test/python_test/RegisterOps.cpp` / `custom_ops.py` | PyTorch 侧绑定与 `fused_qkv_rmsnorm_rope_npu` 封装（含可选 cache 参数） |
+| `op_kernel/fused_qkv_rmsnorm_rope_pa_kv_cache_common.h` | `kBlocks/kTileM/kTileN/kTileK/kL1Stages/kWorkspaceSlots` 与 workspace 字节数 |
+| `op_kernel/fused_qkv_rmsnorm_rope_pa_kv_cache.cpp` | mixed kernel：Cube GEMM、Vector norm/rope、cache scatter、任务调度与跨核同步 |
+| `xllm_ops/build_aclnn.sh` | `ascend950` 默认算子列表登记 `fused_qkv_rmsnorm_rope_pa_kv_cache` |
+| `test/python_test/test_fused_qkv_rmsnorm_rope_pa_kv_cache.py` | 85 条 pytest 用例（41 功能 + 4 scatter 功能 + 27 拒绝 + 12 scatter 拒绝 + 1 空 rows） |
+| `test/python_test/RegisterOps.cpp` / `custom_ops.py` | PyTorch 侧绑定与 `fused_qkv_rmsnorm_rope_pa_kv_cache_npu` 封装（含可选 cache 参数） |

@@ -2,9 +2,9 @@
 #include "register/op_def_registry.h"
 
 namespace ops {
-class FusedQkvRmsnormRope : public OpDef {
+class FusedQkvRmsnormRopePaKvCache : public OpDef {
 public:
-    explicit FusedQkvRmsnormRope(const char* name) : OpDef(name)
+    explicit FusedQkvRmsnormRopePaKvCache(const char* name) : OpDef(name)
     {
         // Inputs: x [1,rows,hidden] BF16, weight [total_hidden,hidden] BF16,
         // q_gamma [128] BF16, k_gamma [128] BF16,
@@ -78,9 +78,9 @@ public:
         OpAICoreConfig config;
         config.DynamicCompileStaticFlag(true)
             .DynamicShapeSupportFlag(true)
-            .ExtendCfgInfo("opFile.value", "fused_qkv_rmsnorm_rope");
+            .ExtendCfgInfo("opFile.value", "fused_qkv_rmsnorm_rope_pa_kv_cache");
         this->AICore().AddConfig("ascend950", config);
     }
 };
-OP_ADD(FusedQkvRmsnormRope);
+OP_ADD(FusedQkvRmsnormRopePaKvCache);
 }  // namespace ops

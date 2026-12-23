@@ -10,7 +10,7 @@
 #endif
 
 #include "kernel_operator.h"
-#include "fused_qkv_rmsnorm_rope_common.h"
+#include "fused_qkv_rmsnorm_rope_pa_kv_cache_common.h"
 
 #include "catlass/arch/arch.hpp"
 #include "catlass/arch/resource.hpp"
@@ -1072,7 +1072,7 @@ class FusedQkvCv final {
 };
 }  // namespace
 
-extern "C" __global__ __aicore__ void fused_qkv_rmsnorm_rope(
+extern "C" __global__ __aicore__ void fused_qkv_rmsnorm_rope_pa_kv_cache(
     GM_ADDR x, GM_ADDR weight, GM_ADDR qGamma, GM_ADDR kGamma,
     GM_ADDR cosSinCache, GM_ADDR positions, GM_ADDR qBias, GM_ADDR kBias,
     GM_ADDR slotMapping, GM_ADDR keyCache, GM_ADDR valueCache,

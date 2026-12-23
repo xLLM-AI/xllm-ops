@@ -1421,7 +1421,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> split_qkv_norm_rope_impl_npu(
   return std::make_tuple(q, k, v);
 }
 
-std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_qkv_rmsnorm_rope_impl_npu(
+std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_qkv_rmsnorm_rope_pa_kv_cache_impl_npu(
     const at::Tensor& x,
     const at::Tensor& weight,
     const at::Tensor& q_gamma,
@@ -1444,7 +1444,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_qkv_rmsnorm_rope_impl_npu(
   at::Tensor k = at::empty({rows, kv_heads * kHeadDim}, x.options());
   at::Tensor v = at::empty({rows, kv_heads * kHeadDim}, x.options());
   if (rows != 0) {
-    EXEC_NPU_CMD(aclnnFusedQkvRmsnormRope,
+    EXEC_NPU_CMD(aclnnFusedQkvRmsnormRopePaKvCache,
                  x,
                  weight,
                  q_gamma,
@@ -3261,9 +3261,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("split_qkv_norm_rope",
         &split_qkv_norm_rope_impl_npu,
         "split_qkv_norm_rope");
-  m.def("fused_qkv_rmsnorm_rope",
-        &fused_qkv_rmsnorm_rope_impl_npu,
-        "fused_qkv_rmsnorm_rope");
+  m.def("fused_qkv_rmsnorm_rope_pa_kv_cache",
+        &fused_qkv_rmsnorm_rope_pa_kv_cache_impl_npu,
+        "fused_qkv_rmsnorm_rope_pa_kv_cache");
   m.def("qkv_part_rmsnorm_rope",
         &qkv_part_rmsnorm_rope_impl_npu,
         "qkv_part_rmsnorm_rope");

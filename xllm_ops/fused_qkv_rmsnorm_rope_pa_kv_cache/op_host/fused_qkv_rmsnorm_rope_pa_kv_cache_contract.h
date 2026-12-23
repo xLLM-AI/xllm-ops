@@ -6,7 +6,7 @@
 #include <limits>
 
 #include "exe_graph/runtime/shape.h"
-#include "../op_kernel/fused_qkv_rmsnorm_rope_common.h"
+#include "../op_kernel/fused_qkv_rmsnorm_rope_pa_kv_cache_common.h"
 
 namespace fqrr {
 struct HeadGeometry {

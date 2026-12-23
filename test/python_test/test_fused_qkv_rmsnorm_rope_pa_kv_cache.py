@@ -66,9 +66,9 @@ def _make_positions(rows, pos_mode, max_pos):
     return pos
 
 
-def fused_qkv_rmsnorm_rope_torch(x, weight, q_gamma, k_gamma, cos_sin_cache,
-                                 positions, q_bias, k_bias, q_heads,
-                                 kv_heads, rope_dim, has_bias, row_ids=None):
+def fused_qkv_rmsnorm_rope_pa_kv_cache_torch(
+        x, weight, q_gamma, k_gamma, cos_sin_cache, positions, q_bias, k_bias,
+        q_heads, kv_heads, rope_dim, has_bias, row_ids=None):
     """Reference matching kernel semantics: bf16 projection output, fp32
     RMSNorm/RoPE, final bf16 output; V is the raw bf16 projection."""
     if row_ids is not None:
@@ -182,9 +182,9 @@ def _sample_rows(rows):
 @pytest.mark.parametrize(
     "name,rows,hidden,q_heads,kv_heads,rope_dim,has_bias,pos_mode,max_pos,full_ref",
     CASES)
-def test_fused_qkv_rmsnorm_rope(name, rows, hidden, q_heads, kv_heads,
-                                rope_dim, has_bias, pos_mode, max_pos,
-                                full_ref):
+def test_fused_qkv_rmsnorm_rope_pa_kv_cache(
+        name, rows, hidden, q_heads, kv_heads, rope_dim, has_bias, pos_mode,
+        max_pos, full_ref):
     if not _get_device():
         return
 
@@ -204,11 +204,11 @@ def test_fused_qkv_rmsnorm_rope(name, rows, hidden, q_heads, kv_heads,
         k_bias = None
 
     row_ids = None if full_ref else _sample_rows(rows)
-    q_ref, k_ref, v_ref = fused_qkv_rmsnorm_rope_torch(
+    q_ref, k_ref, v_ref = fused_qkv_rmsnorm_rope_pa_kv_cache_torch(
         x, weight, q_gamma, k_gamma, cos_sin_cache, positions, q_bias, k_bias,
         q_heads, kv_heads, rope_dim, has_bias, row_ids=row_ids)
 
-    q_npu, k_npu, v_npu = custom_ops.fused_qkv_rmsnorm_rope_npu(
+    q_npu, k_npu, v_npu = custom_ops.fused_qkv_rmsnorm_rope_pa_kv_cache_npu(
         x.npu(),
         weight.npu(),
         q_gamma.npu(),
@@ -279,7 +279,7 @@ REJECT_CASES = [
 
 
 @pytest.mark.parametrize("name,overrides", REJECT_CASES)
-def test_fused_qkv_rmsnorm_rope_reject_invalid(name, overrides):
+def test_fused_qkv_rmsnorm_rope_pa_kv_cache_reject_invalid(name, overrides):
     if not _get_device():
         return
 
@@ -326,7 +326,7 @@ def test_fused_qkv_rmsnorm_rope_reject_invalid(name, overrides):
         k_bias = None
 
     with pytest.raises((RuntimeError, AssertionError)):
-        custom_ops.fused_qkv_rmsnorm_rope_npu(
+        custom_ops.fused_qkv_rmsnorm_rope_pa_kv_cache_npu(
             x.npu(), weight.npu(), q_gamma.npu(), k_gamma.npu(),
             cos_sin_cache.npu(), positions.npu(), q_bias, k_bias,
             q_heads, kv_heads, rope_dim, has_bias)
@@ -346,7 +346,7 @@ SCATTER_CASES = [
 @pytest.mark.parametrize(
     "name,rows,kv_heads,rope_dim,has_bias,num_blocks,block_size,slot_dtype,full_ref",
     SCATTER_CASES)
-def test_fused_qkv_rmsnorm_rope_scatter_cache(
+def test_fused_qkv_rmsnorm_rope_pa_kv_cache_scatter_cache(
         name, rows, kv_heads, rope_dim, has_bias, num_blocks, block_size,
         slot_dtype, full_ref):
     if not _get_device():
@@ -385,13 +385,13 @@ def test_fused_qkv_rmsnorm_rope_scatter_cache(
     value_cache_ref = value_cache.clone()
 
     row_ids = None if full_ref else _sample_rows(rows)
-    q_ref, k_ref, v_ref = fused_qkv_rmsnorm_rope_torch(
+    q_ref, k_ref, v_ref = fused_qkv_rmsnorm_rope_pa_kv_cache_torch(
         x, weight, q_gamma, k_gamma, cos_sin_cache, positions, q_bias, k_bias,
         q_heads, kv_heads, rope_dim, has_bias, row_ids=row_ids)
     if row_ids is None:
         k_all, v_all = k_ref, v_ref
     else:
-        k_all, v_all = fused_qkv_rmsnorm_rope_torch(
+        k_all, v_all = fused_qkv_rmsnorm_rope_pa_kv_cache_torch(
             x, weight, q_gamma, k_gamma, cos_sin_cache, positions, q_bias,
             k_bias, q_heads, kv_heads, rope_dim, has_bias)[1:3]
     flat_k = key_cache_ref.view(-1, kv_heads * HEAD_DIM)
@@ -404,7 +404,7 @@ def test_fused_qkv_rmsnorm_rope_scatter_cache(
 
     key_cache_npu = key_cache.npu()
     value_cache_npu = value_cache.npu()
-    q_npu, k_npu, v_npu = custom_ops.fused_qkv_rmsnorm_rope_npu(
+    q_npu, k_npu, v_npu = custom_ops.fused_qkv_rmsnorm_rope_pa_kv_cache_npu(
         x.npu(), weight.npu(), q_gamma.npu(), k_gamma.npu(),
         cos_sin_cache.npu(), positions.npu(),
         None if q_bias is None else q_bias.npu(),
@@ -450,7 +450,7 @@ SCATTER_REJECT_CASES = [
 
 
 @pytest.mark.parametrize("name,overrides", SCATTER_REJECT_CASES)
-def test_fused_qkv_rmsnorm_rope_scatter_reject_invalid(name, overrides):
+def test_fused_qkv_rmsnorm_rope_pa_kv_cache_scatter_reject_invalid(name, overrides):
     if not _get_device():
         return
 
@@ -480,7 +480,7 @@ def test_fused_qkv_rmsnorm_rope_scatter_reject_invalid(name, overrides):
     value_cache_arg = value_cache.npu() if overrides.get("pass_value_cache", True) else None
 
     with pytest.raises((RuntimeError, AssertionError)):
-        custom_ops.fused_qkv_rmsnorm_rope_npu(
+        custom_ops.fused_qkv_rmsnorm_rope_pa_kv_cache_npu(
             x.npu(), weight.npu(), gamma.npu(), gamma.npu(),
             cos_sin_cache.npu(), positions.npu(), None, None,
             q_heads, kv_heads, rope_dim, 0,
@@ -490,7 +490,7 @@ def test_fused_qkv_rmsnorm_rope_scatter_reject_invalid(name, overrides):
         torch.npu.synchronize()
 
 
-def test_fused_qkv_rmsnorm_rope_empty_rows():
+def test_fused_qkv_rmsnorm_rope_pa_kv_cache_empty_rows():
     """rows=0 short-circuits in the aclnn wrapper and returns empty outputs."""
     if not _get_device():
         return
@@ -503,7 +503,7 @@ def test_fused_qkv_rmsnorm_rope_empty_rows():
     cos_sin_cache = torch.zeros(64, rope_dim * 2, dtype=torch.float32)
     positions = torch.zeros(rows, dtype=torch.int64)
 
-    q_npu, k_npu, v_npu = custom_ops.fused_qkv_rmsnorm_rope_npu(
+    q_npu, k_npu, v_npu = custom_ops.fused_qkv_rmsnorm_rope_pa_kv_cache_npu(
         x.npu(), weight.npu(), gamma.npu(), gamma.npu(),
         cos_sin_cache.npu(), positions.npu(), None, None,
         q_heads, kv_heads, rope_dim, 0)

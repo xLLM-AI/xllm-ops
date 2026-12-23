@@ -4,15 +4,15 @@
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 
-#include "fused_qkv_rmsnorm_rope_contract.h"
-#include "fused_qkv_rmsnorm_rope_tiling.h"
+#include "fused_qkv_rmsnorm_rope_pa_kv_cache_contract.h"
+#include "fused_qkv_rmsnorm_rope_pa_kv_cache_tiling.h"
 #include "log/ops_log.h"
 
 namespace optiling {
 namespace {
 using namespace fqrr;
 
-constexpr const char* kOpName = "FusedQkvRmsnormRope";
+constexpr const char* kOpName = "FusedQkvRmsnormRopePaKvCache";
 constexpr int64_t kMaxHeads =
     static_cast<int64_t>(std::numeric_limits<int32_t>::max()) / kHeadDim;
 
@@ -412,7 +412,7 @@ ge::graphStatus Tiling(gert::TilingContext* context)
         OPS_LOG_E(kOpName, "workspace or raw tiling buffer is null");
         return ge::GRAPH_FAILED;
     }
-    FusedQkvRmsnormRopeTilingData data;
+    FusedQkvRmsnormRopePaKvCacheTilingData data;
     data.set_rows(static_cast<int32_t>(x->GetStorageShape().GetDim(1)));
     data.set_hiddenSize(static_cast<int32_t>(weight->GetStorageShape().GetDim(1)));
     data.set_qHeads(static_cast<int32_t>(qHeads));
@@ -442,5 +442,5 @@ ge::graphStatus Tiling(gert::TilingContext* context)
 }
 }  // namespace
 
-IMPL_OP_OPTILING(FusedQkvRmsnormRope).Tiling(Tiling);
+IMPL_OP_OPTILING(FusedQkvRmsnormRopePaKvCache).Tiling(Tiling);
 }  // namespace optiling
