@@ -117,6 +117,7 @@ elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
         "add_rms_norm_bias"
         "gamma_add_rms_norm"
         "fused_gated_inject_group_rms_norm"
+        "fused_gdn_conv_qkv_gate"
         "lightning_indexer_quant"
         "compressor"
         "quant_lightning_indexer"  ## 已在 CANN 中内置
@@ -214,6 +215,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "add_rms_norm_bias"
         "gamma_add_rms_norm"
         "fused_gated_inject_group_rms_norm"
+        "fused_gdn_conv_qkv_gate"
         "rms_norm_channels"
         "lightning_indexer_quant"
         "lightning_indexer_quant_metadata"
@@ -351,6 +353,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "add_rms_norm_bias"
         "gamma_add_rms_norm"
         "fused_gated_inject_group_rms_norm"
+        "fused_gdn_conv_qkv_gate"
         "lightning_indexer_quant" 
         "lightning_indexer_quant_metadata"
         "compressor"

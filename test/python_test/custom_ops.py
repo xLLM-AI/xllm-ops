@@ -949,6 +949,7 @@ def lightning_indexer_quant_metadata_npu(aslq, aslk,
         batch_size, max_seq_q, max_seq_k,
         layout_query, layout_key,
         sparse_count, sparse_mode, is_fd, pre_token, next_token, cmp_ratio)
+
 # fused_gated_inject_group_rms_norm: Zero-workspace gated residual inject + GroupRMSNorm.
 def fused_gated_inject_group_rms_norm_npu(
     residual,
@@ -965,4 +966,42 @@ def fused_gated_inject_group_rms_norm_npu(
         weight,
         epsilon,
         add_gamma_offset,
+    )
+
+# fused_gdn_conv_qkv_gate: Fused GDN causal Conv1d + SiLU + Q/K/V split + (g, beta) gate.
+def fused_gdn_conv_qkv_gate_npu(
+    qkv,
+    conv_weight,
+    conv_cache,
+    cu_seqlens,
+    conv_read_indices,
+    conv_write_indices,
+    initial_state,
+    a,
+    b,
+    a_log,
+    dt_bias,
+    key_dim,
+    value_dim,
+    compute_gate=True,
+    cache_col_offset=0,
+    inplace_cache=True,
+):
+    return custom_ops_lib.fused_gdn_conv_qkv_gate(
+        qkv,
+        conv_weight,
+        conv_cache,
+        cu_seqlens,
+        conv_read_indices,
+        conv_write_indices,
+        initial_state,
+        a,
+        b,
+        a_log,
+        dt_bias,
+        key_dim,
+        value_dim,
+        compute_gate,
+        cache_col_offset,
+        inplace_cache,
     )

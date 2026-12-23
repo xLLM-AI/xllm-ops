@@ -3271,6 +3271,60 @@ fused_gated_inject_group_rms_norm_impl_npu(const at::Tensor& residual,
   return std::make_tuple(normed, residual_out);
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+fused_gdn_conv_qkv_gate_impl_npu(const at::Tensor& qkv,
+                                 const at::Tensor& conv_weight,
+                                 const at::Tensor& conv_cache,
+                                 const at::Tensor& cu_seqlens,
+                                 const at::Tensor& conv_read_indices,
+                                 const at::Tensor& conv_write_indices,
+                                 const at::Tensor& initial_state,
+                                 const at::Tensor& a,
+                                 const at::Tensor& b,
+                                 const at::Tensor& a_log,
+                                 const at::Tensor& dt_bias,
+                                 int64_t key_dim,
+                                 int64_t value_dim,
+                                 bool compute_gate,
+                                 int64_t cache_col_offset,
+                                 bool inplace_cache) {
+  TORCH_CHECK(qkv.dim() == 2, "qkv must be 2D [T, conv_dim]");
+  TORCH_CHECK(a.dim() == 2, "a must be 2D [T, num_value_heads]");
+  const int64_t T = qkv.size(0);
+  const int64_t Hv = a.size(1);
+  auto opts = qkv.options();
+  at::Tensor q_out = at::empty({T, key_dim}, opts);
+  at::Tensor k_out = at::empty({T, key_dim}, opts);
+  at::Tensor v_out = at::empty({T, value_dim}, opts);
+  at::Tensor g_out = at::empty({T, Hv}, opts);
+  at::Tensor beta_out = at::empty({T, Hv}, opts);
+  at::Tensor conv_cache_out = inplace_cache ? conv_cache : conv_cache.clone();
+
+  EXEC_NPU_CMD(aclnnFusedGdnConvQkvGate,
+               qkv,
+               conv_weight,
+               conv_cache,
+               cu_seqlens,
+               conv_read_indices,
+               conv_write_indices,
+               initial_state,
+               a,
+               b,
+               a_log,
+               dt_bias,
+               key_dim,
+               value_dim,
+               compute_gate,
+               cache_col_offset,
+               q_out,
+               k_out,
+               v_out,
+               g_out,
+               beta_out,
+               conv_cache_out);
+  return std::make_tuple(q_out, k_out, v_out, g_out, beta_out, conv_cache_out);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   register_mega_kda_ops(m);
   register_xvae_ops(m);
@@ -3446,6 +3500,25 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         pybind11::arg("weight"),
         pybind11::arg("epsilon") = 1e-6,
         pybind11::arg("add_gamma_offset") = true);
+  m.def("fused_gdn_conv_qkv_gate",
+        &fused_gdn_conv_qkv_gate_impl_npu,
+        "fused_gdn_conv_qkv_gate",
+        pybind11::arg("qkv"),
+        pybind11::arg("conv_weight"),
+        pybind11::arg("conv_cache"),
+        pybind11::arg("cu_seqlens"),
+        pybind11::arg("conv_read_indices"),
+        pybind11::arg("conv_write_indices"),
+        pybind11::arg("initial_state"),
+        pybind11::arg("a"),
+        pybind11::arg("b"),
+        pybind11::arg("a_log"),
+        pybind11::arg("dt_bias"),
+        pybind11::arg("key_dim"),
+        pybind11::arg("value_dim"),
+        pybind11::arg("compute_gate") = true,
+        pybind11::arg("cache_col_offset") = 0,
+        pybind11::arg("inplace_cache") = true);
 }
 
 TORCH_LIBRARY_FRAGMENT(xllm_ops, ops) {
