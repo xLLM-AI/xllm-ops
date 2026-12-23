@@ -3249,6 +3249,28 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> qkv_projection_rmsnor
 
 } // namespace xllm_ops
 
+std::tuple<at::Tensor, at::Tensor>
+fused_gated_inject_group_rms_norm_impl_npu(const at::Tensor& residual,
+                                           const at::Tensor& output,
+                                           const at::Tensor& gate,
+                                           const at::Tensor& weight,
+                                           double epsilon,
+                                           bool add_gamma_offset) {
+  at::Tensor normed = at::empty(residual.sizes(), residual.options());
+  at::Tensor residual_out = at::empty(residual.sizes(), residual.options());
+
+  EXEC_NPU_CMD(aclnnFusedGatedInjectGroupRmsNorm,
+               residual,
+               output,
+               gate,
+               weight,
+               epsilon,
+               add_gamma_offset,
+               normed,
+               residual_out);
+  return std::make_tuple(normed, residual_out);
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   register_mega_kda_ops(m);
   register_xvae_ops(m);
@@ -3415,6 +3437,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("sparse_attn_sharedkv_metadata", &sparse_attn_sharedkv_metadata_impl_npu, "sparse_attn_sharedkv_metadata");
   m.def("quant_lightning_indexer_metadata", &quant_lightning_indexer_metadata_impl_npu, "quant_lightning_indexer_metadata");
   m.def("lightning_indexer_quant_metadata", &lightning_indexer_quant_metadata_impl_npu, "lightning_indexer_quant_metadata");
+  m.def("fused_gated_inject_group_rms_norm",
+        &fused_gated_inject_group_rms_norm_impl_npu,
+        "fused_gated_inject_group_rms_norm",
+        pybind11::arg("residual"),
+        pybind11::arg("output"),
+        pybind11::arg("gate"),
+        pybind11::arg("weight"),
+        pybind11::arg("epsilon") = 1e-6,
+        pybind11::arg("add_gamma_offset") = true);
 }
 
 TORCH_LIBRARY_FRAGMENT(xllm_ops, ops) {
