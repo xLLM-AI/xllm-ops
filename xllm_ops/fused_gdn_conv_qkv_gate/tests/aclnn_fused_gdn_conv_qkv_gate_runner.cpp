@@ -46,6 +46,17 @@ int64_t Nonnegative(const std::string &text, const std::string &name)
     return value;
 }
 
+int64_t SignedInt64(const std::string &text, const std::string &name)
+{
+    int64_t value = 0;
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    if (result.ec != std::errc{} || result.ptr != end) {
+        throw std::runtime_error(name + " must be a full int64 integer: " + text);
+    }
+    return value;
+}
+
 int Count(const std::string &text, const std::string &name)
 {
     const auto number = Nonnegative(text, name);
@@ -74,6 +85,18 @@ struct Options {
     int warmup = 0;
     int iterations = 1;
     bool dumpInputs = false;
+    // Host-validation-only mode (--validate-col-offset): override operator
+    // attributes with arbitrary (including illegal) int64 values and report
+    // the public ACLNN host status without ever launching the kernel. The
+    // manifest parser cannot express negative or extreme attribute values
+    // (Nonnegative), so these overrides are the only path that reaches the
+    // ACLNN API with them.
+    bool validateHost = false;
+    int64_t colOverride = 0;
+    bool hasKeyDimOverride = false;
+    int64_t keyDimOverride = 0;
+    bool hasValueDimOverride = false;
+    int64_t valueDimOverride = 0;
 };
 
 Options ParseOptions(int argc, char **argv)
@@ -86,7 +109,8 @@ Options ParseOptions(int argc, char **argv)
             continue;
         }
         if (flag != "--manifest" && flag != "--output-dir" && flag != "--device" && flag != "--warmup" &&
-            flag != "--iterations") {
+            flag != "--iterations" && flag != "--validate-col-offset" && flag != "--validate-key-dim" &&
+            flag != "--validate-value-dim") {
             throw std::runtime_error("unknown option: " + flag);
         }
         if (++i == argc) {
@@ -100,6 +124,15 @@ Options ParseOptions(int argc, char **argv)
             opts.device = Count(argv[i], flag);
         } else if (flag == "--warmup") {
             opts.warmup = Count(argv[i], flag);
+        } else if (flag == "--validate-col-offset") {
+            opts.validateHost = true;
+            opts.colOverride = SignedInt64(argv[i], flag);
+        } else if (flag == "--validate-key-dim") {
+            opts.hasKeyDimOverride = true;
+            opts.keyDimOverride = SignedInt64(argv[i], flag);
+        } else if (flag == "--validate-value-dim") {
+            opts.hasValueDimOverride = true;
+            opts.valueDimOverride = SignedInt64(argv[i], flag);
         } else {
             opts.iterations = Count(argv[i], flag);
         }
@@ -441,6 +474,114 @@ void SaveReport(const Options &opts, const Report &report)
     binary.close();
 }
 
+struct HostValidation {
+    int32_t status = 0;
+    bool accepted = false;
+    uint64_t workspaceBytes = 0;
+    std::string message;
+};
+
+std::string JsonEscape(const std::string &text)
+{
+    std::string out;
+    out.reserve(text.size());
+    for (const char c : text) {
+        switch (c) {
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            default:
+                out += c;
+        }
+    }
+    return out;
+}
+
+// Exercise only the public ACLNN host path (InferShape + tiling inside
+// aclnnFusedGdnConvQkvGateGetWorkspaceSize) with the requested attribute
+// values. The kernel launch API is deliberately never called, so illegal
+// attributes can be regression-tested without starting any device work.
+HostValidation ValidateHostOnly(const Options &opts, const Case &spec)
+{
+    const auto &qkv = spec.inputs.at("qkv");
+    const auto &a = spec.inputs.at("a");
+    if (qkv.shape.size() != 2 || a.shape.size() != 2) {
+        throw std::runtime_error("qkv and a must both have rank 2 to derive the output shapes");
+    }
+    const int64_t tokens = qkv.shape[0];
+    const std::array<std::vector<int64_t>, 5> outputShapes = {
+        std::vector<int64_t>{tokens, spec.keyDim}, {tokens, spec.keyDim}, {tokens, spec.valueDim}, a.shape, a.shape};
+    fs::create_directories(opts.output);
+
+    const Runtime runtime(opts.device >= 0 ? opts.device : spec.device);
+    std::array<BufferTensor, kInputs.size()> inputs;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+        // Descriptors and buffers only; host validation never reads tensor data.
+        inputs[i].Init(spec.inputs.at(kInputs[i]));
+    }
+    // Output descriptors only: placeholder storage backs even intentionally
+    // huge shapes whose byte size would not be allocatable.
+    std::array<TensorHandle, kOutputs.size() - 1> outputs;
+    std::array<DeviceBuffer, kOutputs.size() - 1> outputStorage;
+    for (size_t i = 0; i < outputs.size(); ++i) {
+        outputStorage[i] = Allocate(16);
+        outputs[i] = MakeTensor(TensorSpec{qkv.type, outputShapes[i], {}}, outputStorage[i].get());
+    }
+
+    HostValidation result;
+    aclOpExecutor *executor = nullptr;
+    uint64_t bytes = 0;
+    const auto *const cacheTensor = inputs[kCache].tensor.get();
+    result.status = aclnnFusedGdnConvQkvGateGetWorkspaceSize(inputs[0].tensor.get(), inputs[1].tensor.get(),
+        cacheTensor, inputs[3].tensor.get(), inputs[4].tensor.get(), inputs[5].tensor.get(), inputs[6].tensor.get(),
+        inputs[7].tensor.get(), inputs[8].tensor.get(), inputs[9].tensor.get(), inputs[10].tensor.get(),
+        spec.keyDim, spec.valueDim, spec.computeGate, spec.colOffset, outputs[0].get(), outputs[1].get(),
+        outputs[2].get(), outputs[3].get(), outputs[4].get(), cacheTensor, &bytes, &executor);
+    result.accepted = result.status == ACL_SUCCESS;
+    result.workspaceBytes = result.accepted ? bytes : 0;
+    if (result.accepted && executor != nullptr) {
+        // This mode never launches the executor, so release it here.
+        (void)aclDestroyAclOpExecutor(executor);
+    }
+    const char *detail = aclGetRecentErrMsg();
+    if (detail && *detail) {
+        result.message = detail;
+    }
+    return result;
+}
+
+void SaveValidationReport(const Options &opts, const Case &spec, const HostValidation &result)
+{
+    std::ofstream meta(opts.output / "host_validation.json");
+    meta.exceptions(std::ios::badbit | std::ios::failbit);
+    meta << "{\n  \"mode\": \"host_validation_only\""
+         << ",\n  \"kernel_launched\": false"
+         << ",\n  \"cache_col_offset\": " << spec.colOffset
+         << ",\n  \"key_dim\": " << spec.keyDim
+         << ",\n  \"value_dim\": " << spec.valueDim
+         << ",\n  \"compute_gate\": " << (spec.computeGate ? "true" : "false")
+         << ",\n  \"host_status\": " << result.status
+         << ",\n  \"host_accepted\": " << (result.accepted ? "true" : "false")
+         << ",\n  \"workspace_bytes\": " << result.workspaceBytes
+         << ",\n  \"host_message\": \"" << JsonEscape(result.message) << "\"\n}\n";
+    meta.close();
+    std::cout << "HOST_VALIDATE col_offset=" << spec.colOffset << " key_dim=" << spec.keyDim
+              << " value_dim=" << spec.valueDim << " status=" << result.status
+              << " accepted=" << (result.accepted ? 1 : 0) << " message=\"" << result.message << "\"\n";
+}
+
 void Run(const Options &opts, const Case &spec)
 {
     const auto &qkv = spec.inputs.at("qkv");
@@ -573,13 +714,33 @@ int main(int argc, char **argv)
     if (argc == 2 && std::string(argv[1]) == "--help") {
         std::cout << "Usage: aclnn_fused_gdn_conv_qkv_gate_runner --manifest FILE --output-dir DIR\n"
             "  [--device N] [--warmup N] [--iterations N] [--dump-inputs]\n"
+            "  [--validate-col-offset SIGNED_INT64 [--validate-key-dim SIGNED_INT64]\n"
+            "   [--validate-value-dim SIGNED_INT64]]\n"
             "Manifest rows (tab-separated): ATTR VALUE or INPUT DTYPE SHAPE_CSV BINARY_PATH\n"
-            "Relative input paths are resolved against the manifest directory.\n";
+            "Relative input paths are resolved against the manifest directory.\n"
+            "--validate-col-offset switches to host-validation-only mode: the signed\n"
+            "int64 values override the operator attributes and only the public ACLNN\n"
+            "GetWorkspaceSize host path runs; the device kernel is never launched and\n"
+            "host_validation.json records the host status and message.\n";
         return 0;
     }
     try {
         const auto opts = ParseOptions(argc, argv);
-        const auto spec = ReadCase(opts.manifest);
+        Case spec = ReadCase(opts.manifest);
+        if (opts.validateHost) {
+            // Signed overrides are applied after manifest parsing, whose
+            // attribute parser only accepts non-negative values.
+            spec.colOffset = opts.colOverride;
+            if (opts.hasKeyDimOverride) {
+                spec.keyDim = opts.keyDimOverride;
+            }
+            if (opts.hasValueDimOverride) {
+                spec.valueDim = opts.valueDimOverride;
+            }
+            const auto result = ValidateHostOnly(opts, spec);
+            SaveValidationReport(opts, spec, result);
+            return 0;
+        }
         if (opts.dumpInputs) {
             for (const auto *name : kInputs) {
                 const auto &tensor = spec.inputs.at(name);

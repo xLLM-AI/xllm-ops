@@ -63,7 +63,6 @@ ge::graphStatus CheckInputShapes(gert::TilingContext *context, int64_t &numToken
         OP_LOGE("FusedGdnConvQkvGate", "Unexpected input rank.");
         return ge::GRAPH_FAILED;
     }
-    convDim = 2 * keyDim + valueDim;
     numTokens = qkvS.GetDim(0);
     numSeqs = cuS.GetDim(0) - 1;
     kernelSize = weightS.GetDim(0);
@@ -81,19 +80,35 @@ ge::graphStatus CheckInputShapes(gert::TilingContext *context, int64_t &numToken
         OP_LOGE("FusedGdnConvQkvGate", "key_dim and value_dim must be positive.");
         return ge::GRAPH_FAILED;
     }
+    // Form 2*key_dim + value_dim only after proving the sum cannot overflow.
+    if (keyDim > (INT64_MAX - valueDim) / 2) {
+        OP_LOGE("FusedGdnConvQkvGate", "2*key_dim + value_dim overflows int64, key_dim=%ld, value_dim=%ld.",
+            (long)keyDim, (long)valueDim);
+        return ge::GRAPH_FAILED;
+    }
+    convDim = 2 * keyDim + valueDim;
+    // cache_col_offset selects the cache column window; reject negative
+    // offsets here, before any cache address math, and bound the window with
+    // subtraction because the sum form can overflow int64.
+    if (cacheColOffset < 0) {
+        OP_LOGE("FusedGdnConvQkvGate", "cache_col_offset must be non-negative, got %ld.", (long)cacheColOffset);
+        return ge::GRAPH_FAILED;
+    }
+    if (cacheColOffset > cacheS.GetDim(2) || convDim > cacheS.GetDim(2) - cacheColOffset) {
+        OP_LOGE("FusedGdnConvQkvGate", "conv_cache dim2 (%ld) too small for cache_col_offset (%ld) + conv_dim (%ld).",
+            (long)cacheS.GetDim(2), (long)cacheColOffset, (long)convDim);
+        return ge::GRAPH_FAILED;
+    }
     if (weightS.GetDim(1) != convDim || qkvS.GetDim(1) != convDim) {
         OP_LOGE("FusedGdnConvQkvGate", "qkv/conv_weight last dim must equal 2*key_dim + value_dim = %ld.",
             (long)convDim);
         return ge::GRAPH_FAILED;
     }
-    if (cacheS.GetDim(1) + 1 < kernelSize) {
+    // kernel_size is already validated in [1, kMaxConvKernelSize], so the
+    // subtraction form cannot underflow; the sum form could overflow.
+    if (kernelSize - 1 > cacheS.GetDim(1)) {
         OP_LOGE("FusedGdnConvQkvGate", "conv_cache dim1 (%ld) must be >= kernel_size - 1 (%ld).",
             (long)cacheS.GetDim(1), (long)(kernelSize - 1));
-        return ge::GRAPH_FAILED;
-    }
-    if (cacheS.GetDim(2) < cacheColOffset + convDim) {
-        OP_LOGE("FusedGdnConvQkvGate", "conv_cache dim2 (%ld) must cover cache_col_offset + conv_dim (%ld).",
-            (long)cacheS.GetDim(2), (long)(cacheColOffset + convDim));
         return ge::GRAPH_FAILED;
     }
     if (riS.GetDim(0) != numSeqs || wiS.GetDim(0) != numSeqs || iniS.GetDim(0) != numSeqs) {

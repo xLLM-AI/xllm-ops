@@ -861,9 +861,21 @@ private:
             auto av=gaQue_.template AllocTensor<T>(); auto bv=gbQue_.template AllocTensor<T>();CopyRowIn(av,aGm_,off,n);CopyRowIn(bv,bGm_,off,n);gaQue_.EnQue(av);gbQue_.EnQue(bv);av=gaQue_.template DeQue<T>();bv=gbQue_.template DeQue<T>();
             if constexpr(sizeof(T)==2){Cast(fAUb_,av,RoundMode::CAST_NONE,n);Cast(fBUb_,bv,RoundMode::CAST_NONE,n);}else{Adds(fAUb_,av,0.f,n);Adds(fBUb_,bv,0.f,n);}PipeBarrier<PIPE_V>();
             Add(fAUb_,fAUb_,dtBiasUb_,n);Muls(fBUb_,fBUb_,-1.f,n);PipeBarrier<PIPE_V>();
-            Abs(fTUb_,fAUb_,n);Maxs(fOUb_,fAUb_,0.f,n);Exp(fBUb_,fBUb_,n);PipeBarrier<PIPE_V>();Muls(fTUb_,fTUb_,-1.f,n);Adds(fBUb_,fBUb_,1.f,n);PipeBarrier<PIPE_V>();Exp(fTUb_,fTUb_,n);Duplicate(fAUb_,1.f,n);PipeBarrier<PIPE_V>();Adds(fTUb_,fTUb_,1.f,n);Div(fBUb_,fAUb_,fBUb_,n);PipeBarrier<PIPE_V>();Ln(fTUb_,fTUb_,n);PipeBarrier<PIPE_V>();Add(fOUb_,fOUb_,fTUb_,n);PipeBarrier<PIPE_V>();Mul(fOUb_,fOUb_,negExpAUb_,n);PipeBarrier<PIPE_V>();
-            auto gs=gStQue_.template AllocTensor<T>();auto bs=bStQue_.template AllocTensor<T>();
-            if constexpr(sizeof(T)==2){Cast(gs,fOUb_,RoundMode::CAST_RINT,n);Cast(bs,fBUb_,RoundMode::CAST_RINT,n);}else{Adds(gs,fOUb_,0.f,n);Adds(bs,fBUb_,0.f,n);}PipeBarrier<PIPE_ALL>();CopyOutRow(gOutGm_,off,gs,0,n);CopyOutRow(betaOutGm_,off,bs,0,n);PipeBarrier<PIPE_ALL>();gStQue_.FreeTensor(gs);bStQue_.FreeTensor(bs);gaQue_.FreeTensor(av);gbQue_.FreeTensor(bv);
+            // Softplus(x) = max(x,0) + log1p(exp(-|x|)), u = exp(-|x|) in (0,1].
+            // A plain Ln(1+u) collapses to 0 once u < 2^-24 (fl(1+u) rounds to
+            // 1) and -exp(a_log) then amplifies the lost tail (e.g. a=-20,
+            // a_log=20 must give about -1, not 0), so the tail is recovered
+            // exactly: hi = fl(1+u), lo = u - (hi-1) with both differences
+            // Sterbenz-exact, and log1p(u) = Ln(hi) + lo keeps full fp32
+            // accuracy down to u = 0. beta is finished and parked in its
+            // output slot first so fBUb_ can hold log1p scratch without a
+            // fifth gate buffer.
+            Abs(fTUb_,fAUb_,n);Maxs(fOUb_,fAUb_,0.f,n);Exp(fBUb_,fBUb_,n);PipeBarrier<PIPE_V>();Muls(fTUb_,fTUb_,-1.f,n);Adds(fBUb_,fBUb_,1.f,n);PipeBarrier<PIPE_V>();Exp(fTUb_,fTUb_,n);Duplicate(fAUb_,1.f,n);PipeBarrier<PIPE_V>();Div(fBUb_,fAUb_,fBUb_,n);PipeBarrier<PIPE_V>();
+            auto bsEarly=bStQue_.template AllocTensor<T>();
+            if constexpr(sizeof(T)==2){Cast(bsEarly,fBUb_,RoundMode::CAST_RINT,n);}else{Adds(bsEarly,fBUb_,0.f,n);}PipeBarrier<PIPE_ALL>();
+            Adds(fAUb_,fTUb_,1.f,n);PipeBarrier<PIPE_V>();Adds(fBUb_,fAUb_,-1.f,n);PipeBarrier<PIPE_V>();Sub(fTUb_,fTUb_,fBUb_,n);PipeBarrier<PIPE_V>();Ln(fAUb_,fAUb_,n);PipeBarrier<PIPE_V>();Add(fTUb_,fTUb_,fAUb_,n);PipeBarrier<PIPE_V>();Add(fOUb_,fOUb_,fTUb_,n);PipeBarrier<PIPE_V>();Mul(fOUb_,fOUb_,negExpAUb_,n);PipeBarrier<PIPE_V>();
+            auto gs=gStQue_.template AllocTensor<T>();
+            if constexpr(sizeof(T)==2){Cast(gs,fOUb_,RoundMode::CAST_RINT,n);}else{Adds(gs,fOUb_,0.f,n);}PipeBarrier<PIPE_ALL>();CopyOutRow(gOutGm_,off,gs,0,n);CopyOutRow(betaOutGm_,off,bsEarly,0,n);PipeBarrier<PIPE_ALL>();gStQue_.FreeTensor(gs);bStQue_.FreeTensor(bsEarly);gaQue_.FreeTensor(av);gbQue_.FreeTensor(bv);
         }
 
     }

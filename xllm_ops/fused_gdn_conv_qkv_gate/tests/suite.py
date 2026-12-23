@@ -1,36 +1,3 @@
-#!/usr/bin/env python3
-"""Official acceptance suite for FusedGdnConvQkvGate (Atlas 800T A3).
-
-Orchestrates the C++ ACLNN runner (aclnn_fused_gdn_conv_qkv_gate_runner) over
-the 66 official accuracy cases and the 16 fixed performance cases, then judges
-results exactly per the task book:
-
-  - mixed tolerance: |actual - golden| <= atol + rtol*|golden|,
-    rtol=atol=2^-7 (BF16), 2^-8 (FP16), 2^-13 (FP32);
-  - matched_ratio >= 0.99;
-  - max_abs_error <= max(fallback, 32*ULP(g_low)) with g_low = golden value at
-    the max-error point narrowed to the output dtype (RNE), ULP scaling with
-    the magnitude of g_low (fallback 1e-1 BF16 / 5e-2 FP16 / 1e-2 FP32);
-  - conv_cache_out must equal the reference exactly for BF16 cases;
-  - performance: 20 warmup + 100 measured calls, per-case speedup against the
-    task-book baseline device-task times (18x / avg 22x core tier,
-    4x / avg 6.5x general tier). A full perf run is judged only when the run
-    covers exactly the 16 official cases (name-set check, no duplicates);
-    any runner failure, missing/empty/non-numeric/non-finite/non-positive
-    sample, or sample-count mismatch fails that case and voids the verdict.
-    --filter selects a debug subset explicitly labelled PARTIAL, which never
-    produces an acceptance verdict.
-
-Runner interface (locked):
-  aclnn_fused_gdn_conv_qkv_gate_runner --manifest case.tsv --output-dir DIR
-      [--device N] [--warmup W --iterations N] [--dump-inputs]
-  manifest: header/attr rows `NAME<TAB>VALUE` and 11 tensor rows
-      `NAME<TAB>DTYPE<TAB>SHAPE_CSV<TAB>PATH`; PATH may be absolute.
-  outputs: q_out.bin k_out.bin v_out.bin g_out.bin beta_out.bin
-      conv_cache_out.bin, workspace_meta.json; perf mode adds perf.tsv with
-      per-call total device task time in microseconds.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -83,17 +50,18 @@ def load_bin(path: Path, dtype: str, shape: list) -> np.ndarray:
 
 def narrow(v: np.ndarray, dtype: str) -> np.ndarray:
     """Round-to-nearest-even narrowing to the output dtype, as float64."""
-    if dtype == "float32":
-        return v.astype(np.float32).astype(np.float64)
-    if dtype == "float16":
-        return v.astype(np.float16).astype(np.float64)
-    if dtype == "bfloat16":
-        f32 = v.astype(np.float32)
-        u = f32.view(np.uint32)
-        # RNE: add lsb of the kept half + 0x7fff; NaN inputs not expected.
-        rounded = ((u >> 16) & 1) + np.uint32(0x7FFF)
-        bf = (u + rounded) >> 16
-        return (bf.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+    with np.errstate(over="ignore"):
+        if dtype == "float32":
+            return v.astype(np.float32).astype(np.float64)
+        if dtype == "float16":
+            return v.astype(np.float16).astype(np.float64)
+        if dtype == "bfloat16":
+            f32 = v.astype(np.float32)
+            u = f32.view(np.uint32)
+            # RNE: add lsb of the kept half + 0x7fff; NaN inputs not expected.
+            rounded = ((u >> 16) & 1) + np.uint32(0x7FFF)
+            bf = (u + rounded) >> 16
+            return (bf.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
     raise ValueError(dtype)
 
 
@@ -131,30 +99,38 @@ def compare_output(name: str, actual: np.ndarray, golden: np.ndarray,
         return {"name": name, "pass": False, "error": f"shape {actual.shape} != {golden.shape}"}
     if actual.size == 0:
         return {"name": name, "pass": False, "error": "empty output"}
-    if not np.isfinite(actual).all():
-        bad = int((~np.isfinite(actual)).sum())
-        return {"name": name, "pass": False,
-                "error": f"non-finite values in output (NaN/Inf count {bad})"}
     if not np.isfinite(golden).all():
         return {"name": name, "pass": False, "error": "non-finite values in golden"}
+    act_nan = int(np.isnan(actual).sum())
+    if act_nan:
+        return {"name": name, "pass": False,
+                "error": f"NaN values in output (count {act_nan})"}
+    over = np.isinf(narrow(golden, dtype))
+    wrong_inf = (np.isinf(actual) != over) | (over & (np.signbit(actual) != np.signbit(golden)))
+    if wrong_inf.any():
+        return {"name": name, "pass": False,
+                "error": "overflow or sign mismatch against rounded reference "
+                         f"(count {int(wrong_inf.sum())})"}
+    over_count = int(over.sum())
     if name == "conv_cache_out" and dtype == "bfloat16":
         exact = bool(np.array_equal(actual, golden))
         return {"name": name, "pass": exact, "matched_ratio": 1.0 if exact else 0.0,
                 "max_abs_error": 0.0 if exact else float(np.abs(actual - golden).max()),
                 "criterion": "bf16 cache exact"}
+    if over_count == actual.size:
+        return {"name": name, "pass": True, "matched_ratio": 1.0, "max_abs_error": 0.0,
+                "overflow_count": over_count, "criterion": "all-saturated inf match"}
+    if over_count:
+        actual, golden = actual[~over], golden[~over]
     diff = np.abs(actual - golden)
-    finite = np.isfinite(diff)
     tol = TOL[dtype]
-    matched = diff <= tol["atol"] + tol["rtol"] * np.abs(golden)
-    matched_ratio = float(matched[finite].sum()) / float(finite.sum())
-    if not finite.all():
-        matched_ratio *= float(finite.sum()) / float(diff.size)
-    idx = np.argmax(np.where(finite, diff, -1.0))
+    matched_ratio = float(np.mean(diff <= tol["atol"] + tol["rtol"] * np.abs(golden)))
+    idx = np.argmax(diff)
     max_abs = float(diff.reshape(-1)[idx])
     g_low = float(narrow(np.array([golden.reshape(-1)[idx]]), dtype)[0])
     limit = max(tol["fallback"], 32.0 * ulp_at(dtype, g_low))
     return {"name": name, "matched_ratio": matched_ratio, "max_abs_error": max_abs,
-            "max_abs_limit": limit, "g_low": g_low,
+            "max_abs_limit": limit, "g_low": g_low, "overflow_count": over_count,
             "pass": matched_ratio >= 0.99 and max_abs <= limit,
             "criterion": "mixed tolerance"}
 

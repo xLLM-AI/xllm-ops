@@ -100,3 +100,24 @@ to a missing file. It runs the ACLNN profiling wrapper for all 16 cases.
 It requires the expected input error, 100 samples for each of the 15 other
 cases, a nonzero suite exit and `full_acceptance=false`. The original input
 files and the successful benchmark run remain untouched.
+
+## Gate precision and cache bounds
+
+Use the compiled C++ runner directly for the host checks. The signed attribute
+overrides call only the ACLNN workspace query. They never launch a kernel.
+The checks cover negative offsets, valid endpoints, insufficient capacity
+and integer overflow in the channel dimensions.
+
+```bash
+python3 tests/verify_host_rejection.py --runner "$ACLNN_RUNNER" \
+  --work-dir "$WORK/host-checks" --device 0
+python3 tests/gen-softplus-cases.py --out-dir "$WORK/softplus"
+python3 tests/suite.py --mode precision --runner "$ACLNN_RUNNER" --device 0 \
+  --cases-json "$WORK/softplus/cases_softplus.json" \
+  --golden-dir "$WORK/softplus/golden" --work-dir "$WORK/gate-checks"
+```
+
+The generator uses PyTorch, NumPy and ml_dtypes. The zero-bias grid includes
+`a=-20, a_log=20` and `a=-40, a_log=40`. Separate cases vary the bias across
+heads. The suite checks overflow against the FP64 reference rounded to the
+output dtype. It reports matching infinities separately from finite errors.

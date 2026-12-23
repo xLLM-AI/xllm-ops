@@ -3,6 +3,7 @@
 #include "register/op_impl_registry.h"
 #include "tiling_base/error_log.h"
 
+#include <cstdint>
 #include <string>
 
 namespace ops {
@@ -90,6 +91,12 @@ static ge::graphStatus FusedGdnConvQkvGateInferShape(gert::InferShapeContext *co
             (long)valueDim);
         return ge::GRAPH_FAILED;
     }
+    // Form 2*key_dim + value_dim only after proving the sum cannot overflow.
+    if (keyDim > (INT64_MAX - valueDim) / 2) {
+        OP_LOGE("FusedGdnConvQkvGate", "2*key_dim + value_dim overflows int64, key_dim=%ld, value_dim=%ld.",
+            (long)keyDim, (long)valueDim);
+        return ge::GRAPH_FAILED;
+    }
     const int64_t convDim = 2 * keyDim + valueDim;
 
     if (CheckRank(inQkvShape, 2, "qkv") != ge::GRAPH_SUCCESS ||
@@ -122,15 +129,23 @@ static ge::graphStatus FusedGdnConvQkvGateInferShape(gert::InferShapeContext *co
             (long)convDim, (long)inQkvShape.GetDim(1), (long)inWeightShape.GetDim(1));
         return ge::GRAPH_FAILED;
     }
-    if (inCacheShape.GetDim(1) + 1 < inWeightShape.GetDim(0)) {
+    // kernel_size is already validated in [1, kMaxConvKernelSize], so the
+    // subtraction form cannot underflow; the sum form could overflow.
+    if (inWeightShape.GetDim(0) - 1 > inCacheShape.GetDim(1)) {
         OP_LOGE("FusedGdnConvQkvGate", "conv_cache dim1 (%ld) must be >= kernel_size - 1 (%ld).",
             (long)inCacheShape.GetDim(1), (long)(inWeightShape.GetDim(0) - 1));
         return ge::GRAPH_FAILED;
     }
-    if (inCacheShape.GetDim(2) < cacheColOffset + convDim) {
-        OP_LOGE("FusedGdnConvQkvGate",
-            "conv_cache dim2 (%ld) must be >= cache_col_offset + conv_dim (%ld).", (long)inCacheShape.GetDim(2),
-            (long)(cacheColOffset + convDim));
+    // cache_col_offset selects the cache column window; reject negative
+    // offsets here, before any cache address math, and bound the window with
+    // subtraction because the sum form can overflow int64.
+    if (cacheColOffset < 0) {
+        OP_LOGE("FusedGdnConvQkvGate", "cache_col_offset must be non-negative, got %ld.", (long)cacheColOffset);
+        return ge::GRAPH_FAILED;
+    }
+    if (cacheColOffset > inCacheShape.GetDim(2) || convDim > inCacheShape.GetDim(2) - cacheColOffset) {
+        OP_LOGE("FusedGdnConvQkvGate", "conv_cache dim2 (%ld) too small for cache_col_offset (%ld) + conv_dim (%ld).",
+            (long)inCacheShape.GetDim(2), (long)cacheColOffset, (long)convDim);
         return ge::GRAPH_FAILED;
     }
     if (inRiShape.GetDim(0) != numSeqs || inWiShape.GetDim(0) != numSeqs || inIniShape.GetDim(0) != numSeqs) {
