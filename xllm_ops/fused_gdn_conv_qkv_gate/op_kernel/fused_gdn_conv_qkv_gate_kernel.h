@@ -27,12 +27,13 @@ constexpr int64_t kLongTokenTile = 64;
 // MTE (DataCopyPad) UB-source alignment requirement in bytes on this target.
 constexpr int64_t kUbAlignBytes = 32;
 
-// Explicit pipeline fences (the kernel builds with --cce-auto-sync=off, so no
-// automatic MTE<->V barriers are inserted; TQue bookkeeping alone does not
-// order the hardware pipes on this target).
-__aicore__ inline void FgdSyncVMte3()
+// Cross-pipe handoff for buffers used outside the normal TQue protocol.
+template <HardEvent event>
+__aicore__ inline void FgdHandoff()
 {
-    pipe_barrier(PIPE_V);
+    auto id = static_cast<event_t>(GetTPipePtr()->FetchEventID(event));
+    SetFlag<event>(id);
+    WaitFlag<event>(id);
 }
 
 // Scalar GM reads wider than 2 bytes fault on this target (4-byte loads die
@@ -349,7 +350,7 @@ public:
 
         pipe_.InitBuffer(gaQue_, 2, gateCap_ * sizeof(T));
         pipe_.InitBuffer(gbQue_, 1, gateCap_ * sizeof(T));
-        pipe_.InitBuffer(negExpABuf_, gateCap_ * sizeof(float));
+        pipe_.InitBuffer(aLogBuf_, gateCap_ * sizeof(float));
         pipe_.InitBuffer(dtBiasBuf_, gateCap_ * sizeof(float));
         pipe_.InitBuffer(fABuf_, gateCap_ * sizeof(float));
         pipe_.InitBuffer(fBBuf_, gateCap_ * sizeof(float));
@@ -362,7 +363,7 @@ public:
         pipe_.InitBuffer(gStQue_, 1, gateCap_ * sizeof(T));
         pipe_.InitBuffer(bStQue_, 1, gateCap_ * sizeof(T));
 
-        negExpAUb_ = negExpABuf_.Get<float>();
+        aLogUb_ = aLogBuf_.Get<float>();
         dtBiasUb_ = dtBiasBuf_.Get<float>();
         fAUb_ = fABuf_.Get<float>();
         fBUb_ = fBBuf_.Get<float>();
@@ -483,13 +484,14 @@ private:
             // Scalar UB stores must complete before the MTE3 DMA reads them.
             PipeBarrier<PIPE_ALL>();
             DataCopyExtParams params{1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0};
-            FgdSyncVMte3();
             DataCopyPad(gm[offset], tmp, params);
+            // VECIN recycling only orders its normal vector consumer. This
+            // borrowed slot was read by MTE3; finish that DMA before reuse.
+            FgdHandoff<HardEvent::MTE3_MTE2>();
             xQue_.FreeTensor(tmp);
             return;
         }
         DataCopyExtParams params{1, static_cast<uint32_t>(count * sizeof(T)), 0, 0, 0};
-        FgdSyncVMte3();
         DataCopyPad(gm[offset], src, params);
     }
 
@@ -556,8 +558,7 @@ private:
                 snapF32Que_.EnQue(f32);
                 f32 = snapF32Que_.DeQue<float>();
                 DataCopyExtParams out{1, static_cast<uint32_t>(chunk * sizeof(float)), 0, 0, 0};
-                FgdSyncVMte3();
-                DataCopyPad(snapGm_[(s * hist_ + r) * convDim_ + done], f32, out);
+                    DataCopyPad(snapGm_[(s * hist_ + r) * convDim_ + done], f32, out);
                 snapF32Que_.FreeTensor(f32);
                 done += chunk;
             }
@@ -636,6 +637,7 @@ private:
             PipeBarrier<PIPE_V>();
             BinaryRepeatParams rep{1,1,1,8,8,0};
             Mul(acc,f,wf,64,static_cast<uint8_t>(nr),rep);
+            if (kernelSize_ == 1) PipeBarrier<PIPE_V>();
             for(int64_t k=1;k<kernelSize_;++k){Mul(tmp,f[k*64],wf[k*64],64,static_cast<uint8_t>(nr),rep);PipeBarrier<PIPE_V>();Add(acc,acc,tmp,ne);PipeBarrier<PIPE_V>();}
             Muls(tmp,acc,-1.f,ne);PipeBarrier<PIPE_V>();Exp(tmp,tmp,ne);PipeBarrier<PIPE_V>();Adds(tmp,tmp,1.f,ne);PipeBarrier<PIPE_V>();Div(acc,acc,tmp,ne);PipeBarrier<PIPE_V>();Cast(dst,acc,RoundMode::CAST_RINT,ne);PipeBarrier<PIPE_ALL>();
             const int64_t dim=col<2*keyDim_?keyDim_:valueDim_;
@@ -754,7 +756,8 @@ private:
                 Cast(outSt[start],cvXUb_,RoundMode::CAST_RINT,n); PipeBarrier<PIPE_V>();
             }
             if (ownWeights) wQue_.FreeTensor(weights);
-        } else
+        } else {
+        FgdHandoff<HardEvent::MTE3_S>();
         for (int64_t c = 0; c < chan_; ++c) {
             const int64_t col = c0 + c;
             float acc = FgdLoadF(qkvU, (row * convDim_ + col), td) *
@@ -772,6 +775,8 @@ private:
             // Stable SiLU: see FgdSilu. The naive 1/(1+exp(-acc)) form breaks
             // for |acc| > 88, where the scalar exponent bit-field wraps.
             FgdStoreF(outSt, c, FgdSilu(acc), td);
+        }
+        FgdHandoff<HardEvent::S_MTE3>();
         }
         outQue_.EnQue(outSt);
         outSt = outQue_.DeQue<T>();
@@ -853,28 +858,99 @@ private:
         const uint32_t width=static_cast<uint32_t>(hv_);
         DataCopyExtParams par{1,static_cast<uint32_t>(width*4),0,0,0};
         DataCopyPadExtParams<float> noPad{false,0,0,0.f};
-        DataCopyPad(negExpAUb_,aLogGm_,par,noPad);DataCopyPad(dtBiasUb_,dtBiasGm_,par,noPad);PipeBarrier<PIPE_ALL>();
-        Exp(negExpAUb_,negExpAUb_,width);PipeBarrier<PIPE_V>();Muls(negExpAUb_,negExpAUb_,-1.f,width);PipeBarrier<PIPE_V>();
-        if(packed){for(int64_t filled=hv_;filled<elems;filled*=2){const uint32_t m=Min64(filled,elems-filled);Adds(negExpAUb_[filled],negExpAUb_,0.f,m);Adds(dtBiasUb_[filled],dtBiasUb_,0.f,m);PipeBarrier<PIPE_V>();}}
+        DataCopyPad(aLogUb_,aLogGm_,par,noPad);DataCopyPad(dtBiasUb_,dtBiasGm_,par,noPad);PipeBarrier<PIPE_ALL>();
+        if(packed){for(int64_t filled=hv_;filled<elems;filled*=2){const uint32_t m=Min64(filled,elems-filled);Adds(aLogUb_[filled],aLogUb_,0.f,m);Adds(dtBiasUb_[filled],dtBiasUb_,0.f,m);PipeBarrier<PIPE_V>();}}
         for(int64_t i=0;i<rows;i+=packed?rows:1){
             const uint32_t n=packed?elems:width; const int64_t off=(g0+i)*hv_;
             auto av=gaQue_.template AllocTensor<T>(); auto bv=gbQue_.template AllocTensor<T>();CopyRowIn(av,aGm_,off,n);CopyRowIn(bv,bGm_,off,n);gaQue_.EnQue(av);gbQue_.EnQue(bv);av=gaQue_.template DeQue<T>();bv=gbQue_.template DeQue<T>();
             if constexpr(sizeof(T)==2){Cast(fAUb_,av,RoundMode::CAST_NONE,n);Cast(fBUb_,bv,RoundMode::CAST_NONE,n);}else{Adds(fAUb_,av,0.f,n);Adds(fBUb_,bv,0.f,n);}PipeBarrier<PIPE_V>();
             Add(fAUb_,fAUb_,dtBiasUb_,n);Muls(fBUb_,fBUb_,-1.f,n);PipeBarrier<PIPE_V>();
-            // Softplus(x) = max(x,0) + log1p(exp(-|x|)), u = exp(-|x|) in (0,1].
-            // A plain Ln(1+u) collapses to 0 once u < 2^-24 (fl(1+u) rounds to
-            // 1) and -exp(a_log) then amplifies the lost tail (e.g. a=-20,
-            // a_log=20 must give about -1, not 0), so the tail is recovered
-            // exactly: hi = fl(1+u), lo = u - (hi-1) with both differences
-            // Sterbenz-exact, and log1p(u) = Ln(hi) + lo keeps full fp32
-            // accuracy down to u = 0. beta is finished and parked in its
-            // output slot first so fBUb_ can hold log1p scratch without a
-            // fifth gate buffer.
-            Abs(fTUb_,fAUb_,n);Maxs(fOUb_,fAUb_,0.f,n);Exp(fBUb_,fBUb_,n);PipeBarrier<PIPE_V>();Muls(fTUb_,fTUb_,-1.f,n);Adds(fBUb_,fBUb_,1.f,n);PipeBarrier<PIPE_V>();Exp(fTUb_,fTUb_,n);Duplicate(fAUb_,1.f,n);PipeBarrier<PIPE_V>();Div(fBUb_,fAUb_,fBUb_,n);PipeBarrier<PIPE_V>();
-            auto bsEarly=bStQue_.template AllocTensor<T>();
-            if constexpr(sizeof(T)==2){Cast(bsEarly,fBUb_,RoundMode::CAST_RINT,n);}else{Adds(bsEarly,fBUb_,0.f,n);}PipeBarrier<PIPE_ALL>();
-            Adds(fAUb_,fTUb_,1.f,n);PipeBarrier<PIPE_V>();Adds(fBUb_,fAUb_,-1.f,n);PipeBarrier<PIPE_V>();Sub(fTUb_,fTUb_,fBUb_,n);PipeBarrier<PIPE_V>();Ln(fAUb_,fAUb_,n);PipeBarrier<PIPE_V>();Add(fTUb_,fTUb_,fAUb_,n);PipeBarrier<PIPE_V>();Add(fOUb_,fOUb_,fTUb_,n);PipeBarrier<PIPE_V>();Mul(fOUb_,fOUb_,negExpAUb_,n);PipeBarrier<PIPE_V>();
-            auto gs=gStQue_.template AllocTensor<T>();
+            Exp(fBUb_, fBUb_, n);
+            PipeBarrier<PIPE_V>();
+            Adds(fBUb_, fBUb_, 1.f, n);
+            Duplicate(fTUb_, 1.f, n);
+            PipeBarrier<PIPE_V>();
+            Div(fBUb_, fTUb_, fBUb_, n);
+            PipeBarrier<PIPE_V>();
+            auto bsEarly = bStQue_.template AllocTensor<T>();
+            if constexpr (sizeof(T) == 2) Cast(bsEarly,fBUb_,RoundMode::CAST_RINT,n);
+            else Adds(bsEarly,fBUb_,0.f,n);
+            PipeBarrier<PIPE_V>();
+
+            // z=max(x,-16). Below -16, log(softplus(x)) differs from x
+            // by at most exp(-16)/2. Extend log(softplus(z)) linearly there
+            // rather than taking a logarithm of an underflowed exponential.
+            Maxs(fTUb_, fAUb_, -16.f, n);
+            Maxs(fOUb_, fAUb_, 0.f, n);
+            PipeBarrier<PIPE_V>();
+            // z=max(x,-16); min(x,0)-min(z,0) restores the negative tail.
+            Abs(fTUb_, fTUb_, n);
+            PipeBarrier<PIPE_V>();
+            Muls(fTUb_, fTUb_, -1.f, n);
+            PipeBarrier<PIPE_V>();
+            Exp(fTUb_, fTUb_, n);
+            PipeBarrier<PIPE_V>();
+            Adds(fBUb_, fTUb_, 1.f, n);
+            PipeBarrier<PIPE_V>();
+            // log1p-compensated softplus core: Ln(fl(1+u)) drops u's low
+            // bits once u < 2^-24; recover the exact add residual via the
+            // Sterbenz-safe subtract and add it back, so the deep-negative
+            // tail keeps full precision without a second logarithm.
+            Adds(fAUb_, fBUb_, -1.f, n);
+            PipeBarrier<PIPE_V>();
+            Sub(fTUb_, fTUb_, fAUb_, n);
+            Ln(fBUb_, fBUb_, n);
+            PipeBarrier<PIPE_V>();
+            Add(fBUb_, fBUb_, fTUb_, n);
+            PipeBarrier<PIPE_V>();
+            if constexpr (sizeof(T) == 2) Cast(fAUb_,av,RoundMode::CAST_NONE,n);
+            else Adds(fAUb_,av,0.f,n);
+            PipeBarrier<PIPE_V>();
+            Add(fOUb_, fOUb_, fBUb_, n);
+            Add(fAUb_, fAUb_, dtBiasUb_, n);
+            PipeBarrier<PIPE_V>();
+            Ln(fOUb_, fOUb_, n);
+            Adds(fAUb_, fAUb_, 16.f, n);
+            PipeBarrier<PIPE_V>();
+            Mins(fAUb_, fAUb_, 0.f, n);
+            PipeBarrier<PIPE_V>();
+            Add(fOUb_, fOUb_, fAUb_, n);
+            PipeBarrier<PIPE_V>();
+            if constexpr (sizeof(T) == 4) {
+                // FP32 path: exp(a_log + log(softplus)) loses the low bits of
+                // log(softplus) when the sum rounds at magnitude ~87 (half-ULP
+                // 3.8e-6 -> ~53 ULP after exp).  Compensated TwoSum: keep the
+                // exact add residual e and scale exp(t) by (1+e).  This stays
+                // branch-free and preserves the correct overflow/underflow of
+                // exp(t) itself (Inf/0 semantics match the reference).
+                Adds(fBUb_, fOUb_, 0.f, n);            // b = log(softplus)
+                PipeBarrier<PIPE_V>();
+                Add(fTUb_, fBUb_, aLogUb_, n);         // t = fl(a + b)
+                PipeBarrier<PIPE_V>();
+                Sub(fAUb_, fTUb_, aLogUb_, n);         // d = t - a (exact)
+                PipeBarrier<PIPE_V>();
+                Sub(fOUb_, fTUb_, fAUb_, n);           // t' = t - d
+                PipeBarrier<PIPE_V>();
+                Sub(fOUb_, aLogUb_, fOUb_, n);         // a - t'
+                PipeBarrier<PIPE_V>();
+                Sub(fBUb_, fBUb_, fAUb_, n);           // b - d
+                PipeBarrier<PIPE_V>();
+                Add(fAUb_, fOUb_, fBUb_, n);           // e = (a-t') + (b-d)
+                PipeBarrier<PIPE_V>();
+                Adds(fAUb_, fAUb_, 1.f, n);            // w = 1 + e
+                PipeBarrier<PIPE_V>();
+                Exp(fTUb_, fTUb_, n);                  // y = exp(t)
+                PipeBarrier<PIPE_V>();
+                Mul(fOUb_, fTUb_, fAUb_, n);           // y * w
+            } else {
+                Add(fOUb_, fOUb_, aLogUb_, n);
+                PipeBarrier<PIPE_V>();
+                Exp(fOUb_, fOUb_, n);
+            }
+            PipeBarrier<PIPE_V>();
+            Muls(fOUb_, fOUb_, -1.f, n);
+            PipeBarrier<PIPE_V>();
+            auto gs = gStQue_.template AllocTensor<T>();
             if constexpr(sizeof(T)==2){Cast(gs,fOUb_,RoundMode::CAST_RINT,n);}else{Adds(gs,fOUb_,0.f,n);}PipeBarrier<PIPE_ALL>();CopyOutRow(gOutGm_,off,gs,0,n);CopyOutRow(betaOutGm_,off,bsEarly,0,n);PipeBarrier<PIPE_ALL>();gStQue_.FreeTensor(gs);bStQue_.FreeTensor(bsEarly);gaQue_.FreeTensor(av);gbQue_.FreeTensor(bv);
         }
 
@@ -916,7 +992,7 @@ private:
     TQue<QuePosition::VECIN, 2> gaQue_;
     TQue<QuePosition::VECIN, 1> gbQue_;
     TQue<QuePosition::VECIN, 2> paramQue_;
-    TBuf<QuePosition::VECCALC> negExpABuf_;
+    TBuf<QuePosition::VECCALC> aLogBuf_;
     TBuf<QuePosition::VECCALC> dtBiasBuf_;
 
     const __gm__ uint16_t *aU16_{nullptr};
@@ -937,7 +1013,7 @@ private:
     TQue<QuePosition::VECOUT, 1> snapF32Que_;
 
     LocalTensor<float> ringUb_;
-    LocalTensor<float> negExpAUb_;
+    LocalTensor<float> aLogUb_;
     LocalTensor<float> dtBiasUb_;
     LocalTensor<float> fAUb_;
     LocalTensor<float> fBUb_;
