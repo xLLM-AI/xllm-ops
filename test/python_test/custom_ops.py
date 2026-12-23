@@ -303,6 +303,18 @@ def add_rms_norm_bias_npu(x1, x2, gamma, beta=None, eps=1e-6):
     return custom_ops_lib.add_rms_norm_bias(x1, x2, gamma, beta, eps)
 
 
+# fused_matmul_add_rms_norm_bias: fused MatMul + AddRmsNormBias (bf16).
+#   x:[rows,hidden] or [batch,seq,hidden], weight:[columns,hidden],
+#   residual matching x leading dims + [columns], gamma:[columns],
+#   optional beta:[columns].
+#   Returns (y, rstd, x_out): y/x_out [rows,columns] bf16, rstd [rows,1] fp32
+#   (flattened rows = batch*seq for 3D input).
+def fused_matmul_add_rms_norm_bias_npu(x, weight, residual, gamma,
+                                       beta=None, eps=1e-6):
+    return custom_ops_lib.fused_matmul_add_rms_norm_bias(
+        x, weight, residual, gamma, beta, eps)
+
+
 # rms_norm_cast_va: RMSNorm + fp32 cast (dual output).
 #   rstd = 1/sqrt(mean(x^2, -1) + eps); y = x*rstd*gamma (input dtype);
 #   y_fp32 = y widened to fp32 (already-rounded result for MoE routing).
