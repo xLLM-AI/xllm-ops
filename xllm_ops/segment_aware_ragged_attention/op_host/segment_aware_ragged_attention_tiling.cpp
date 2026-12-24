@@ -252,7 +252,8 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   const uint64_t perCoreBytes = static_cast<uint64_t>(kStages) *
                                 (bf16ScoreBytes + outputBytes + fp32ScoreBytes);
   const uint64_t workspaceBytes =
-      kSystemWorkspace + static_cast<uint64_t>(usedCoreNum) * perCoreBytes;
+      kSystemWorkspace + static_cast<uint64_t>(usedCoreNum) * perCoreBytes +
+      ScoreGuardWorkspaceBytes(usedCoreNum);
 
   context->SetBlockDim(usedCoreNum);
   // Separate compilation keeps the prefix scalar planning and flag state

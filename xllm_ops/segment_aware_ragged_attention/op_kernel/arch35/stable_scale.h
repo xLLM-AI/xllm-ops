@@ -16,8 +16,237 @@
 #include "kernel_operator.h"
 
 namespace SaraStableScale {
-constexpr float kScaleThreshold = 0x1p64f;
+constexpr uint32_t kScaleThreshold = 0x5f800000U;  // FP32 encoding of 2^64.
+constexpr int32_t kScanElements = 32768;
 
+__simd_vf__ inline void MaxMagnitude(__ubuf__ uint16_t* source,
+                                     __ubuf__ uint16_t* result,
+                                     uint32_t count) {
+  using namespace AscendC::Reg;
+  constexpr uint32_t lanes = 128;
+  const uint32_t repeats = (count + lanes - 1) / lanes;
+  MaskReg full = CreateMask<uint16_t, MaskPattern::ALL>();
+  RegTensor<uint16_t> maximum, signless, values;
+  Duplicate(maximum, uint16_t{0});
+  Duplicate(signless, uint16_t{0x7fff});
+  for (uint32_t repeat = 0; repeat < repeats; ++repeat) {
+    MaskReg valid = UpdateMask<uint16_t>(count);
+    LoadAlign(values, source + repeat * lanes);
+    And(values, values, signless, valid);
+    Max(maximum, maximum, values, full);
+  }
+  Reduce<ReduceType::MAX>(maximum, maximum, full);
+  StoreAlign<uint16_t, StoreDist::DIST_FIRST_ELEMENT_B16>(
+      result, maximum, full);
+}
+
+constexpr uint32_t kMagnitudeLanes = 128;
+
+__simd_vf__ inline void ClearMagnitude(__ubuf__ uint16_t* result) {
+  using namespace AscendC::Reg;
+  MaskReg full = CreateMask<uint16_t, MaskPattern::ALL>();
+  RegTensor<uint16_t> zero;
+  Duplicate(zero, uint16_t{0});
+  StoreAlign(result, zero, full);
+}
+
+// Treat both BF16 halves of each lane identically. Saturating add
+// marks either half with a sign bit once its magnitude reaches limit.
+__simd_vf__ inline void AccumulateMagnitude(
+    __ubuf__ uint16_t* data, __ubuf__ uint16_t* result,
+    uint32_t count, uint16_t limit) {
+  using namespace AscendC::Reg;
+  MaskReg full = CreateMask<uint32_t, MaskPattern::ALL>();
+  RegTensor<uint32_t> hazards, first, second, clearSign, biased;
+  LoadAlign(hazards, reinterpret_cast<__ubuf__ uint32_t*>(result));
+  Duplicate(clearSign, uint32_t{0x7fff7fff});
+  const uint32_t bias = 0x8000U - limit;
+  Duplicate(biased, bias | (bias << 16));
+  uint32_t remaining = count / 2;
+  for (uint32_t i = 0; i < count / 2; i += 64) {
+    MaskReg valid = UpdateMask<uint32_t>(remaining);
+    LoadAlign(first, reinterpret_cast<__ubuf__ uint32_t*>(data) + i);
+    And(first, first, clearSign, valid);
+    Add(second, first, biased, valid);
+    Or(hazards, hazards, second, full);
+  }
+  StoreAlign(reinterpret_cast<__ubuf__ uint32_t*>(result), hazards, full);
+}
+
+__simd_vf__ inline void WriteHazard(
+    __ubuf__ uint16_t* result) {
+  using namespace AscendC::Reg;
+  MaskReg full = CreateMask<uint16_t, MaskPattern::ALL>();
+  RegTensor<uint16_t> maximum, zero, one;
+  LoadAlign(maximum, result);
+  Reduce<ReduceType::MAX>(maximum, maximum, full);
+  MaskReg hazard;
+  CompareScalar<uint16_t, AscendC::CMPMODE::GE>(hazard, maximum, uint16_t{0x8000}, full);
+  Duplicate(zero, uint16_t{0});
+  Duplicate(one, uint16_t{1});
+  Select(maximum, one, zero, hazard);
+  StoreAlign<uint16_t, StoreDist::DIST_FIRST_ELEMENT_B16>(result, maximum, full);
+}
+
+struct ScoreScan {
+  AscendC::LocalTensor<uint16_t> data{AscendC::TPosition::VECCALC, 0, kScanElements * 2};
+  AscendC::LocalTensor<uint16_t> peak{
+      AscendC::TPosition::VECCALC, kScanElements * 4, kMagnitudeLanes};
+  int32_t slot = 0;
+
+  __aicore__ inline void Init() {
+    using namespace AscendC;
+    ClearMagnitude(reinterpret_cast<__ubuf__ uint16_t*>(peak.GetPhyAddr()));
+    SetFlag<HardEvent::V_MTE2>(0);
+    SetFlag<HardEvent::V_MTE2>(1);
+  }
+
+  __aicore__ inline void Scan(
+      const AscendC::GlobalTensor<uint16_t>& input,
+      int64_t begin, int64_t end, uint16_t limit) {
+    using namespace AscendC;
+    for (int64_t i = begin; i < end; i += kScanElements) {
+      const int32_t len = end - i < kScanElements ? end - i : kScanElements;
+      const auto next = data[slot * kScanElements];
+      WaitFlag<HardEvent::V_MTE2>(slot);
+      DataCopy(next, input[i], len);
+      SetFlag<HardEvent::MTE2_V>(slot);
+      WaitFlag<HardEvent::MTE2_V>(slot);
+      PipeBarrier<PIPE_V>();
+      AccumulateMagnitude(
+          reinterpret_cast<__ubuf__ uint16_t*>(next.GetPhyAddr()),
+          reinterpret_cast<__ubuf__ uint16_t*>(peak.GetPhyAddr()), len, limit);
+      SetFlag<HardEvent::V_MTE2>(slot);
+      slot = 1 - slot;
+    }
+  }
+
+  __aicore__ inline void Finish(GM_ADDR guard, int32_t core, uint16_t limit) {
+    using namespace AscendC;
+    WaitFlag<HardEvent::V_MTE2>(0);
+    WaitFlag<HardEvent::V_MTE2>(1);
+    PipeBarrier<PIPE_V>();
+    WriteHazard(reinterpret_cast<__ubuf__ uint16_t*>(peak.GetPhyAddr()));
+    SetFlag<HardEvent::V_MTE3>(0);
+    WaitFlag<HardEvent::V_MTE3>(0);
+    GlobalTensor<uint16_t> flags;
+    flags.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(guard));
+    DataCopyPad(flags[core], peak, DataCopyExtParams{1, 2, 0, 0, 0});
+    PipeBarrier<PIPE_MTE3>();
+    // Ascend's AIV-only event is consumed exactly once by every lane.
+    ffts_cross_core_sync(PIPE_MTE3, GetffstMsg(0, SYNC_AIV_ONLY_ALL));
+  }
+};
+
+static __aicore__ __attribute__((noinline)) void ScanScoreInputs(
+    GM_ADDR query,
+    GM_ADDR key,
+    GM_ADDR prefixLens,
+    GM_ADDR keyCache,
+    GM_ADDR blockTable,
+    GM_ADDR guard,
+    const optiling::SegmentAwareRaggedAttentionTilingData& tiling,
+    uint32_t scaleMagnitude,
+    int32_t scanRank,
+    int32_t earlyLanes,
+    int32_t scanLanes) {
+  using namespace AscendC;
+  if ASCEND_IS_AIV {
+    if (scanRank >= scanLanes) {
+      ffts_cross_core_sync(PIPE_MTE3, GetffstMsg(0, SYNC_AIV_ONLY_ALL));
+      return;
+    }
+    InitSocState();
+    // Bound every partial score, including paths that store it in FP16.
+    // With |Q| and |K| below the cutoff, D <= 128 gives |QK| < 2^15
+    // before and after scaling. Round |scale| up to a power of two.
+    const int32_t scalePower =
+        scaleMagnitude <= 0x3f800000U
+            ? 0
+            : static_cast<int32_t>(scaleMagnitude >> 23) - 127 +
+                  ((scaleMagnitude & 0x7fffffU) != 0);
+    const uint16_t limit =
+        static_cast<uint16_t>((131 - (scalePower + 1) / 2) << 7);
+    const int32_t core = scanRank;
+    GlobalTensor<uint16_t> queries, keys, cachedKeys;
+    queries.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(query));
+    keys.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(key));
+    cachedKeys.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(keyCache));
+    GlobalTensor<int32_t> prefixes, pages;
+    prefixes.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(prefixLens));
+    pages.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(blockTable));
+    const int64_t keyWidth = tiling.numKVHeads * tiling.headDim;
+    const int64_t queryElements = int64_t{tiling.totalQ} * 8 * tiling.headDim;
+    const int64_t keyElements = tiling.totalQ * keyWidth;
+    const int64_t denseElements = queryElements + keyElements;
+    int64_t totalElements = denseElements;
+    for (uint32_t b = 0; b < tiling.batch; ++b) {
+      totalElements += prefixes.GetValue(b) * keyWidth;
+    }
+
+    // Partition the logical Q/K stream before looking up physical cache pages.
+    // Each AIV reads only the pieces within its aligned interval.
+    constexpr int32_t lateWeight = 2;
+    const int32_t units = earlyLanes + lateWeight * (scanLanes - earlyLanes);
+    const int64_t slice = ((totalElements + units * 32 - 1) / (units * 32)) * 32;
+    const int32_t firstUnit = scanRank < earlyLanes
+        ? scanRank
+        : earlyLanes + lateWeight * (scanRank - earlyLanes);
+    const int32_t width = scanRank < earlyLanes ? 1 : lateWeight;
+    const int64_t begin = scanRank < scanLanes ? firstUnit * slice : totalElements;
+    const int64_t end = totalElements < begin + width * slice
+        ? totalElements : begin + width * slice;
+    const int64_t queryEnd = (end < queryElements ? end : queryElements);
+    const int64_t keyBegin =
+        (begin > queryElements ? begin - queryElements : 0);
+    const int64_t keyEnd =
+        (end < denseElements ? end - queryElements : keyElements);
+    ScoreScan scan;
+    scan.Init();
+    scan.Scan(queries, begin, queryEnd, limit);
+    scan.Scan(keys, keyBegin, keyEnd, limit);
+    const int64_t pageElements = 128 * keyWidth;
+    int64_t requestBegin = denseElements;
+    for (uint32_t b = 0; b < tiling.batch && requestBegin < end;
+         ++b) {
+      const int32_t pagesInBatch = prefixes.GetValue(b) / 128;
+      const int64_t firstPage =
+          begin > requestBegin ? (begin - requestBegin) / pageElements : 0;
+      const int64_t tableBase = int64_t{b} * tiling.maxBlocks;
+      for (int64_t p = firstPage; p < pagesInBatch; ++p) {
+        const int64_t pageBegin = requestBegin + p * pageElements;
+        if (pageBegin >= end) {
+          break;
+        }
+        const int64_t lo = (begin > pageBegin ? begin - pageBegin : 0);
+        const int64_t hi =
+            (end - pageBegin < pageElements ? end - pageBegin : pageElements);
+        const int64_t addr = pages.GetValue(tableBase + p) * pageElements;
+        scan.Scan(cachedKeys, addr + lo, addr + hi, limit);
+      }
+      requestBegin += pagesInBatch * pageElements;
+    }
+    scan.Finish(guard, core, limit);
+  }
+}
+
+static __aicore__ __attribute__((noinline)) bool NeedsWideDot(
+    GM_ADDR guard, int32_t cores) {
+  using namespace AscendC;
+  wait_flag_dev(PIPE_MTE2, SYNC_AIV_ONLY_ALL);
+  GlobalTensor<uint16_t> flags;
+  flags.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(guard));
+  const auto data = LocalTensor<uint16_t>(TPosition::VECCALC, 256 * 1024 - 512, 128);
+  const auto maximum = LocalTensor<uint16_t>(TPosition::VECCALC, 256 * 1024 - 256, 16);
+  DataCopy(data, flags, (cores + 15) / 16 * 16);
+  SetFlag<HardEvent::MTE2_V>(0);
+  WaitFlag<HardEvent::MTE2_V>(0);
+  MaxMagnitude(reinterpret_cast<__ubuf__ uint16_t*>(data.GetPhyAddr()),
+               reinterpret_cast<__ubuf__ uint16_t*>(maximum.GetPhyAddr()), cores);
+  SetFlag<HardEvent::V_S>(0);
+  WaitFlag<HardEvent::V_S>(0);
+  return maximum.GetValue(0) != 0;
+}
 __aicore__ inline float WidenBf16(uint16_t bits) {
   return __builtin_bit_cast(float, static_cast<uint32_t>(bits) << 16);
 }
@@ -174,7 +403,8 @@ struct WideDot {
   // Subtract in fixed point before rescaling. Converting the two logits to
   // FP32 first would lose small gaps between otherwise large equal terms.
   __aicore__ inline float ScaledGap(const WideDot& smaller,
-                                    uint32_t scaleBits) const {
+                                    int scaleExponent,
+                                    float scaleSignificand) const {
     uint32_t previous = 0;
     uint32_t high = 0;
     uint32_t next = 0;
@@ -195,16 +425,13 @@ struct WideDot {
     if (top < 0) {
       return 0.0f;
     }
-    const int exponent =
-        32 * top - 266 + static_cast<int>(scaleBits >> 23) - 127;
+    const int exponent = 32 * top - 266 + scaleExponent;
     if (exponent >= 7) {
       return 128.0f;
     }
     if (exponent < -126) {
       return 0.0f;
     }
-    const float scaleSignificand =
-        __builtin_bit_cast(float, 0x3f800000U | (scaleBits & 0x7fffffU));
     const float powerOfTwo =
         __builtin_bit_cast(float, static_cast<uint32_t>(exponent + 127) << 23);
     const float leadingWords =
@@ -247,7 +474,9 @@ static __aicore__ __attribute__((noinline)) void Run(
     GM_ADDR blockTable,
     GM_ADDR output,
     const optiling::SegmentAwareRaggedAttentionTilingData& tiling,
-    float scale) {
+    uint32_t scaleBits,
+    int32_t replayWorkers = 0,
+    int32_t replayIndex = 0) {
   using namespace AscendC;
   if ASCEND_IS_AIV {
     InitSocState();
@@ -267,11 +496,19 @@ static __aicore__ __attribute__((noinline)) void Run(
     pages.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(blockTable));
 
     const int32_t dim = tiling.headDim;
-    const int32_t step = tiling.usedCoreNum * 2;
-    const int32_t core = GetBlockIdx();
-    const uint32_t scaleBits =
-        __builtin_bit_cast(uint32_t, scale) & 0x7fffffffU;
-    const uint16_t scoreSign = scale < 0 ? 0x8000 : 0;
+    const int32_t step = replayWorkers > 0 ? replayWorkers : tiling.usedCoreNum * 2;
+    const int32_t core = replayWorkers > 0 ? replayIndex : GetBlockIdx();
+    const uint16_t scoreSign =
+        static_cast<uint16_t>((scaleBits >> 16) & 0x8000);
+    int scaleExponent = static_cast<int>((scaleBits >> 23) & 0xffU) - 127;
+    uint32_t mantissa = scaleBits & 0x7fffffU;
+    if (scaleExponent == -127) {
+      const int leading = 31 - __builtin_clz(mantissa);
+      scaleExponent = leading - 149;
+      mantissa = (mantissa << (23 - leading)) & 0x7fffffU;
+    }
+    const float scaleSignificand =
+        __builtin_bit_cast(float, 0x3f800000U | mantissa);
     const auto scalar = LocalTensor<float>(TPosition::VECCALC, 0, 8);
     const auto queryRow = LocalTensor<uint16_t>(TPosition::VECCALC, 32, 128);
     const auto accumulated = LocalTensor<float>(TPosition::VECCALC, 544, 128);
@@ -321,8 +558,11 @@ static __aicore__ __attribute__((noinline)) void Run(
             const bool updateMax = j == 0 || score.GreaterThan(maximum);
             float weight = 0.0f;
             if (j != 0) {
-              const float gap = updateMax ? score.ScaledGap(maximum, scaleBits)
-                                          : maximum.ScaledGap(score, scaleBits);
+              const float gap =
+                  updateMax ? score.ScaledGap(
+                                  maximum, scaleExponent, scaleSignificand)
+                            : maximum.ScaledGap(
+                                  score, scaleExponent, scaleSignificand);
               weight = Weight(-gap, scalar);
             }
             const float oldWeight = updateMax ? weight : 1.0f;

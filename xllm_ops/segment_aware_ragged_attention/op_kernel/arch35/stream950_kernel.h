@@ -901,7 +901,7 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
     const bool scoreFp32 = accurate || wideFp32;
     const bool privateDiagonal =
         !accurate && !wideFp32 && qstart >= interaction.end &&
-        gapPrefix <= qstart && gapPrefix >= interaction.end;
+        gapPrefix > 0 && gapPrefix <= qstart && gapPrefix >= interaction.end;
     const int kend = privateDiagonal ? gapPrefix : originalKend;
     const int smallTiles = privateDiagonal ? (gapPrefix + 127) / 128
                                            : (originalKend + 127) / 128 - gap;
@@ -2696,6 +2696,15 @@ __aicore__ inline void SaraSmallScaledScoreFix(
   p.subBlockId = true;
   AscendC::Fixpipe<half, float, SARA_FIX_UB_CFG>(dst, src[1024], p);
 }
+template <int32_t HeadDim>
+__aicore__ inline int SaraSmallWaveRank(int wave, int core,
+                                       int cores, int tasks) {
+  const int start = wave * cores;
+  const bool fullWave = tasks - start >= cores;
+  const bool reverse = (wave & 1) && (HeadDim != 64 || fullWave);
+  return start + (reverse ? cores - 1 - core : core);
+}
+
 template <int32_t HEAD_DIM>
 __aicore__ inline void SegmentAttentionStreamSmall(
     GM_ADDR Q_handle,
@@ -2768,10 +2777,13 @@ __aicore__ inline void SegmentAttentionStreamSmall(
   if ASCEND_IS_AIV {
     cid /= 2;
   }
-  int total_tiles = 0;
-  for (int rq = 0; rq < batch; ++rq)
-    total_tiles += (QS.GetValue(rq + 1) - QS.GetValue(rq) + 127) / 128;
-  const int tasks = total_tiles * 8;
+  constexpr int request = 0, base = 0;
+  const int firstPacked = QS.GetValue(0);
+  const int prefix = PREF.GetValue(0);
+  const int length = OFF.GetValue(max_segs);
+  const auto interaction = GetSegmentInteraction(OFF, RULE, 0, max_segs);
+  const int suffixStart = OFF.GetValue(max_segs - 1);
+  const int tasks = ((QS.GetValue(1) - firstPacked + 127) / 128) * 8;
   if ASCEND_IS_AIC {
     SetFlag<HardEvent::MTE1_MTE2>(0);
     SetFlag<HardEvent::MTE1_MTE2>(1);
@@ -2790,31 +2802,22 @@ __aicore__ inline void SegmentAttentionStreamSmall(
   }
   bool queryPrefetched = false;
   for (int it = 0; it < (tasks + core_num - 1) / core_num; ++it) {
-    const int rank =
-        it * core_num + ((it & 1) ? core_num - 1 - (int)cid : (int)cid);
+    const int rank = SaraSmallWaveRank<HEAD_DIM>(it, cid, core_num, tasks);
     if (rank >= tasks) break;
     const int task = tasks - 1 - rank;
-    int tile = task / 8, request = 0;
-    for (int rq = 0; rq < batch; ++rq) {
-      int nt = (QS.GetValue(rq + 1) - QS.GetValue(rq) + 127) / 128;
-      if (tile < nt) {
-        request = rq;
-        break;
-      }
-      tile -= nt;
-    }
-    const int prefix = PREF.GetValue(request);
+    const int tile = task / 8;
     const int qstart = prefix + tile * 128;
-    const int packed = QS.GetValue(request) + tile * 128;
-    const int base = request * (max_segs + 1);
-    const int length = OFF.GetValue(base + max_segs);
+    const int packed = firstPacked + tile * 128;
     const int qend = qstart + 128 < length ? qstart + 128 : length;
-    const auto interaction = GetSegmentInteraction(OFF, RULE, base, max_segs);
     const bool overlap = qstart < interaction.end && interaction.begin < qend;
     const int originalKend =
         overlap && qend < interaction.end ? interaction.end : qend;
     const int gapPrefix =
-        SegmentGapPrefix(OFF, RULE, request, max_segs, qstart, qend);
+        max_segs < 3 || qstart < interaction.end
+            ? qstart
+            : qstart >= suffixStart
+                ? suffixStart
+                : SegmentGapPrefix(OFF, RULE, request, max_segs, qstart, qend);
     const int gap0 = (gapPrefix + 127) / 128, gap1 = qstart / 128;
     const int gap = gapPrefix <= qstart && gap0 < gap1 ? gap1 - gap0 : 0;
 
@@ -2823,7 +2826,7 @@ __aicore__ inline void SegmentAttentionStreamSmall(
         HEAD_DIM == 64 ? 0.125f : 0.1767766922712326f;
     const bool accurate = (qstart - prefix < 128) || scale != defaultScale;
     const bool residual = scale != defaultScale;
-    const bool privateDiagonal = (HEAD_DIM == 64 || HEAD_DIM == 32) &&
+    const bool privateDiagonal = gapPrefix > 0 &&
                                  !accurate && qstart >= interaction.end &&
                                  gapPrefix <= qstart &&
                                  gapPrefix >= interaction.end;
@@ -2864,7 +2867,8 @@ __aicore__ inline void SegmentAttentionStreamSmall(
     bool uniformRows = false;
     if ASCEND_IS_AIV {
       const int first = qstart + vid * 64;
-      int lo = 0, hi = max_segs - 1;
+      int lo = first >= suffixStart ? max_segs - 1 : 0;
+      int hi = first < interaction.begin ? 0 : max_segs - 1;
       while (lo < hi) {
         int mid = (lo + hi) / 2;
         if (OFF.GetValue(base + mid + 1) <= first)
@@ -3068,15 +3072,14 @@ __aicore__ inline void SegmentAttentionStreamSmall(
             SetFlag<HardEvent::MTE1_MTE2>(2);
             const int nextIt = it + 1;
             const int nextRank =
-                nextIt * core_num +
-                ((nextIt & 1) ? core_num - 1 - (int)cid : (int)cid);
+                SaraSmallWaveRank<HEAD_DIM>(nextIt, cid, core_num, tasks);
             if (batch == 1 && nextRank < tasks) {
               const int nextTask = tasks - 1 - nextRank;
               const int nextTile = nextTask / 8, nextHead = nextTask % 8;
               const int nextStart = prefix + nextTile * 128;
               const int nextEnd =
                   nextStart + 128 < length ? nextStart + 128 : length;
-              const int nextPacked = QS.GetValue(0) + nextTile * 128;
+              const int nextPacked = firstPacked + nextTile * 128;
               WaitFlag<HardEvent::MTE1_MTE2>(2);
               tl::ascend::copy_gm_to_l1<bfloat16_t, 128, HEAD_DIM>(
                   ql,
@@ -3163,8 +3166,11 @@ __aicore__ inline void SegmentAttentionStreamSmall(
               SaraMaskMixedBf16Stream(
                   bscores[ss * 32768], rr, st, en, first, pages, ks, kn, bits);
             }
+            constexpr int firstRows = HEAD_DIM == 64 ? 48 : 32;
             for (int chunk = 0; chunk < 2; ++chunk) {
-              const int rowBase = chunk * 32;
+              const int rowBase = chunk ? firstRows : 0;
+              const int rows = chunk ? 64 - firstRows : firstRows;
+              const int probabilityBase = chunk ? (firstRows + 1) * 512 : 0;
               const int first = qstart + (int)vid * 64 + rowBase;
               WaitFlag<HardEvent::MTE3_V>(chunk ? 2 : 0);
               bool full[4], anyMask = false;
@@ -3181,16 +3187,28 @@ __aicore__ inline void SegmentAttentionStreamSmall(
       (__ubuf__ float*)mx[rowBase].GetPhyAddr(),                               \
       (__ubuf__ float*)sums[rowBase].GetPhyAddr(),                             \
       (__ubuf__ float*)alphas[ps * 64 + rowBase].GetPhyAddr(),                 \
-      (__ubuf__ bfloat16_t*)ph[chunk * 16896].GetPhyAddr(),                    \
-      (__ubuf__ bfloat16_t*)ph[chunk * 16896].GetPhyAddr(), false, 1.0f,       \
+      (__ubuf__ bfloat16_t*)ph[probabilityBase].GetPhyAddr(),                    \
+      (__ubuf__ bfloat16_t*)ph[probabilityBase].GetPhyAddr(), false, 1.0f,       \
       (__ubuf__ int*)rr[rowBase].GetPhyAddr(),                                 \
       (__ubuf__ int*)st[rowBase].GetPhyAddr(),                                 \
       (__ubuf__ int*)en[rowBase].GetPhyAddr(), uniformRows, rowRule, rowStart, \
       rowEnd, first, full[0], ks[0], kn[0], full[1], ks[1], kn[1], full[2],    \
       ks[2], kn[2], full[3], ks[3], kn[3],                                     \
-      (__ubuf__ float*)now[rowBase].GetPhyAddr(), 32
+      (__ubuf__ float*)now[rowBase].GetPhyAddr(), rows
 #define SARA_CHUNK_TAIL(N, MASK, STATIC) \
-  SaraTailSoftmax<N, MASK, half, 512, false, STATIC, true, 33>(SARA_CHUNK_ARGS)
+  do { \
+    if (chunk == 0) \
+      SaraTailSoftmax<N, MASK, half, 512, false, STATIC, true, firstRows + 1>(SARA_CHUNK_ARGS); \
+    else \
+      SaraTailSoftmax<N, MASK, half, 512, false, STATIC, true, 65 - firstRows>(SARA_CHUNK_ARGS); \
+  } while (false)
+#define SARA_CHUNK_WIDE(MASK, STATIC) \
+  do { \
+    if (chunk == 0) \
+      SaraWideSoftmax<MASK, STATIC, true, true, firstRows + 1>(SARA_CHUNK_ARGS); \
+    else \
+      SaraWideSoftmax<MASK, STATIC, true, true, 65 - firstRows>(SARA_CHUNK_ARGS); \
+  } while (false)
               const int remaining = smallTiles - tick * pages;
               if (remaining == 1) {
                 if (anyMask)
@@ -3213,12 +3231,13 @@ __aicore__ inline void SegmentAttentionStreamSmall(
                   SARA_CHUNK_TAIL(3, true, -1);
               } else {
                 if (!anyMask)
-                  SaraWideSoftmax<false, -1, true, true, 33>(SARA_CHUNK_ARGS);
+                  SARA_CHUNK_WIDE(false, -1);
                 else if (full[0] && full[1] && full[2])
-                  SaraWideSoftmax<true, 8, true, true, 33>(SARA_CHUNK_ARGS);
+                  SARA_CHUNK_WIDE(true, 8);
                 else
-                  SaraWideSoftmax<true, -1, true, true, 33>(SARA_CHUNK_ARGS);
+                  SARA_CHUNK_WIDE(true, -1);
               }
+#undef SARA_CHUNK_WIDE
 #undef SARA_CHUNK_TAIL
 #undef SARA_CHUNK_ARGS
               if (chunk == 0) CrossCoreWaitFlag<4, PIPE_V>(2 + ps);
@@ -3227,9 +3246,9 @@ __aicore__ inline void SegmentAttentionStreamSmall(
               const int workPages = smallTiles - tick * pages < pages
                                         ? smallTiles - tick * pages
                                         : pages;
-              DataCopy(pr[ps * 65536 + vid * 1024 + chunk * 512],
-                       ph[chunk * 16896],
-                       DataCopyParams(workPages * 8, 32, 1, 96));
+              DataCopy(pr[ps * 65536 + vid * 1024 + rowBase * 16],
+                       ph[probabilityBase],
+                       DataCopyParams(workPages * 8, rows, 1, 128 - rows));
               SetFlag<HardEvent::MTE3_V>(chunk ? 2 : 0);
             }
             CrossCoreSetFlag<4, PIPE_V>(ss);
@@ -3776,9 +3795,14 @@ __aicore__ inline void SegmentAttentionStreamSmall(
             if (rows > 0) {
               SetFlag<HardEvent::V_MTE2>(0);
               WaitFlag<HardEvent::V_MTE2>(0);
-              // Initialize all three row buffers, including each look-ahead
-              // row.
-              Duplicate(privateInputs, (bfloat16_t)0, privateElems);
+              // DMA writes every active row. Vector loads also touch the
+              // unused lanes past their last row.
+              constexpr int lookAhead = 128 - HEAD_DIM;
+              if (rows < 64) {
+                Duplicate(privateInputs[rows * HEAD_DIM], (bfloat16_t)0, lookAhead);
+                Duplicate(privateInputs[(64 + rows) * HEAD_DIM], (bfloat16_t)0, lookAhead);
+              }
+              Duplicate(privateInputs[(128 + rows) * HEAD_DIM], (bfloat16_t)0, lookAhead);
               SetFlag<HardEvent::V_MTE2>(1);
               WaitFlag<HardEvent::V_MTE2>(1);
               DataCopyPad(
@@ -3843,7 +3867,6 @@ __aicore__ inline void SegmentAttentionStreamSmall(
                   scale,
                   rows,
                   (__ubuf__ float*)privateInputs[privateScratch].GetPhyAddr());
-              PipeBarrier<PIPE_ALL>();
             }
           } else if (pv == 0)
             SaraFirstPv<float, 64 * HEAD_DIM>(

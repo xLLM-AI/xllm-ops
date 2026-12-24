@@ -20,7 +20,8 @@ template <int PAGES,
           int STATIC_MASK = -1,
           bool SCALED = false,
           int PITCH = 64,
-          bool TAIL_ONLY = false>
+          bool TAIL_ONLY = false,
+          bool INITIALIZE = false>
 CATLASS_DEVICE_SIMD_VF void SaraTailSoftmaxGeneral(
     __ubuf__ ScoreType* __restrict__ score,
     __ubuf__ float* mx,
@@ -102,12 +103,13 @@ CATLASS_DEVICE_SIMD_VF void SaraTailSoftmaxGeneral(
     }
   }
   UnalignReg mpack, apack;
-  auto mxout = now;
-  auto alphaout = alpha;
+  auto mxout = INITIALIZE ? mx : now;
+  auto alphaout = INITIALIZE ? sum : alpha;
   for (uint16_t r = 0; r < rows; r += 2) {
     {
       const uint16_t row = r;
-      LoadAlign<float, LoadDist::DIST_BRC_B32>(oldm, mx + row);
+      if constexpr (!INITIALIZE)
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(oldm, mx + row);
       if constexpr (ANY_MASK && !TAIL_ONLY) {
         Duplicate(qv, first + (int)row + 1, full);
         if (uniform) {
@@ -311,7 +313,7 @@ CATLASS_DEVICE_SIMD_VF void SaraTailSoftmaxGeneral(
       }
       ReduceMax(rs, rs, full);
       Duplicate<float, HighLowPart::LOWEST>(newm, rs, full);
-      Max(newm, newm, oldm, full);
+      if constexpr (!INITIALIZE) Max(newm, newm, oldm, full);
       if constexpr (PAGES > 0) {
         FusedExpSub(s0, s0, newm, full);
         FusedExpSub(s1, s1, newm, full);
@@ -446,7 +448,8 @@ CATLASS_DEVICE_SIMD_VF void SaraTailSoftmaxGeneral(
     }
     {
       const uint16_t row = r + 1;
-      LoadAlign<float, LoadDist::DIST_BRC_B32>(oldm, mx + row);
+      if constexpr (!INITIALIZE)
+        LoadAlign<float, LoadDist::DIST_BRC_B32>(oldm, mx + row);
       if constexpr (ANY_MASK && !TAIL_ONLY) {
         Duplicate(qv, first + (int)row + 1, full);
         if (uniform) {
@@ -650,7 +653,7 @@ CATLASS_DEVICE_SIMD_VF void SaraTailSoftmaxGeneral(
       }
       ReduceMax(rs, rs, full);
       Duplicate<float, HighLowPart::LOWEST>(newm, rs, full);
-      Max(newm, newm, oldm, full);
+      if constexpr (!INITIALIZE) Max(newm, newm, oldm, full);
       if constexpr (PAGES > 0) {
         FusedExpSub(s0, s0, newm, full);
         FusedExpSub(s1, s1, newm, full);

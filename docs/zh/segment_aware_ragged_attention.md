@@ -137,7 +137,8 @@ Host 读取平台 AIC 核数并生成 usedCoreNum。950 默认使用 32 个流�
 
 ```text
 perCoreBytes = 32 * (128*128*2*2 + 128*D*2 + 128*128*4)
-workspaceBytes = 16*1024*1024 + usedCoreNum*perCoreBytes
+scoreGuardBytes = align_up(2*usedCoreNum, 512)
+workspaceBytes = 16*1024*1024 + scoreGuardBytes + usedCoreNum*perCoreBytes
 ```
 
 workspace 的实际申请值以接口返回值为准。完整 attention score 和 token 级掩码均不作为持久化设备中间矩阵保存。
@@ -150,7 +151,7 @@ workspace 的实际申请值以接口返回值为准。完整 attention score �
 
 当 `sm_scale` 为零时，按段规则直接计算可见 V 的均值，跳过 QK 点积。计算按请求递增累加可见前缀，rule 2 另计当前 token 的 V。对运行大幅值输入的零缩放场景，pytest 提供覆盖四个 tiling key 的回归用例。
 
-当 `abs(sm_scale) >= 2^64` 时，950 使用逐行在线归一化。BF16 QK 点积以宽定点数累加，沿缩放值的符号比较，在定点域中减去行内极值后乘以 `abs(sm_scale)`，再计算指数。每行只遍历段规则允许的 key，并按相同的分页和 GQA 规则读 KV。
+当 `abs(sm_scale) >= 2^64` 或 `sm_scale` 为非零次正规数时，950 直接使用宽点积。其余非零缩放场景中，AIV 分片检查 Q、实时 K 和页表引用的缓存 K 的幅值，AIC 可同时准备常规计算。常规输出写完后，仅 AIV 同步并读取风险标志。发现分数可能溢出时，AIV 用宽点积重算并覆盖输出。BF16 QK 点积以宽定点数累加，按缩放值的符号比较，在定点域中减去行内极值后乘以 `abs(sm_scale)`，再计算指数。每行只遍历段规则允许的 key，并按相同的分页和 GQA 规则读 KV。
 
 #### 3.2.1.4 数据检测
 

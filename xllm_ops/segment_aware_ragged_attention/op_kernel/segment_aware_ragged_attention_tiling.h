@@ -16,6 +16,12 @@
 #include <cstdint>
 
 namespace optiling {
+__aicore__ inline constexpr uint32_t ScoreGuardWorkspaceBytes(
+    uint32_t aicCores) {
+  // Two AIV flags per AIC. Keep the following score workspace aligned.
+  return ((aicCores * 2 + 511) / 512) * 512;
+}
+
 struct SegmentAwareRaggedAttentionTilingData {
   uint32_t batch;
   uint32_t totalQ;

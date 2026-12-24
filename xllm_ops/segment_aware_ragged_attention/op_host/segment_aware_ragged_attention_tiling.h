@@ -18,6 +18,11 @@
 #include "register/tilingdata_base.h"
 
 namespace optiling {
+constexpr uint32_t ScoreGuardWorkspaceBytes(uint32_t aicCores) {
+  // Two AIV flags per AIC. Keep the following score workspace aligned.
+  return ((aicCores * 2 + 511) / 512) * 512;
+}
+
 BEGIN_TILING_DATA_DEF(SegmentAwareRaggedAttentionTilingData)
 TILING_DATA_FIELD_DEF(uint32_t, batch)
 TILING_DATA_FIELD_DEF(uint32_t, totalQ)

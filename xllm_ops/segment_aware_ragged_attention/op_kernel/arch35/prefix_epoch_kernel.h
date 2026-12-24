@@ -753,6 +753,12 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
     for (int i = 0; i <= max_segs; ++i) offsets[i] = OFF.GetValue(i);
     for (int i = 0; i < max_segs; ++i) rules[i] = RULE.GetValue(i);
   }
+  // A complete cached epoch in this range is visible to every live row.
+  const int fullCachedEpochs =
+      DOUBLE_S && !LARGE_SEGMENTS && prefix <= offsets[1] &&
+              (rules[0] != 2 || prefix == offsets[1])
+          ? prefix / 512
+          : 0;
   const bool commonFirstEpoch =
       (LARGE_SEGMENTS ? OFF.GetValue(2) : offsets[2]) > 0;
   const int tasks = groups * 8;
@@ -774,8 +780,8 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
   auto scores =
       LocalTensor<ScoreType>(TPosition::VECCALC, 0, DOUBLE_S ? 65536 : 32768);
   auto ph = LocalTensor<bfloat16_t>(
-      TPosition::VECCALC, DOUBLE_S ? 131072 : 65536, DOUBLE_S ? 25600 : 33280);
-  auto acc = LocalTensor<AccType>(
+      TPosition::VECCALC, DOUBLE_S ? 131072 : 65536, DOUBLE_S ? 33792 : 33280);
+  auto accumulators = LocalTensor<AccType>(
       TPosition::VECCALC, DOUBLE_S ? 182272 : 132096, 3 * 8192);
   auto otmp =
       LocalTensor<half>(TPosition::VECCALC, DOUBLE_S ? 231424 : 230400, 8192);
@@ -830,6 +836,11 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
         PrefixRankGroup(rank, qtiles, groups, core_num, total_q % 128);
     int queryTiles[GROUP], nq = 0;
     nq = PrefixQueryTiles(qtiles, groups, group, queryTiles);
+    // With only two queries, move their accumulators by one tile. Their
+    // unused third slot now extends the probability buffer to 66 x 512.
+    const bool fullProbability =
+        DOUBLE_S && !LARGE_SEGMENTS && prefix >= 1024 && nq <= 2;
+    auto acc = accumulators[fullProbability ? 8192 : 0];
     int queryRows[GROUP], qs[GROUP], qe[GROUP], upper[GROUP], rowRule[GROUP],
         rowStart[GROUP], rowEnd[GROUP];
     bool uniform[GROUP];
@@ -880,7 +891,7 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
     }
     if ASCEND_IS_AIV {
       if constexpr (DOUBLE_S) {
-        if (!commonFirstEpoch) WaitFlag<HardEvent::MTE3_V>(1);
+        if (!commonFirstEpoch || fullProbability) WaitFlag<HardEvent::MTE3_V>(1);
       }
       SetMaskNorm();
       SetVectorMask<uint8_t>(0, ~0ULL);
@@ -891,8 +902,10 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
           nr = (nr + 1) & ~1;
           Duplicate(acc[qi * 8192], (AccType)0.0f, nr * 128);
         }
-      Duplicate(mx, -1.e30f, nq * 64);
-      Duplicate(sums, 0.0f, nq * 64);
+      if (fullCachedEpochs == 0) {
+        Duplicate(mx, -1.e30f, nq * 64);
+        Duplicate(sums, 0.0f, nq * 64);
+      }
       PipeBarrier<PIPE_V>();
       if constexpr (LARGE_SEGMENTS) {
         for (int qi = 0; qi < nq; ++qi) {
@@ -1001,7 +1014,9 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
       }
     }
     int pageList[MAX_TILES], pageCount = 0;
-    for (int page = 0; page < (limit + 127) / 128; ++page) {
+    const int fullPages = fullCachedEpochs * 4;
+    for (; pageCount < fullPages; ++pageCount) pageList[pageCount] = pageCount;
+    for (int page = fullPages; page < (limit + 127) / 128; ++page) {
       bool needed = false;
       for (int qi = 0; qi < nq; ++qi)
         needed = needed || page * 128 < upper[qi] ||
@@ -1014,7 +1029,16 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
     int workEpoch[MAX_TILES * GROUP / 4], workQuery[MAX_TILES * GROUP / 4],
         workCount = 0, workMask[MAX_TILES * GROUP / 4], lastWork[GROUP];
     for (int qi = 0; qi < GROUP; ++qi) lastWork[qi] = -1;
-    for (int ep = 0; ep < epochs; ++ep) {
+    for (int ep = 0; ep < fullCachedEpochs; ++ep) {
+      for (int index = 0; index < nq; ++index) {
+        const int qi = ep == 0 ? nq - 1 - index : index;
+        lastWork[qi] = workCount;
+        workMask[workCount] = 15;
+        workEpoch[workCount] = ep;
+        workQuery[workCount++] = qi;
+      }
+    }
+    for (int ep = fullCachedEpochs; ep < epochs; ++ep) {
       int eks[4], ekn[4];
       EpochPages(pageList, pageCount, ep, length, eks, ekn);
       for (int index = 0; index < nq; ++index) {
@@ -1033,46 +1057,40 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
         }
       }
     }
+    int startsBySlot[2][4], lengthsBySlot[2][4], sourcesBySlot[2][4];
+    bool directPrevious = false;
     for (int w = 0; w < workCount + 1; ++w) {
-      int ks[4], kn[4], source[4], pks[4], pkn[4], psource[4],
-          workPages = 0, previousPages = 0;
+      const int slot = w & 1;
+      int* ks = startsBySlot[slot];
+      int* kn = lengthsBySlot[slot];
+      int* source = sourcesBySlot[slot];
+      const int* pks = startsBySlot[slot ^ 1];
+      const int* pkn = lengthsBySlot[slot ^ 1];
+      const int* psource = sourcesBySlot[slot ^ 1];
+      int workPages = 0;
+      bool directCurrent = false;
+      bool fullCachedWork = false;
       if (w < workCount) {
         const int qi = workQuery[w];
-        workPages = QueryEpochPages(pageList,
-                                    pageCount,
-                                    workEpoch[w],
-                                    length,
-                                    workMask[w],
-                                    ks,
-                                    kn,
-                                    source);
-      }
-      if (w >= 1) {
-        const int qi = workQuery[w - 1];
-        previousPages = QueryEpochPages(pageList,
-                                        pageCount,
-                                        workEpoch[w - 1],
-                                        length,
-                                        workMask[w - 1],
-                                        pks,
-                                        pkn,
-                                        psource);
-      }
-      bool directCurrent = false, directPrevious = false;
-      if constexpr (DOUBLE_S) {
-        if (w < workCount) {
-          const int qi = workQuery[w];
+        const int epoch = workEpoch[w];
+        fullCachedWork = epoch < fullCachedEpochs;
+        if (fullCachedWork) {
+          workPages = 4;
+#pragma unroll
+          for (int col = 0; col < 4; ++col) {
+            ks[col] = epoch * 512 + col * 128;
+            kn[col] = 128;
+            source[col] = col;
+          }
+        } else {
+          workPages = QueryEpochPages(pageList, pageCount, epoch,
+                                      length, workMask[w], ks, kn, source);
+        }
+        if constexpr (DOUBLE_S) {
           directCurrent = uniformPrivate[qi] && w == lastWork[qi] &&
                           workPages == 2 && ks[0] < upper[qi] &&
                           upper[qi] <= ks[0] + 128 && ks[1] >= upper[qi] &&
                           ks[1] <= qs[qi] && qe[qi] <= ks[1] + 128;
-        }
-        if (w >= 1) {
-          const int qi = workQuery[w - 1];
-          directPrevious = uniformPrivate[qi] && w - 1 == lastWork[qi] &&
-                           previousPages == 2 && pks[0] < upper[qi] &&
-                           upper[qi] <= pks[0] + 128 && pks[1] >= upper[qi] &&
-                           pks[1] <= qs[qi] && qe[qi] <= pks[1] + 128;
         }
       }
       if ASCEND_IS_AIC {
@@ -1128,6 +1146,7 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
                   scoreCols,
                   queryRows[qi]);
             }
+          SaraStreamBothSetFix(DOUBLE_S && (w & 1) ? 6 : 0);
           if (w + 1 == workCount || workEpoch[w + 1] != ep) {
             SetFlag<HardEvent::MTE1_MTE2>(0);
             if (ep + 1 < epochs) {
@@ -1138,8 +1157,42 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
               SetFlag<HardEvent::MTE2_MTE1>(0);
             }
           }
-
-          SaraStreamBothSetFix(DOUBLE_S && (w & 1) ? 6 : 0);
+        }
+        if (w == workCount - 1) {
+          SetFlag<HardEvent::MTE1_MTE2>(2);
+          const int nextWave = it + 1,
+                    nextRank =
+                        nextWave * core_num +
+                        ((nextWave & 1)
+                             ? core_num - 1 -
+                                   ((int)cid +
+                                    nextWave * (qtiles / groups == 1 ? 4 : 0)) %
+                                       core_num
+                             : ((int)cid +
+                                nextWave * (qtiles / groups == 1 ? 4 : 0)) %
+                                   core_num);
+          if (nextRank < tasks) {
+            int nextTiles[GROUP];
+            const int nextGroup = PrefixRankGroup(
+                          nextRank, qtiles, groups, core_num, total_q % 128),
+                      nextHead = nextRank % 8;
+            const int count =
+                PrefixQueryTiles(qtiles, groups, nextGroup, nextTiles);
+            WaitFlag<HardEvent::MTE1_MTE2>(2);
+            for (int qi = 0; qi < count; ++qi) {
+              const int begin = prefix + nextTiles[qi] * 128,
+                        end = begin + 128 < length ? begin + 128 : length;
+              tl::ascend::copy_gm_to_l1<bfloat16_t, 128, 128>(
+                  ql[qi * 16384],
+                  Q[((int64_t)(begin - prefix) * 8 + nextHead) * 128],
+                  8 * 128,
+                  end - begin,
+                  128,
+                  true);
+            }
+            SetFlag<HardEvent::MTE2_MTE1>(2);
+            queryPrefetched = true;
+          }
         }
         if (w >= 1) {
           const int qi = workQuery[w - 1];
@@ -1200,6 +1253,7 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
                 SetFlag<HardEvent::M_MTE1>(slot);
               }
           }
+          SaraStreamBothSetMte1(2);
           if (w == workCount || workEpoch[w] != ep) {
             SetFlag<HardEvent::MTE1_MTE2>(1);
             if (ep + 1 < epochs) {
@@ -1210,47 +1264,9 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
               SetFlag<HardEvent::MTE2_MTE1>(1);
             }
           }
-          SaraStreamBothSetMte1(2);
-
           SaraStreamBothWaitFix(5);
           EpochTailFix(otmp, c[49152], 128, 128, queryRows[qi]);
           SaraStreamBothSetFix(4);
-        }
-        if (w == workCount - 1) {
-          SetFlag<HardEvent::MTE1_MTE2>(2);
-          const int nextWave = it + 1,
-                    nextRank =
-                        nextWave * core_num +
-                        ((nextWave & 1)
-                             ? core_num - 1 -
-                                   ((int)cid +
-                                    nextWave * (qtiles / groups == 1 ? 4 : 0)) %
-                                       core_num
-                             : ((int)cid +
-                                nextWave * (qtiles / groups == 1 ? 4 : 0)) %
-                                   core_num);
-          if (nextRank < tasks) {
-            int nextTiles[GROUP];
-            const int nextGroup = PrefixRankGroup(
-                          nextRank, qtiles, groups, core_num, total_q % 128),
-                      nextHead = nextRank % 8;
-            const int count =
-                PrefixQueryTiles(qtiles, groups, nextGroup, nextTiles);
-            WaitFlag<HardEvent::MTE1_MTE2>(2);
-            for (int qi = 0; qi < count; ++qi) {
-              const int begin = prefix + nextTiles[qi] * 128,
-                        end = begin + 128 < length ? begin + 128 : length;
-              tl::ascend::copy_gm_to_l1<bfloat16_t, 128, 128>(
-                  ql[qi * 16384],
-                  Q[((int64_t)(begin - prefix) * 8 + nextHead) * 128],
-                  8 * 128,
-                  end - begin,
-                  128,
-                  true);
-            }
-            SetFlag<HardEvent::MTE2_MTE1>(2);
-            queryPrefetched = true;
-          }
         }
       }
       if ASCEND_IS_AIV {
@@ -1290,32 +1306,41 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
                 }
               }
             }
-            for (int chunk = 0; chunk < 3; ++chunk) {
-              const int rowBase = chunk * 24, first = logicalFirst + rowBase;
-              const int chunkRows = chunk < 2 ? 24 : 16;
+            const bool initialize = fullCachedWork && workEpoch[w] == 0;
+            const int chunks = fullProbability ? 2 : 3;
+            for (int chunk = 0; chunk < chunks; ++chunk) {
+              const int rowBase = chunk * (fullProbability ? 48 : 24);
+              const int first = logicalFirst + rowBase;
+              const int chunkRows = fullProbability ? (chunk == 0 ? 48 : 16)
+                                                   : (chunk < 2 ? 24 : 16);
+              const int probabilityOffset =
+                  (chunk & 1) * (fullProbability ? 25088 : 12800);
               const int nr = totalRows - rowBase < chunkRows
                                  ? totalRows - rowBase
                                  : chunkRows;
               if (nr <= 0) continue;
               WaitFlag<HardEvent::MTE3_V>((chunk & 1) ? 2 : 0);
-              bool full[4], anyMask = false;
-              for (int col = 0; col < 4; ++col) {
-                full[col] =
-                    kn[col] == 128 &&
-                    ((rowRule[qi] == 0 && ks[col] + 128 <= first + 1) ||
-                     (rowRule[qi] == 1 && ks[col] + 128 <= rowEnd[qi]) ||
-                     (rowRule[qi] == 2 && ks[col] + 128 <= rowStart[qi]));
-                if (epochPreMasked) full[col] = true;
-                anyMask = anyMask || (col < workPages && !full[col]);
+              bool full[4] = {true, true, true, true};
+              bool anyMask = false;
+              if (!fullCachedWork) {
+                for (int col = 0; col < 4; ++col) {
+                  full[col] =
+                      kn[col] == 128 &&
+                      ((rowRule[qi] == 0 && ks[col] + 128 <= first + 1) ||
+                       (rowRule[qi] == 1 && ks[col] + 128 <= rowEnd[qi]) ||
+                       (rowRule[qi] == 2 && ks[col] + 128 <= rowStart[qi]));
+                  if (epochPreMasked) full[col] = true;
+                  anyMask = anyMask || (col < workPages && !full[col]);
+                }
               }
-#define CACHE_DOUBLE_TAIL(N, MASK, STATIC)                                  \
-  SaraTailSoftmax<N, MASK, ScoreType, 512, false, STATIC, true, 25>(        \
+#define CACHE_DOUBLE_TAIL_P(PITCH, N, MASK, STATIC)                                  \
+  SaraTailSoftmax<N, MASK, ScoreType, 512, false, STATIC, true, PITCH>(        \
       (__ubuf__ ScoreType*)scores[ps * 32768 + rowBase * 512].GetPhyAddr(), \
       (__ubuf__ float*)mx[qi * 64 + rowBase].GetPhyAddr(),                  \
       (__ubuf__ float*)sums[qi * 64 + rowBase].GetPhyAddr(),                \
       (__ubuf__ float*)alphas[ps * 64 + rowBase].GetPhyAddr(),              \
-      (__ubuf__ bfloat16_t*)ph[(chunk & 1) * 12800].GetPhyAddr(),           \
-      (__ubuf__ bfloat16_t*)ph[(chunk & 1) * 12800].GetPhyAddr(),           \
+      (__ubuf__ bfloat16_t*)ph[probabilityOffset].GetPhyAddr(),           \
+      (__ubuf__ bfloat16_t*)ph[probabilityOffset].GetPhyAddr(),           \
       false,                                                                \
       scale,                                                                \
       (__ubuf__ int*)rr[qi * 64 + rowBase].GetPhyAddr(),                    \
@@ -1340,49 +1365,78 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
       kn[3],                                                                \
       (__ubuf__ float*)alphas[128 + rowBase].GetPhyAddr(),                  \
       nr)
+#define CACHE_DOUBLE_TAIL(N, MASK, STATIC)                \
+  do {                                                   \
+    if (fullProbability) {                               \
+      if (chunk == 0) {                                  \
+        CACHE_DOUBLE_TAIL_P(49, N, MASK, STATIC);          \
+      } else {                                           \
+        CACHE_DOUBLE_TAIL_P(17, N, MASK, STATIC);          \
+      }                                                  \
+    } else {                                             \
+      CACHE_DOUBLE_TAIL_P(25, N, MASK, STATIC);            \
+    }                                                    \
+  } while (false)
+#define CACHE_DIAGONAL_TAIL(PITCH, DIRECT, START, COEFF)                     \
+  PrefixDiagonalTail<PITCH, ScoreType, DIRECT>(                            \
+      (__ubuf__ ScoreType*)scores[ps * 32768 + rowBase * 512].GetPhyAddr(),  \
+      (__ubuf__ float*)mx[qi * 64 + rowBase].GetPhyAddr(),                   \
+      (__ubuf__ float*)alphas[128 + rowBase].GetPhyAddr(),                  \
+      (__ubuf__ float*)alphas[ps * 64 + rowBase].GetPhyAddr(),              \
+      (__ubuf__ bfloat16_t*)ph[probabilityOffset].GetPhyAddr(),             \
+      scale, first, START, ks[0], kn[0], ks[1], kn[1], nr, COEFF)
+#define CACHE_DIRECT_TAIL(PITCH)                                           \
+  CACHE_DIAGONAL_TAIL(PITCH, true, upper[qi],                               \
+      (__ubuf__ float*)selfCoeff[ps * 64 + rowBase].GetPhyAddr())
+#define CACHE_INITIAL_EPOCH(PITCH)                                           \
+  SaraTailSoftmaxGeneral<4, false, ScoreType, 512, false, -1, true, PITCH,     \
+                         false, true>(                                      \
+      (__ubuf__ ScoreType*)scores[ps * 32768 + rowBase * 512].GetPhyAddr(),    \
+      (__ubuf__ float*)mx[qi * 64 + rowBase].GetPhyAddr(),                     \
+      (__ubuf__ float*)sums[qi * 64 + rowBase].GetPhyAddr(),                   \
+      (__ubuf__ float*)alphas[ps * 64 + rowBase].GetPhyAddr(),                 \
+      (__ubuf__ bfloat16_t*)ph[probabilityOffset].GetPhyAddr(),               \
+      (__ubuf__ bfloat16_t*)ph[probabilityOffset].GetPhyAddr(),               \
+      false, 1.0f, nullptr, nullptr, nullptr, true, 0, 0, 0, 0,               \
+      true, 0, 128, true, 0, 128, true, 0, 128, true, 0, 128,                 \
+      (__ubuf__ float*)alphas[128 + rowBase].GetPhyAddr(), nr)
               const bool diagonalTail =
                   directCurrent ||
                   (workPages == 2 && uniform[qi] && rowRule[qi] == 2 &&
                    ks[0] < rowStart[qi] && rowStart[qi] <= ks[0] + 128 &&
                    ks[1] >= rowStart[qi] && ks[1] <= first &&
                    first + nr - 1 < ks[1] + 128);
-              if (diagonalTail) {
-                if (directCurrent) {
-                  PrefixDiagonalTail<25, ScoreType, true>(
-                      (__ubuf__ ScoreType*)scores[ps * 32768 + rowBase * 512]
-                          .GetPhyAddr(),
-                      (__ubuf__ float*)mx[qi * 64 + rowBase].GetPhyAddr(),
-                      (__ubuf__ float*)alphas[128 + rowBase].GetPhyAddr(),
-                      (__ubuf__ float*)alphas[ps * 64 + rowBase].GetPhyAddr(),
-                      (__ubuf__ bfloat16_t*)ph[(chunk & 1) * 12800]
-                          .GetPhyAddr(),
-                      scale,
-                      first,
-                      upper[qi],
-                      ks[0],
-                      kn[0],
-                      ks[1],
-                      kn[1],
-                      nr,
-                      (__ubuf__ float*)selfCoeff[ps * 64 + rowBase]
-                          .GetPhyAddr());
+              if (initialize) {
+                if (fullProbability) {
+                  if (chunk == 0) {
+                    CACHE_INITIAL_EPOCH(49);
+                  } else {
+                    CACHE_INITIAL_EPOCH(17);
+                  }
                 } else {
-                  PrefixDiagonalTail<25, ScoreType>(
-                      (__ubuf__ ScoreType*)scores[ps * 32768 + rowBase * 512]
-                          .GetPhyAddr(),
-                      (__ubuf__ float*)mx[qi * 64 + rowBase].GetPhyAddr(),
-                      (__ubuf__ float*)alphas[128 + rowBase].GetPhyAddr(),
-                      (__ubuf__ float*)alphas[ps * 64 + rowBase].GetPhyAddr(),
-                      (__ubuf__ bfloat16_t*)ph[(chunk & 1) * 12800]
-                          .GetPhyAddr(),
-                      scale,
-                      first,
-                      rowStart[qi],
-                      ks[0],
-                      kn[0],
-                      ks[1],
-                      kn[1],
-                      nr);
+                  CACHE_INITIAL_EPOCH(25);
+                }
+              } else if (diagonalTail) {
+                if (directCurrent) {
+                  if (fullProbability) {
+                    if (chunk == 0) {
+                      CACHE_DIRECT_TAIL(49);
+                    } else {
+                      CACHE_DIRECT_TAIL(17);
+                    }
+                  } else {
+                    CACHE_DIRECT_TAIL(25);
+                  }
+                } else {
+                  if (fullProbability) {
+                    if (chunk == 0) {
+                      CACHE_DIAGONAL_TAIL(49, false, rowStart[qi], nullptr);
+                    } else {
+                      CACHE_DIAGONAL_TAIL(17, false, rowStart[qi], nullptr);
+                    }
+                  } else {
+                    CACHE_DIAGONAL_TAIL(25, false, rowStart[qi], nullptr);
+                  }
                 }
               } else if (workPages == 1) {
                 if (anyMask)
@@ -1411,24 +1465,30 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
                 else
                   CACHE_DOUBLE_TAIL(4, true, -1);
               }
+#undef CACHE_INITIAL_EPOCH
+#undef CACHE_DIRECT_TAIL
+#undef CACHE_DIAGONAL_TAIL
 #undef CACHE_DOUBLE_TAIL
+#undef CACHE_DOUBLE_TAIL_P
               if (chunk == 0) CrossCoreWaitFlag<4, PIPE_V>(2);
               SetFlag<HardEvent::V_MTE3>(0);
               WaitFlag<HardEvent::V_MTE3>(0);
-              DataCopy(pr[vid * 1024 + chunk * 384],
-                       ph[(chunk & 1) * 12800],
+              DataCopy(pr[vid * 1024 + rowBase * 16],
+                       ph[probabilityOffset],
                        DataCopyParams((directCurrent ? 1 : workPages) * 8,
-                                      chunk < 2 ? 24 : 16,
-                                      chunk < 2 ? 1 : 9,
-                                      chunk < 2 ? 104 : 112));
+                                      nr,
+                                      (fullProbability ? (chunk == 0 ? 49 : 17) : 25) - nr,
+                                      128 - nr));
               SetFlag<HardEvent::MTE3_V>((chunk & 1) ? 2 : 0);
             }
             CrossCoreSetFlag<4, PIPE_V>(ps ? 7 : 1);
             CrossCoreSetFlag<4, PIPE_MTE3>(3);
-            SaraUpdateRows((__ubuf__ float*)mx[qi * 64].GetPhyAddr(),
-                           (__ubuf__ float*)sums[qi * 64].GetPhyAddr(),
-                           (__ubuf__ float*)alphas[ps * 64].GetPhyAddr(),
-                           (__ubuf__ float*)alphas[128].GetPhyAddr());
+            if (!initialize) {
+              SaraUpdateRows((__ubuf__ float*)mx[qi * 64].GetPhyAddr(),
+                             (__ubuf__ float*)sums[qi * 64].GetPhyAddr(),
+                             (__ubuf__ float*)alphas[ps * 64].GetPhyAddr(),
+                             (__ubuf__ float*)alphas[128].GetPhyAddr());
+            }
           }
         } else {
           if (w < workCount) {
@@ -1581,7 +1641,7 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
         }
         if (w >= 1) {
           const int qi = workQuery[w - 1], ps = (w - 1) & 1;
-          auto directValue = ph[12800];
+          auto directValue = ph[fullProbability ? 25088 : 12800];
           int directRows = qe[qi] - qs[qi] - (int)vid * 64;
           directRows = directRows < 0 ? 0 : directRows > 64 ? 64 : directRows;
           if (directPrevious) {
@@ -1605,7 +1665,9 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
           }
           CrossCoreWaitFlag<4, PIPE_V>(4);
           if constexpr (DOUBLE_S) {
-            if (w == 1 && commonFirstEpoch) WaitFlag<HardEvent::MTE3_V>(1);
+            if (w == 1 && commonFirstEpoch && !fullProbability) {
+              WaitFlag<HardEvent::MTE3_V>(1);
+            }
           }
           int outputRows = qe[qi] - qs[qi] - (int)vid * 64;
           outputRows = outputRows < 2 ? 2 : outputRows > 64 ? 64 : outputRows;
@@ -1693,6 +1755,7 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
           CrossCoreSetFlag<4, PIPE_V>(5);
         }
       }
+      directPrevious = directCurrent;
     }
   }
   if ASCEND_IS_AIC {

@@ -107,21 +107,28 @@ def test_extreme_scale_preserves_tied_scores(
     assert result["passed"], result
 
 
-def test_extreme_scale_preserves_score_after_cancellation(aclnn_runner):
-    case = {"head_dim": 32, "kv_group": 4, "requests": [[8, 3, 2, 5, 6, 0]]}
+@pytest.mark.parametrize(
+    "head_dim,scale",
+    [
+        pytest.param(32, 2.0**64, id="extreme-scale"),
+        pytest.param(128, 128**-0.5, id="default-scale"),
+    ],
+)
+def test_wide_dot_preserves_score_after_cancellation(head_dim, scale, aclnn_runner):
+    case = {"head_dim": head_dim, "kv_group": 4, "requests": [[8, 3, 2, 5, 6, 0]]}
     with torch.inference_mode():
         inputs = make_inputs(case, CATALOG["input_seed"])
         query, key = inputs[:2]
-        tiny = 2.0**-32
+        tiny = scale**-0.5
         query.zero_()
         key.zero_()
         query[..., 1] = tiny
         key[::2, :, 1] = tiny
         key[1::2, :, 1] = -tiny
-        inputs[-1].fill_(2.0**64)
+        inputs[-1].fill_(scale)
         reference, rule2 = attention(inputs)
 
-        # The large products cancel in exact arithmetic, leaving logits ±1.
+        # The large products cancel in exact arithmetic, preserving the residual logits.
         large = 2.0**66
         query[..., 0] = large
         query[..., 2] = large
@@ -130,4 +137,71 @@ def test_extreme_scale_preserves_score_after_cancellation(aclnn_runner):
         actual = run_on_device(aclnn_runner, inputs)
         result = compare(actual, reference, rule2)
 
+    assert result["passed"], result
+
+
+@pytest.mark.parametrize(
+    "scale,large_input",
+    [
+        pytest.param(1.0, "equal", id="equal-large-qk"),
+        pytest.param(1.0, "query", id="unit-scale"),
+        pytest.param(-0.125, "key", id="negative-scale"),
+        pytest.param(1.0, "cache", id="paged-key"),
+        pytest.param(2.0**-132, "both", id="subnormal-scale"),
+    ],
+)
+def test_sub_threshold_scale_with_overflowing_dot(scale, large_input, aclnn_runner):
+    cached = large_input == "cache"
+    requests = [[516 if cached else 8, 3, 4, 5, 6, 512 if cached else 0]]
+    if large_input == "key":
+        requests.append([7, 4, 4, 5, 9, 0])
+    case = {
+        "head_dim": 32 if large_input == "equal" else 128,
+        "kv_group": 4,
+        "requests": requests,
+    }
+    with torch.inference_mode():
+        inputs = make_inputs(case, CATALOG["input_seed"])
+        query, key = inputs[:2]
+        if large_input == "equal":
+            query.fill_(2.0**66)
+            key.fill_(2.0**66)
+            fp32_dot = torch.dot(query[0, 0].float(), key[0, 0].float())
+        elif large_input == "both":
+            query.zero_()
+            key.zero_()
+            query[..., -1] = 2.0**66
+            key[::2, :, -1] = 2.0**66
+            key[1::2, :, -1] = -(2.0**66)
+            fp32_dot = torch.dot(query[0, 0].float(), key[0, 0].float())
+        else:
+            query.fill_(2.0**125 if large_input == "query" else 4.0)
+            key.fill_(2.0**125 if large_input == "key" else 4.0)
+            if large_input == "key":
+                key[1::2].neg_()
+            if cached:
+                page = int(inputs[9][0, -1])
+                inputs[7][page, -1, :, :].fill_(2.0**125)
+                fp32_dot = torch.dot(query[0, 0].float(), inputs[7][page, -1, 0].float())
+            else:
+                fp32_dot = torch.dot(query[0, 0].float(), key[0, 0].float())
+        assert torch.isinf(fp32_dot)
+        inputs[-1].fill_(scale)
+        reference, rule2 = attention(inputs)
+        actual = run_on_device(aclnn_runner, inputs)
+        result = compare(actual, reference, rule2)
+
+    assert result["passed"], result
+
+
+@pytest.mark.parametrize("head_dim", [32, 64, 128])
+def test_default_scale_overflow_with_empty_prefix_segments(head_dim, aclnn_runner):
+    case = {"head_dim": head_dim, "kv_group": 4, "requests": [[0, 0, 2, 0, 260, 0]]}
+    with torch.inference_mode():
+        inputs = make_inputs(case, CATALOG["input_seed"])
+        inputs[0].fill_(2.0**66)
+        inputs[1].fill_(2.0**66)
+        reference, rule2 = attention(inputs)
+        actual = run_on_device(aclnn_runner, inputs)
+        result = compare(actual, reference, rule2)
     assert result["passed"], result

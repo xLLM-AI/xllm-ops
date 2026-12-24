@@ -40,10 +40,12 @@ extern "C" __global__ __aicore__ void segment_aware_ragged_attention(
   GET_TILING_DATA_WITH_STRUCT(
       optiling::SegmentAwareRaggedAttentionTilingData, tilingData, tiling);
   constexpr float defaultScale = 0.0883883461356163f;
-  GlobalTensor<float> scaleInput;
-  scaleInput.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(smScale));
-  const float scaleValue = scaleInput.GetValue(0);
-  if (scaleValue == 0.0f) {
+  GlobalTensor<uint32_t> scaleInput;
+  scaleInput.SetGlobalBuffer(reinterpret_cast<__gm__ uint32_t*>(smScale));
+  const uint32_t scaleBits = scaleInput.GetValue(0);
+  const uint32_t scaleMagnitude = scaleBits & 0x7fffffffU;
+  const float scaleValue = __builtin_bit_cast(float, scaleBits);
+  if (scaleMagnitude == 0) {
     SaraStableScale::RunZeroScale(value,
                                   qSeqStarts,
                                   segmentOffsets,
@@ -55,8 +57,11 @@ extern "C" __global__ __aicore__ void segment_aware_ragged_attention(
                                   tilingData);
     return;
   }
-  if (!TILING_KEY_IS(3) && (scaleValue >= SaraStableScale::kScaleThreshold ||
-                            scaleValue <= -SaraStableScale::kScaleThreshold)) {
+  GM_ADDR guard = GetUserWorkspace(workspace);
+  GM_ADDR user =
+      guard + optiling::ScoreGuardWorkspaceBytes(tilingData.usedCoreNum);
+  if (scaleMagnitude < 0x00800000U ||
+      scaleMagnitude >= SaraStableScale::kScaleThreshold) {
     SaraStableScale::Run(query,
                          key,
                          value,
@@ -69,8 +74,62 @@ extern "C" __global__ __aicore__ void segment_aware_ragged_attention(
                          blockTable,
                          output,
                          tilingData,
-                         scaleValue);
+                         scaleBits);
     return;
+  }
+  int32_t scanRank = 0;
+  int32_t earlyLanes = tilingData.usedCoreNum * 2;
+  int32_t scanLanes = earlyLanes;
+  if ASCEND_IS_AIV {
+    scanRank = GetBlockIdx();
+    if (scaleValue == defaultScale && tilingData.batch == 1 && tilingData.usedCoreNum >= 12) {
+      bool lateOnLowCores = false;
+      int32_t lateCores = 0;
+      if ((TILING_KEY_IS(4) && tilingData.maxSegs < 512) ||
+          (TILING_KEY_IS(2) && tilingData.headDim == 64)) {
+        lateCores = tilingData.usedCoreNum / 2;
+        lateOnLowCores = true;
+      } else if (TILING_KEY_IS(2) && tilingData.headDim == 128 &&
+                 tilingData.maxSegs <= 5) {
+        lateCores = tilingData.usedCoreNum / 2 - 2;
+        const int queryTiles = (tilingData.totalQ + 127) / 128;
+        if ((queryTiles & 1) != 0 && tilingData.totalQ % 128 > 64) {
+          lateOnLowCores = true;
+        }
+      }
+      earlyLanes -= lateCores * 2;
+      if (lateOnLowCores) {
+        scanRank = tilingData.usedCoreNum * 2 - 1 - scanRank;
+      }
+    }
+    if (TILING_KEY_IS(2) && scaleValue == defaultScale &&
+        tilingData.batch == 1 && tilingData.headDim == 64 &&
+        tilingData.usedCoreNum >= 12) {
+      // The D64 stream assigns its partial final wave to low core IDs.
+      // Leave those lanes free when the entire tail fits on a few cores.
+      const int32_t queryTiles = (tilingData.totalQ + 127) / 128;
+      const int32_t tailCores = (queryTiles * 8) % tilingData.usedCoreNum;
+      if (tailCores <= tilingData.usedCoreNum / 4) scanLanes -= tailCores * 2;
+    }
+    if (TILING_KEY_IS(3) && scaleValue == defaultScale &&
+        tilingData.usedCoreNum == 28 && (tilingData.totalQ + 127) / 128 == 15 &&
+        tilingData.totalQ % 128 > 0 && tilingData.totalQ % 128 <= 16) {
+      const int32_t core = scanRank / 2;
+      const int32_t lane = scanRank % 2;
+      // Leave the longest prefix groups free to compute. The remaining
+      // lanes receive consecutive ranks covering all Q and K elements.
+      scanLanes -= 12;
+      if (core == 18 || core == 22 || core >= 24) {
+        scanRank = scanLanes + lane;
+      } else {
+        scanRank = (core - (core > 18) - (core > 22)) * 2 + lane;
+      }
+      earlyLanes = scanLanes;
+    }
+    if (scanRank < earlyLanes || scanRank >= scanLanes) {
+      SaraStableScale::ScanScoreInputs(query, key, prefixLens, keyCache,
+          blockTable, guard, tilingData, scaleMagnitude, scanRank, earlyLanes, scanLanes);
+    }
   }
   if (TILING_KEY_IS(2)) {
     KERNEL_TASK_TYPE(2, KERNEL_TYPE_MIX_AIC_1_2);
@@ -80,7 +139,6 @@ extern "C" __global__ __aicore__ void segment_aware_ragged_attention(
     const uint64_t outputBytes = static_cast<uint64_t>(tilingData.usedCoreNum) *
                                  tilingData.numStages * 128ULL *
                                  tilingData.headDim * sizeof(bfloat16_t);
-    GM_ADDR user = GetUserWorkspace(workspace);
     GM_ADDR scoreFp32 = user + elements * 2 * sizeof(bfloat16_t) + outputBytes;
     GlobalTensor<int> prefixDispatch;
     prefixDispatch.SetGlobalBuffer((__gm__ int*)prefixLens);
@@ -145,7 +203,7 @@ extern "C" __global__ __aicore__ void segment_aware_ragged_attention(
           tilingData.maxBlocks);
     } else if (tilingData.headDim == 128) {
       if (scaleValue == defaultScale) {
-        SegmentAttentionStream<128, true, 0, true, false, true>(
+        SegmentAttentionStream<128, true, 0, true, false, true, false, float, 48>(
             query,
             key,
             value,
@@ -315,7 +373,6 @@ extern "C" __global__ __aicore__ void segment_aware_ragged_attention(
     const uint64_t outputBytes = static_cast<uint64_t>(tilingData.usedCoreNum) *
                                  tilingData.numStages * 128ULL *
                                  tilingData.headDim * sizeof(bfloat16_t);
-    GM_ADDR user = GetUserWorkspace(workspace);
     GM_ADDR scoreFp32 = user + elements * 2 * sizeof(bfloat16_t) + outputBytes;
     if (scaleValue == defaultScale) {
       GlobalTensor<int> epochPrefix;
@@ -422,7 +479,6 @@ extern "C" __global__ __aicore__ void segment_aware_ragged_attention(
     const uint64_t outputBytes = static_cast<uint64_t>(tilingData.usedCoreNum) *
                                  tilingData.numStages * 128ULL *
                                  tilingData.headDim * sizeof(bfloat16_t);
-    GM_ADDR user = GetUserWorkspace(workspace);
     GM_ADDR scoreFp32 = user + elements * 2 * sizeof(bfloat16_t) + outputBytes;
     GlobalTensor<int> pairedPrefix;
     pairedPrefix.SetGlobalBuffer((__gm__ int*)prefixLens);
@@ -490,7 +546,6 @@ extern "C" __global__ __aicore__ void segment_aware_ragged_attention(
     const uint64_t outputBytes = static_cast<uint64_t>(tilingData.usedCoreNum) *
                                  tilingData.numStages * 128ULL *
                                  tilingData.headDim * sizeof(bfloat16_t);
-    GM_ADDR user = GetUserWorkspace(workspace);
     GM_ADDR scoreFp32 = user + elements * 2 * sizeof(bfloat16_t) + outputBytes;
     GlobalTensor<int> prefix;
     prefix.SetGlobalBuffer((__gm__ int*)prefixLens);
@@ -530,8 +585,23 @@ extern "C" __global__ __aicore__ void segment_aware_ragged_attention(
       } else {
         SARA_PREFIX_CALL(SaraPrefixEpoch::SegmentAttentionStream<128>);
       }
-    } else if (scaleValue >= SaraStableScale::kScaleThreshold ||
-               scaleValue <= -SaraStableScale::kScaleThreshold) {
+    } else if (matched == 512 || matched == 1024) {
+      SARA_PREFIX_CALL(SegmentAttentionPrefixStream<128, false>);
+    } else {
+      SARA_PREFIX_CALL(SegmentAttentionPrefixStream<128, true>);
+    }
+#undef SARA_PREFIX_CALL
+  }
+  // Publish the speculative result only after every writer finished. An
+  // overflow risk on any shard triggers an exact replay of the output.
+  if ASCEND_IS_AIV {
+    if (scanRank >= earlyLanes && scanRank < scanLanes) {
+      PipeBarrier<PIPE_ALL>();
+      SaraStableScale::ScanScoreInputs(query, key, prefixLens, keyCache,
+          blockTable, guard, tilingData, scaleMagnitude, scanRank, earlyLanes, scanLanes);
+    }
+    if (SaraStableScale::NeedsWideDot(guard, scanLanes)) {
+      SyncAll<true>();
       SaraStableScale::Run(query,
                            key,
                            value,
@@ -544,12 +614,7 @@ extern "C" __global__ __aicore__ void segment_aware_ragged_attention(
                            blockTable,
                            output,
                            tilingData,
-                           scaleValue);
-    } else if (matched == 512 || matched == 1024) {
-      SARA_PREFIX_CALL(SegmentAttentionPrefixStream<128, false>);
-    } else {
-      SARA_PREFIX_CALL(SegmentAttentionPrefixStream<128, true>);
+                           scaleBits);
     }
-#undef SARA_PREFIX_CALL
   }
 }
