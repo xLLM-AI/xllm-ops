@@ -318,7 +318,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
                 "xvae_conv" "xvae_fill_halo" "xvae_masked_norm" "xvae_pack_rgb"
                 "xvae_phase_add" "xvae_repeat_rows" "xvae_residual_add" "xvae_residual_halo"
             )
-            CUSTOM_OPS_ARRAY+=("mega_chunk_gdn")
+            CUSTOM_OPS_ARRAY+=("mega_chunk_gdn" "mega_sfa_dcp")
             CUSTOM_OPS_ARRAY+=("xllm_chunk_kda_fwd_prepare" "pre_process_fwd_kernel_merged" "merge_fwd_bwd_kernel")
         else
             log "skip mega_chunk_gdn and kda cp ops for CANN version ${CANN_TOOLKIT_VERSION}"
