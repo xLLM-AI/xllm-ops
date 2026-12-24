@@ -214,6 +214,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "moe_gating_top_k_hash"
         "add_rms_norm_bias"
         "gamma_add_rms_norm"
+        "dual_affine_layer_norm"
         "fused_gated_inject_group_rms_norm"
         "fused_gdn_conv_qkv_gate"
         "rms_norm_channels"
