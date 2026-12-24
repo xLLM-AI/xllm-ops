@@ -2479,15 +2479,11 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
 }
 // Prepare all row normalization coefficients together, then update channels.
 template <int32_t DIM>
-CATLASS_DEVICE_SIMD_VF void SaraFinishPrivateSmallPacked(
-    __ubuf__ float* acc,
-    __ubuf__ float* current,
-    __ubuf__ float* factors,
+CATLASS_DEVICE_SIMD_VF void SaraPreparePrivateSmallWeights(
     __ubuf__ float* sums,
     __ubuf__ float* maxima,
     __ubuf__ bfloat16_t* q,
     __ubuf__ bfloat16_t* k,
-    __ubuf__ bfloat16_t* v,
     float scale,
     int rows,
     __ubuf__ float* scratch) {
@@ -2502,17 +2498,36 @@ CATLASS_DEVICE_SIMD_VF void SaraFinishPrivateSmallPacked(
                                     AscendC::RoundMode::UNKNOWN};
   auto all = CreateMask<float, MaskPattern::ALL>();
   auto full16 = CreateMask<bfloat16_t, MaskPattern::ALL>();
-  uint32_t dc = DIM / 2, oc = DIM;
+  uint32_t dc = DIM / 2;
   auto dotMask = UpdateMask<float>(dc);
-  auto outMask = UpdateMask<float>(oc);
-  RegTensor<bfloat16_t> qb, kb, vb;
-  RegTensor<float> q0, q1, k0, k1, v0, v1, vlo, vhi, a, b, diag, m, mnew, alpha,
-      selfp, sum, f, denom, one;
+  RegTensor<bfloat16_t> qb, kb;
+  RegTensor<float> q0, q1, k0, k1, diag, m, mnew, alpha, selfp, sum, denom, one;
   Duplicate(diag, 0.0f, all);
   StoreAlign(scratch, diag, all);
   UnalignReg pack;
   auto ptr = scratch;
-  for (uint16_t row = 0; row < rows; ++row) {
+  uint16_t row = 0;
+  if constexpr (DIM == 64) {
+    // Each half-register holds the even or odd products for one row.
+    MaskReg secondRow;
+    MaskNot(secondRow, dotMask, all);
+    for (; row + 1 < rows; row += 2) {
+      LoadAlign(qb, q + row * DIM);
+      LoadAlign(kb, k + row * DIM);
+      Cast<float, bfloat16_t, up0>(q0, qb, full16);
+      Cast<float, bfloat16_t, up1>(q1, qb, full16);
+      Cast<float, bfloat16_t, up0>(k0, kb, full16);
+      Cast<float, bfloat16_t, up1>(k1, kb, full16);
+      Mul(q0, q0, k0, all);
+      Mul(q1, q1, k1, all);
+      Add(diag, q0, q1, all);
+      ReduceSum(q0, diag, dotMask);
+      ReduceSum(q1, diag, secondRow);
+      StoreUnAlign<float, PostLiteral::POST_MODE_UPDATE>(ptr, q0, pack, 1);
+      StoreUnAlign<float, PostLiteral::POST_MODE_UPDATE>(ptr, q1, pack, 1);
+    }
+  }
+  for (; row < rows; ++row) {
     LoadAlign(qb, q + row * DIM);
     LoadAlign(kb, k + row * DIM);
     Cast<float, bfloat16_t, up0>(q0, qb, full16);
@@ -2542,6 +2557,35 @@ CATLASS_DEVICE_SIMD_VF void SaraFinishPrivateSmallPacked(
   StoreAlign(scratch + 64, selfp, all);
   StoreAlign(scratch + 128, denom, all);
   LocalMemBar<MemType::VEC_STORE, MemType::VEC_LOAD>();
+}
+
+template <int32_t DIM>
+CATLASS_DEVICE_SIMD_VF void SaraFinishPrivateSmallPacked(
+    __ubuf__ float* acc,
+    __ubuf__ float* current,
+    __ubuf__ float* factors,
+    __ubuf__ bfloat16_t* v,
+    int rows,
+    __ubuf__ float* scratch,
+    __ubuf__ bfloat16_t* output) {
+  using namespace AscendC::MicroAPI;
+  constexpr static CastTrait up0 = {RegLayout::ZERO,
+                                    SatMode::UNKNOWN,
+                                    MaskMergeMode::ZEROING,
+                                    AscendC::RoundMode::UNKNOWN};
+  constexpr static CastTrait up1 = {RegLayout::ONE,
+                                    SatMode::UNKNOWN,
+                                    MaskMergeMode::ZEROING,
+                                    AscendC::RoundMode::UNKNOWN};
+  constexpr static CastTrait roundBf16 = {RegLayout::ZERO,
+                                          SatMode::SAT,
+                                          MaskMergeMode::ZEROING,
+                                          AscendC::RoundMode::CAST_RINT};
+  auto full16 = CreateMask<bfloat16_t, MaskPattern::ALL>();
+  uint32_t count = DIM;
+  auto outMask = UpdateMask<float>(count);
+  RegTensor<bfloat16_t> vb;
+  RegTensor<float> v0, v1, vlo, vhi, a, b, alpha, selfp, f, denom;
   for (uint16_t row = 0; row < rows; ++row) {
     LoadAlign<float, LoadDist::DIST_BRC_B32>(alpha, scratch + row);
     LoadAlign<float, LoadDist::DIST_BRC_B32>(selfp, scratch + 64 + row);
@@ -2558,7 +2602,13 @@ CATLASS_DEVICE_SIMD_VF void SaraFinishPrivateSmallPacked(
     Mul(vlo, vlo, selfp, outMask);
     Add(a, a, vlo, outMask);
     Mul(a, a, denom, outMask);
-    StoreAlign(acc + row * DIM, a, outMask);
+    if constexpr (DIM == 64) {
+      Cast<bfloat16_t, float, roundBf16>(vb, a, outMask);
+      StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(
+          output + row * DIM, vb, outMask);
+    } else {
+      StoreAlign(acc + row * DIM, a, outMask);
+    }
   }
 }
 
@@ -3847,36 +3897,43 @@ __aicore__ inline void SegmentAttentionStreamSmall(
               i < smallTiles ? (kend - ks[h] < 128 ? kend - ks[h] : 128) : 0;
         }
         if ASCEND_IS_AIV {
-          CrossCoreWaitFlag<4, PIPE_V>(5);
           if (privateDiagonal && tick == tiles) {
             int rows = qend - qstart - (int)vid * 64;
             rows = rows < 0 ? 0 : rows > 64 ? 64 : rows;
+            auto scratch = (__ubuf__ float*)privateInputs[privateScratch].GetPhyAddr();
             if (rows > 0) {
               WaitFlag<HardEvent::MTE2_V>(1);
+              SaraPreparePrivateSmallWeights<HEAD_DIM>(
+                  (__ubuf__ float*)sums.GetPhyAddr(),
+                  (__ubuf__ float*)mx.GetPhyAddr(),
+                  (__ubuf__ bfloat16_t*)privateInputs.GetPhyAddr(),
+                  (__ubuf__ bfloat16_t*)privateInputs[64 * HEAD_DIM].GetPhyAddr(),
+                  scale, rows, scratch);
+              PipeBarrier<PIPE_V>();
+            }
+            CrossCoreWaitFlag<4, PIPE_V>(5);
+            if constexpr (HEAD_DIM == 64) WaitFlag<HardEvent::MTE3_V>(0);
+            if (rows > 0) {
               SaraFinishPrivateSmallPacked<HEAD_DIM>(
                   (__ubuf__ float*)acc.GetPhyAddr(),
                   (__ubuf__ float*)otmp.GetPhyAddr(),
                   (__ubuf__ float*)alphas[ps * 64].GetPhyAddr(),
-                  (__ubuf__ float*)sums.GetPhyAddr(),
-                  (__ubuf__ float*)mx.GetPhyAddr(),
-                  (__ubuf__ bfloat16_t*)privateInputs.GetPhyAddr(),
-                  (__ubuf__ bfloat16_t*)privateInputs[64 * HEAD_DIM]
-                      .GetPhyAddr(),
-                  (__ubuf__ bfloat16_t*)privateInputs[128 * HEAD_DIM]
-                      .GetPhyAddr(),
-                  scale,
-                  rows,
-                  (__ubuf__ float*)privateInputs[privateScratch].GetPhyAddr());
+                  (__ubuf__ bfloat16_t*)privateInputs[128 * HEAD_DIM].GetPhyAddr(),
+                  rows, scratch, (__ubuf__ bfloat16_t*)ph.GetPhyAddr());
             }
-          } else if (pv == 0)
-            SaraFirstPv<float, 64 * HEAD_DIM>(
-                (__ubuf__ float*)acc.GetPhyAddr(),
-                (__ubuf__ float*)otmp.GetPhyAddr());
-          else
-            SaraStreamRescaleSmall<HEAD_DIM>(
-                (__ubuf__ float*)acc.GetPhyAddr(),
-                (__ubuf__ float*)otmp.GetPhyAddr(),
-                (__ubuf__ float*)alphas[ps * 64].GetPhyAddr());
+          } else {
+            CrossCoreWaitFlag<4, PIPE_V>(5);
+            if (pv == 0) {
+              SaraFirstPv<float, 64 * HEAD_DIM>(
+                  (__ubuf__ float*)acc.GetPhyAddr(),
+                  (__ubuf__ float*)otmp.GetPhyAddr());
+            } else {
+              SaraStreamRescaleSmall<HEAD_DIM>(
+                  (__ubuf__ float*)acc.GetPhyAddr(),
+                  (__ubuf__ float*)otmp.GetPhyAddr(),
+                  (__ubuf__ float*)alphas[ps * 64].GetPhyAddr());
+            }
+          }
           CrossCoreSetFlag<4, PIPE_V>(5);
         }
       }
@@ -3885,10 +3942,12 @@ __aicore__ inline void SegmentAttentionStreamSmall(
       if (!privateDiagonal)
         SaraSmallNormalizeCached<HEAD_DIM>((__ubuf__ float*)acc.GetPhyAddr(),
                                            (__ubuf__ float*)sums.GetPhyAddr());
-      WaitFlag<HardEvent::MTE3_V>(0);
-      PipeBarrier<PIPE_V>();
-      tl::ascend::copy_ub_to_ub<bfloat16_t, float, 64 * HEAD_DIM>(
-          ph, acc, 64, HEAD_DIM, HEAD_DIM, 64, HEAD_DIM, HEAD_DIM);
+      if (HEAD_DIM != 64 || !privateDiagonal) {
+        WaitFlag<HardEvent::MTE3_V>(0);
+        PipeBarrier<PIPE_V>();
+        tl::ascend::copy_ub_to_ub<bfloat16_t, float, 64 * HEAD_DIM>(
+            ph, acc, 64, HEAD_DIM, HEAD_DIM, 64, HEAD_DIM, HEAD_DIM);
+      }
       SetFlag<HardEvent::V_MTE3>(0);
       WaitFlag<HardEvent::V_MTE3>(0);
       int valid = qend - qstart - (int)vid * 64;

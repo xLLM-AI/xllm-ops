@@ -62,10 +62,26 @@ __simd_vf__ inline void AccumulateMagnitude(
   Duplicate(clearSign, uint32_t{0x7fff7fff});
   const uint32_t bias = 0x8000U - limit;
   Duplicate(biased, bias | (bias << 16));
-  uint32_t remaining = count / 2;
-  for (uint32_t i = 0; i < count / 2; i += 64) {
+  const uint32_t pairs = count / 2;
+  auto input = reinterpret_cast<__ubuf__ uint32_t*>(data);
+  RegTensor<uint32_t> next, nextResult, moreHazards;
+  Duplicate(moreHazards, uint32_t{0});
+  uint32_t pos = 0;
+  for (; pos + 128 <= pairs; pos += 128) {
+    LoadAlign(first, input + pos);
+    LoadAlign(next, input + pos + 64);
+    And(first, first, clearSign, full);
+    And(next, next, clearSign, full);
+    Add(second, first, biased, full);
+    Add(nextResult, next, biased, full);
+    Or(hazards, hazards, second, full);
+    Or(moreHazards, moreHazards, nextResult, full);
+  }
+  Or(hazards, hazards, moreHazards, full);
+  uint32_t remaining = pairs - pos;
+  for (; pos < pairs; pos += 64) {
     MaskReg valid = UpdateMask<uint32_t>(remaining);
-    LoadAlign(first, reinterpret_cast<__ubuf__ uint32_t*>(data) + i);
+    LoadAlign(first, input + pos);
     And(first, first, clearSign, valid);
     Add(second, first, biased, valid);
     Or(hazards, hazards, second, full);

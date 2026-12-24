@@ -21,7 +21,8 @@ template <int PAGES,
           bool SCALED = false,
           int PITCH = 64,
           bool TAIL_ONLY = false,
-          bool INITIALIZE = false>
+          bool INITIALIZE = false,
+          bool BALANCED_REDUCE = false>
 CATLASS_DEVICE_SIMD_VF void SaraTailSoftmaxGeneral(
     __ubuf__ ScoreType* __restrict__ score,
     __ubuf__ float* mx,
@@ -298,18 +299,28 @@ CATLASS_DEVICE_SIMD_VF void SaraTailSoftmaxGeneral(
           }
         }
       }
-      Max(rs, s0, s1, full);
-      if constexpr (PAGES > 1) {
+      if constexpr (BALANCED_REDUCE && PAGES == 4 && !ANY_MASK) {
+        Max(rs, s0, s1, full);
         Max(tmp, s2, s3, full);
         Max(rs, rs, tmp, full);
-      }
-      if constexpr (PAGES > 2) {
         Max(tmp, s4, s5, full);
+        Max(newm, s6, s7, full);
+        Max(tmp, tmp, newm, full);
         Max(rs, rs, tmp, full);
-      }
-      if constexpr (PAGES > 3) {
-        Max(tmp, s6, s7, full);
-        Max(rs, rs, tmp, full);
+      } else {
+        Max(rs, s0, s1, full);
+        if constexpr (PAGES > 1) {
+          Max(tmp, s2, s3, full);
+          Max(rs, rs, tmp, full);
+        }
+        if constexpr (PAGES > 2) {
+          Max(tmp, s4, s5, full);
+          Max(rs, rs, tmp, full);
+        }
+        if constexpr (PAGES > 3) {
+          Max(tmp, s6, s7, full);
+          Max(rs, rs, tmp, full);
+        }
       }
       ReduceMax(rs, rs, full);
       Duplicate<float, HighLowPart::LOWEST>(newm, rs, full);
@@ -330,18 +341,28 @@ CATLASS_DEVICE_SIMD_VF void SaraTailSoftmaxGeneral(
         FusedExpSub(s6, s6, newm, full);
         FusedExpSub(s7, s7, newm, full);
       }
-      Add(rs, s0, s1, full);
-      if constexpr (PAGES > 1) {
+      if constexpr (BALANCED_REDUCE && PAGES == 4 && !ANY_MASK) {
+        Add(rs, s0, s1, full);
         Add(tmp, s2, s3, full);
         Add(rs, rs, tmp, full);
-      }
-      if constexpr (PAGES > 2) {
         Add(tmp, s4, s5, full);
+        Add(oldm, s6, s7, full);
+        Add(tmp, tmp, oldm, full);
         Add(rs, rs, tmp, full);
-      }
-      if constexpr (PAGES > 3) {
-        Add(tmp, s6, s7, full);
-        Add(rs, rs, tmp, full);
+      } else {
+        Add(rs, s0, s1, full);
+        if constexpr (PAGES > 1) {
+          Add(tmp, s2, s3, full);
+          Add(rs, rs, tmp, full);
+        }
+        if constexpr (PAGES > 2) {
+          Add(tmp, s4, s5, full);
+          Add(rs, rs, tmp, full);
+        }
+        if constexpr (PAGES > 3) {
+          Add(tmp, s6, s7, full);
+          Add(rs, rs, tmp, full);
+        }
       }
       ReduceSum(rs, rs, full);
 
@@ -638,18 +659,28 @@ CATLASS_DEVICE_SIMD_VF void SaraTailSoftmaxGeneral(
           }
         }
       }
-      Max(rs, s0, s1, full);
-      if constexpr (PAGES > 1) {
+      if constexpr (BALANCED_REDUCE && PAGES == 4 && !ANY_MASK) {
+        Max(rs, s0, s1, full);
         Max(tmp, s2, s3, full);
         Max(rs, rs, tmp, full);
-      }
-      if constexpr (PAGES > 2) {
         Max(tmp, s4, s5, full);
+        Max(newm, s6, s7, full);
+        Max(tmp, tmp, newm, full);
         Max(rs, rs, tmp, full);
-      }
-      if constexpr (PAGES > 3) {
-        Max(tmp, s6, s7, full);
-        Max(rs, rs, tmp, full);
+      } else {
+        Max(rs, s0, s1, full);
+        if constexpr (PAGES > 1) {
+          Max(tmp, s2, s3, full);
+          Max(rs, rs, tmp, full);
+        }
+        if constexpr (PAGES > 2) {
+          Max(tmp, s4, s5, full);
+          Max(rs, rs, tmp, full);
+        }
+        if constexpr (PAGES > 3) {
+          Max(tmp, s6, s7, full);
+          Max(rs, rs, tmp, full);
+        }
       }
       ReduceMax(rs, rs, full);
       Duplicate<float, HighLowPart::LOWEST>(newm, rs, full);
@@ -670,18 +701,28 @@ CATLASS_DEVICE_SIMD_VF void SaraTailSoftmaxGeneral(
         FusedExpSub(s6, s6, newm, full);
         FusedExpSub(s7, s7, newm, full);
       }
-      Add(rs, s0, s1, full);
-      if constexpr (PAGES > 1) {
+      if constexpr (BALANCED_REDUCE && PAGES == 4 && !ANY_MASK) {
+        Add(rs, s0, s1, full);
         Add(tmp, s2, s3, full);
         Add(rs, rs, tmp, full);
-      }
-      if constexpr (PAGES > 2) {
         Add(tmp, s4, s5, full);
+        Add(oldm, s6, s7, full);
+        Add(tmp, tmp, oldm, full);
         Add(rs, rs, tmp, full);
-      }
-      if constexpr (PAGES > 3) {
-        Add(tmp, s6, s7, full);
-        Add(rs, rs, tmp, full);
+      } else {
+        Add(rs, s0, s1, full);
+        if constexpr (PAGES > 1) {
+          Add(tmp, s2, s3, full);
+          Add(rs, rs, tmp, full);
+        }
+        if constexpr (PAGES > 2) {
+          Add(tmp, s4, s5, full);
+          Add(rs, rs, tmp, full);
+        }
+        if constexpr (PAGES > 3) {
+          Add(tmp, s6, s7, full);
+          Add(rs, rs, tmp, full);
+        }
       }
       ReduceSum(rs, rs, full);
 
@@ -1369,7 +1410,8 @@ template <int PAGES,
           int STATIC_MASK = -1,
           bool SCALED = false,
           int PITCH = 64,
-          bool TAIL_ONLY = false>
+          bool TAIL_ONLY = false,
+          bool BALANCED_REDUCE = false>
 __aicore__ inline void SaraTailSoftmax(__ubuf__ ScoreType* __restrict__ score,
                                        __ubuf__ float* mx,
                                        __ubuf__ float* sum,
@@ -1450,7 +1492,9 @@ __aicore__ inline void SaraTailSoftmax(__ubuf__ ScoreType* __restrict__ score,
                          STATIC_MASK,
                          SCALED,
                          PITCH,
-                         TAIL_ONLY>(score,
+                         TAIL_ONLY,
+                         false,
+                         BALANCED_REDUCE>(score,
                                     mx,
                                     sum,
                                     alpha,

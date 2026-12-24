@@ -526,7 +526,9 @@ __aicore__ inline int PrefixRankGroup(int rank,
       return order[rank / 8];
     }
     if (qtiles == 15) {
-      constexpr int order[7] = {0, 1, 3, 6, 4, 5, 2};
+      // Give the task that crosses the segment boundary a shorter
+      // partner in the other wave.
+      constexpr int order[7] = {0, 3, 1, 6, 4, 5, 2};
       return order[rank / 8];
     }
   }
@@ -1275,12 +1277,14 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
             const int qi = workQuery[w], ps = w & 1;
             const int logicalFirst = qs[qi] + vid * 64;
             int totalRows = qe[qi] - logicalFirst;
-            totalRows = totalRows < 2 ? 2 : totalRows > 64 ? 64 : totalRows;
+            totalRows = totalRows < 0 ? 0 : totalRows > 64 ? 64 : totalRows;
             totalRows = (totalRows + 1) & ~1;
             CrossCoreWaitFlag<4, PIPE_V>(ps ? 6 : 0);
+            // A short Cube tile can have no rows on the second vector lane.
+            if (totalRows == 0) CrossCoreWaitFlag<4, PIPE_V>(2);
             bool epochPreMasked = false;
             if constexpr (LARGE_SEGMENTS) {
-              if (!uniform[qi]) {
+              if (totalRows > 0 && !uniform[qi]) {
                 int bits = 0;
                 for (int col = 0; col < workPages; ++col) {
                   const bool full =
@@ -1334,7 +1338,7 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
                 }
               }
 #define CACHE_DOUBLE_TAIL_P(PITCH, N, MASK, STATIC)                                  \
-  SaraTailSoftmax<N, MASK, ScoreType, 512, false, STATIC, true, PITCH>(        \
+  SaraTailSoftmax<N, MASK, ScoreType, 512, false, STATIC, true, PITCH, false, true>(        \
       (__ubuf__ ScoreType*)scores[ps * 32768 + rowBase * 512].GetPhyAddr(), \
       (__ubuf__ float*)mx[qi * 64 + rowBase].GetPhyAddr(),                  \
       (__ubuf__ float*)sums[qi * 64 + rowBase].GetPhyAddr(),                \
@@ -1390,7 +1394,7 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
       (__ubuf__ float*)selfCoeff[ps * 64 + rowBase].GetPhyAddr())
 #define CACHE_INITIAL_EPOCH(PITCH)                                           \
   SaraTailSoftmaxGeneral<4, false, ScoreType, 512, false, -1, true, PITCH,     \
-                         false, true>(                                      \
+                         false, true, true>(                                      \
       (__ubuf__ ScoreType*)scores[ps * 32768 + rowBase * 512].GetPhyAddr(),    \
       (__ubuf__ float*)mx[qi * 64 + rowBase].GetPhyAddr(),                     \
       (__ubuf__ float*)sums[qi * 64 + rowBase].GetPhyAddr(),                   \
@@ -1483,7 +1487,7 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
             }
             CrossCoreSetFlag<4, PIPE_V>(ps ? 7 : 1);
             CrossCoreSetFlag<4, PIPE_MTE3>(3);
-            if (!initialize) {
+            if (totalRows > 0 && !initialize) {
               SaraUpdateRows((__ubuf__ float*)mx[qi * 64].GetPhyAddr(),
                              (__ubuf__ float*)sums[qi * 64].GetPhyAddr(),
                              (__ubuf__ float*)alphas[ps * 64].GetPhyAddr(),
@@ -1644,7 +1648,7 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
           auto directValue = ph[fullProbability ? 25088 : 12800];
           int directRows = qe[qi] - qs[qi] - (int)vid * 64;
           directRows = directRows < 0 ? 0 : directRows > 64 ? 64 : directRows;
-          if (directPrevious) {
+          if (directPrevious && directRows > 0) {
             WaitFlag<HardEvent::MTE3_V>(2);
             SetFlag<HardEvent::V_MTE2>(1);
             WaitFlag<HardEvent::V_MTE2>(1);
@@ -1672,7 +1676,9 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
           int outputRows = qe[qi] - qs[qi] - (int)vid * 64;
           outputRows = outputRows < 2 ? 2 : outputRows > 64 ? 64 : outputRows;
           outputRows = (outputRows + 1) & ~1;
-          if (w - 1 == lastWork[qi]) {
+          if (DOUBLE_S && directRows == 0) {
+            if (w == workCount) SetFlag<HardEvent::MTE3_V>(1);
+          } else if (w - 1 == lastWork[qi]) {
             if constexpr (!DOUBLE_S) WaitFlag<HardEvent::MTE3_V>(0);
             if (directPrevious) {
               if (directRows > 0) {
