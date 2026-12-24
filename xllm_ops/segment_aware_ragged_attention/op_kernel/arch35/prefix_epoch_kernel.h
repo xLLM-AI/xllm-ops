@@ -1089,8 +1089,8 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
                                       length, workMask[w], ks, kn, source);
         }
         if constexpr (DOUBLE_S) {
-          directCurrent = uniformPrivate[qi] && w == lastWork[qi] &&
-                          workPages == 2 && ks[0] < upper[qi] &&
+          directCurrent = workPages == 2 && w == lastWork[qi] &&
+                          uniformPrivate[qi] && ks[0] < upper[qi] &&
                           upper[qi] <= ks[0] + 128 && ks[1] >= upper[qi] &&
                           ks[1] <= qs[qi] && qe[qi] <= ks[1] + 128;
         }
@@ -1116,7 +1116,7 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
             if (kn[col] > 0) {
               int scoreCols = 128;
               if constexpr (DOUBLE_S) {
-                if (uniformPrivate[qi] && ks[col] < upper[qi] &&
+                if (!fullCachedWork && uniformPrivate[qi] && ks[col] < upper[qi] &&
                     upper[qi] < ks[col] + kn[col]) {
                   const int n = ((upper[qi] - ks[col] + 15) / 16) * 16;
                   if (n >= 96) scoreCols = n;
@@ -1646,26 +1646,24 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
         if (w >= 1) {
           const int qi = workQuery[w - 1], ps = (w - 1) & 1;
           auto directValue = ph[fullProbability ? 25088 : 12800];
-          int directRows = qe[qi] - qs[qi] - (int)vid * 64;
-          directRows = directRows < 0 ? 0 : directRows > 64 ? 64 : directRows;
-          if (directPrevious && directRows > 0) {
+          int validRows = qe[qi] - qs[qi] - (int)vid * 64;
+          validRows = validRows < 0 ? 0 : validRows > 64 ? 64 : validRows;
+          if (directPrevious && validRows > 0) {
             WaitFlag<HardEvent::MTE3_V>(2);
             SetFlag<HardEvent::V_MTE2>(1);
             WaitFlag<HardEvent::V_MTE2>(1);
-            if (directRows > 0) {
-              DataCopyPad(
-                  directValue,
-                  V[((int64_t)(qs[qi] - prefix + vid * 64) * num_kv_heads +
-                     kvhead) *
-                    128],
-                  DataCopyExtParams{(uint16_t)directRows,
-                                    256,
-                                    (uint32_t)(num_kv_heads - 1) * 256,
-                                    0,
-                                    0},
-                  DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
-              SetFlag<HardEvent::MTE2_V>(1);
-            }
+            DataCopyPad(
+                directValue,
+                V[((int64_t)(qs[qi] - prefix + vid * 64) * num_kv_heads +
+                   kvhead) *
+                  128],
+                DataCopyExtParams{(uint16_t)validRows,
+                                  256,
+                                  (uint32_t)(num_kv_heads - 1) * 256,
+                                  0,
+                                  0},
+                DataCopyPadExtParams<bfloat16_t>{false, 0, 0, 0});
+            SetFlag<HardEvent::MTE2_V>(1);
           }
           CrossCoreWaitFlag<4, PIPE_V>(4);
           if constexpr (DOUBLE_S) {
@@ -1673,16 +1671,13 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
               WaitFlag<HardEvent::MTE3_V>(1);
             }
           }
-          int outputRows = qe[qi] - qs[qi] - (int)vid * 64;
-          outputRows = outputRows < 2 ? 2 : outputRows > 64 ? 64 : outputRows;
-          outputRows = (outputRows + 1) & ~1;
-          if (DOUBLE_S && directRows == 0) {
+          const int outputRows = validRows == 0 ? 2 : (validRows + 1) & ~1;
+          if (DOUBLE_S && validRows == 0) {
             if (w == workCount) SetFlag<HardEvent::MTE3_V>(1);
           } else if (w - 1 == lastWork[qi]) {
             if constexpr (!DOUBLE_S) WaitFlag<HardEvent::MTE3_V>(0);
             if (directPrevious) {
-              if (directRows > 0) {
-                WaitFlag<HardEvent::MTE2_V>(1);
+              WaitFlag<HardEvent::MTE2_V>(1);
 #define DIRECT_FINAL(FIRST)                              \
   PrefixFinalizeDirectSelf<AccType, FIRST>(              \
       (__ubuf__ AccType*)acc[qi * 8192].GetPhyAddr(),    \
@@ -1692,13 +1687,12 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
       (__ubuf__ float*)selfCoeff[ps * 64].GetPhyAddr(),  \
       (__ubuf__ bfloat16_t*)directValue.GetPhyAddr(),    \
       (__ubuf__ bfloat16_t*)acc[qi * 8192].GetPhyAddr(), \
-      directRows)
-                if (commonFirstEpoch && workEpoch[w - 1] == 0)
-                  DIRECT_FINAL(true);
-                else
-                  DIRECT_FINAL(false);
+      validRows)
+              if (commonFirstEpoch && workEpoch[w - 1] == 0)
+                DIRECT_FINAL(true);
+              else
+                DIRECT_FINAL(false);
 #undef DIRECT_FINAL
-              }
               SetFlag<HardEvent::MTE3_V>(2);
             } else {
               if (commonFirstEpoch && workEpoch[w - 1] == 0) {
@@ -1727,15 +1721,13 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
             }
             SetFlag<HardEvent::V_MTE3>(DOUBLE_S ? 1 : 0);
             WaitFlag<HardEvent::V_MTE3>(DOUBLE_S ? 1 : 0);
-            int valid = qe[qi] - qs[qi] - (int)vid * 64;
-            valid = valid < 0 ? 0 : valid > 64 ? 64 : valid;
             if constexpr (DOUBLE_S) {
               auto output = acc.template ReinterpretCast<bfloat16_t>();
               tl::ascend::copy_ub_to_gm<bfloat16_t, 128, 64>(
                   O[((int64_t)(qs[qi] - prefix + vid * 64) * 8 + head) * 128],
                   output[qi * 8192],
                   8 * 128,
-                  valid,
+                  validRows,
                   128);
               if (w == workCount) SetFlag<HardEvent::MTE3_V>(1);
             } else {
@@ -1743,7 +1735,7 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
                   O[((int64_t)(qs[qi] - prefix + vid * 64) * 8 + head) * 128],
                   ph,
                   8 * 128,
-                  valid,
+                  validRows,
                   128);
               SetFlag<HardEvent::MTE3_V>(0);
             }
