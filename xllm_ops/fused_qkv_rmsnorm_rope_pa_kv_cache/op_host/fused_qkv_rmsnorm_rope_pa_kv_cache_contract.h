@@ -6,7 +6,7 @@
 #include <limits>
 
 #include "exe_graph/runtime/shape.h"
-#include "../op_kernel/fused_qkv_rmsnorm_rope_common.h"
+#include "../op_kernel/fused_qkv_rmsnorm_rope_pa_kv_cache_common.h"
 
 namespace fqrr {
 struct HeadGeometry {
@@ -51,29 +51,56 @@ inline bool DecodeHeads(int64_t columns, bool dynamic, HeadGeometry& heads)
     return true;
 }
 
+// x is [batch, seq, hidden]; rows is the flattened token count batch * seq.
+inline bool ResolveRows(const gert::Shape& x, bool dynamic, int64_t& rows)
+{
+    if (x.GetDimNum() != 3) {
+        return false;
+    }
+    const auto batch = x.GetDim(0);
+    const auto seq = x.GetDim(1);
+    const auto limit = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+    if (dynamic && (batch == -1 || seq == -1)) {
+        if ((batch != -1 && (batch <= 0 || batch > limit))
+            || (seq != -1 && (seq <= 0 || seq > limit))) {
+            return false;
+        }
+        rows = -1;
+        return true;
+    }
+    if (batch <= 0 || seq <= 0 || batch > limit || seq > limit || batch > limit / seq) {
+        return false;
+    }
+    rows = batch * seq;
+    return true;
+}
+
 inline bool CheckShapes(const gert::Shape& x, const gert::Shape& weight,
                         const gert::Shape& qGamma, const gert::Shape& kGamma,
                         const gert::Shape& cosSinCache, const gert::Shape& positions,
                         bool dynamic, HeadGeometry& heads)
 {
-    if (x.GetDimNum() != 3 || weight.GetDimNum() != 2) {
+    if (weight.GetDimNum() != 2) {
         return false;
     }
-    const auto rows = x.GetDim(1);
-    if (!(rows > 0 && rows <= std::numeric_limits<int32_t>::max()) && !(dynamic && rows == -1)) {
+    int64_t rows = 0;
+    if (!ResolveRows(x, dynamic, rows)) {
         return false;
     }
+    const auto batch = x.GetDim(0);
+    const auto seq = x.GetDim(1);
     const auto columns = weight.GetDim(0);
     // hiddenSize is dynamic (weight[1]); qGamma/kGamma are [headDim];
-    // cosSinCache is [max_pos, ropeDim*2]; positions is [rows].
-    return Matches(x, {1, rows, weight.GetDim(1)}, dynamic)
+    // cosSinCache is [max_pos, ropeDim*2]; positions is [rows] or [batch, seq].
+    return Matches(x, {batch, seq, weight.GetDim(1)}, dynamic)
         && Matches(weight, {columns, weight.GetDim(1)}, dynamic)
         && Matches(qGamma, {kHeadDim}, dynamic)
         && Matches(kGamma, {kHeadDim}, dynamic)
         && cosSinCache.GetDimNum() == 2
         && (dynamic || (cosSinCache.GetDim(1) > 0 && cosSinCache.GetDim(1) <= kHeadDim * 2
                         && cosSinCache.GetDim(1) % 2 == 0))
-        && Matches(positions, {rows}, dynamic)
+        && (Matches(positions, {rows}, dynamic)
+            || Matches(positions, {batch, seq}, dynamic))
         && DecodeHeads(columns, dynamic, heads);
 }
 }  // namespace fqrr

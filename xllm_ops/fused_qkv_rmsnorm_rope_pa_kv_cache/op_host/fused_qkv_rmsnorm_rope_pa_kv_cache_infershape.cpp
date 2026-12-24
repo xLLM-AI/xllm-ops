@@ -1,6 +1,6 @@
 /* Copyright 2026 The xLLM Authors. SPDX-License-Identifier: Apache-2.0 */
 #include "register/op_impl_registry.h"
-#include "fused_qkv_rmsnorm_rope_contract.h"
+#include "fused_qkv_rmsnorm_rope_pa_kv_cache_contract.h"
 
 namespace ops {
 namespace {
@@ -42,11 +42,34 @@ ge::graphStatus InferShape(gert::InferShapeContext* context)
     if (q == nullptr || k == nullptr || v == nullptr) {
         return ge::GRAPH_FAILED;
     }
-    const auto rows = x->GetDim(1);
-    // 2D flattened output: [rows, q_heads*128] / [rows, kv_heads*128]
+    int64_t rows = 0;
+    if (!ResolveRows(*x, true, rows)) {
+        return ge::GRAPH_FAILED;
+    }
+    // 2D flattened output: [batch*seq, q_heads*128] / [batch*seq, kv_heads*128]
     *q = gert::Shape{rows, qHeads * kHeadDim};
     *k = gert::Shape{rows, kvHeads * kHeadDim};
     *v = *k;
+    const auto* keyCache = context->GetOptionalInputShape(9);
+    const auto* valueCache = context->GetOptionalInputShape(10);
+    auto* keyCacheOut = context->GetOutputShape(3);
+    auto* valueCacheOut = context->GetOutputShape(4);
+    if (keyCacheOut != nullptr) {
+        if (keyCache == nullptr) {
+            keyCacheOut->SetDimNum(1);
+            keyCacheOut->SetDim(0, 0);
+        } else {
+            *keyCacheOut = *keyCache;
+        }
+    }
+    if (valueCacheOut != nullptr) {
+        if (valueCache == nullptr) {
+            valueCacheOut->SetDimNum(1);
+            valueCacheOut->SetDim(0, 0);
+        } else {
+            *valueCacheOut = *valueCache;
+        }
+    }
     return ge::GRAPH_SUCCESS;
 }
 
@@ -55,9 +78,12 @@ ge::graphStatus InferDataType(gert::InferDataTypeContext* context)
     for (int index = 0; index < 3; ++index) {
         context->SetOutputDataType(index, ge::DT_BF16);
     }
+    for (size_t index = 3; index < context->GetComputeNodeOutputNum(); ++index) {
+        context->SetOutputDataType(index, ge::DT_BF16);
+    }
     return ge::GRAPH_SUCCESS;
 }
 }  // namespace
 
-IMPL_OP_INFERSHAPE(FusedQkvRmsnormRope).InferShape(InferShape).InferDataType(InferDataType);
+IMPL_OP_INFERSHAPE(FusedQkvRmsnormRopePaKvCache).InferShape(InferShape).InferDataType(InferDataType);
 }  // namespace ops
