@@ -12,7 +12,8 @@ USE_NINJA = os.getenv('USE_NINJA') == '1'
 BASE_DIR = os.path.dirname(os.path.realpath(__file__))
 
 source_files = [os.path.join(BASE_DIR, "RegisterOps.cpp"),
-                os.path.join(BASE_DIR, "mega_kda_ops.cpp")]
+                os.path.join(BASE_DIR, "mega_kda_ops.cpp"),
+                os.path.join(BASE_DIR, "xvae_ops.cpp")]
 
 exts = []
 ext = NpuExtension(

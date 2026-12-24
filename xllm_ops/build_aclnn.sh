@@ -116,6 +116,8 @@ elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
         "moe_gating_top_k_hash"
         "add_rms_norm_bias"
         "gamma_add_rms_norm"
+        "fused_gated_inject_group_rms_norm"
+        "fused_gdn_conv_qkv_gate"
         "lightning_indexer_quant"
         "compressor"
         "quant_lightning_indexer"  ## 已在 CANN 中内置
@@ -212,6 +214,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "moe_gating_top_k_hash"
         "add_rms_norm_bias"
         "gamma_add_rms_norm"
+        "fused_gated_inject_group_rms_norm"
+        "fused_gdn_conv_qkv_gate"
         "rms_norm_channels"
         "lightning_indexer_quant"
         "lightning_indexer_quant_metadata"
@@ -298,6 +302,9 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "ring_attention_merge"
         "qkv_projection_rmsnorm_rope_gate"
         "qkv_part_rmsnorm_rope"
+        "qkv_projection_rmsnorm_rope_gate_alltoall"
+        "alltoall_gate_matmul"
+        "alltoall_gate_matmul_rmsnorm_gate_add"
         "layer_norm_fwd"
         "ecr_routing_normalize_compact"
         "ecr_expert_selection_threshold"
@@ -307,6 +314,10 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
     CANN_TOOLKIT_VERSION="$(get_cann_toolkit_version || true)"
     if [[ "${CANN_TOOLKIT_VERSION}" =~ ^([0-9]+)\.([0-9]+) ]]; then
         if [[ "${BASH_REMATCH[1]}" -ge 9 ]]; then
+            CUSTOM_OPS_ARRAY+=(
+                "xvae_conv" "xvae_fill_halo" "xvae_masked_norm" "xvae_pack_rgb"
+                "xvae_phase_add" "xvae_repeat_rows" "xvae_residual_add" "xvae_residual_halo"
+            )
             CUSTOM_OPS_ARRAY+=("mega_chunk_gdn")
             CUSTOM_OPS_ARRAY+=("xllm_chunk_kda_fwd_prepare" "pre_process_fwd_kernel_merged" "merge_fwd_bwd_kernel")
         else
@@ -341,6 +352,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "moe_gating_top_k_hash"
         "add_rms_norm_bias"
         "gamma_add_rms_norm"
+        "fused_gated_inject_group_rms_norm"
+        "fused_gdn_conv_qkv_gate"
         "lightning_indexer_quant" 
         "lightning_indexer_quant_metadata"
         "compressor"
@@ -394,13 +407,15 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "ecr_routing_normalize_compact"
         "ecr_expert_selection_threshold"
         "ecr_token_routing_statistics"
+        "sigmoid_mul"
         "xllm_chunk_kda_fwd_prepare"
         "pre_process_fwd_kernel_merged"
         "merge_fwd_bwd_kernel"
         "cross_attention"
         "split_qkv_norm_rope"
         "qkv_part_rmsnorm_rope"
-        "fused_qkv_rmsnorm_rope"
+        "fused_qkv_rmsnorm_rope_pa_kv_cache"
+        "fused_matmul_add_rms_norm_bias"
         "segment_aware_ragged_attention"
     )
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")

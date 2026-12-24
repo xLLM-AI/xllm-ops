@@ -24,7 +24,7 @@ static const std::initializer_list<op::DataType> AICORE_DTYPE_SUPPORT_LIST = {
 static bool IsAiCoreSupport(const aclTensor* x, const aclTensor* gate)
 {
     auto npuArch = GetCurrentPlatformInfo().GetCurNpuArch();
-    OP_CHECK(npuArch == NpuArch::DAV_2201,
+    OP_CHECK(npuArch == NpuArch::DAV_2201 || npuArch == NpuArch::DAV_3510,
              OP_LOGE(ACLNN_ERR_PARAM_INVALID,
                      "SigmoidMul not supported on this platform: npuArch=%d.",
                      static_cast<int>(npuArch)),
