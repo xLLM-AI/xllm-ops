@@ -20,16 +20,14 @@ constexpr int64_t kMaxBatchSize = 32;
 constexpr size_t kFlaSsmStateLayoutAttr = 0;
 
 // Multi-concurrency kernel templates:
-//   101 / 111 : SMALL_SINGLE_GRP   (qkGroups <= aivCoreNum: 1 QK-group/core, zero-sync AIV_ONLY, B=1..6!)
-//   102 / 112 : UPFRONT_COALESCED  (qkGroups >  aivCoreNum, single-batch & maxGrp*tiles<=16 & maxGrp<=4:
-//                                   Bresenham batch-major zero-sync AIV_ONLY, 1-shot upfront coalesced
-//                                   Conv1d+SiLU+NormQK, ZERO Conv DMAs in SSM loop, ZERO V->S gate stall!
-//                                   Primary B=8, 12, 16, 24 & TP2/TP4/27B/NV8/NV32 engine!)
-//   103 / 113 : MULTI_GRP_STREAM   (qkGroups >  aivCoreNum, large multi-batch / TP1 / B=32:
-//                                   Bresenham batch-major zero-sync AIV_ONLY with overlapped per-group Conv1d
-//                                   and ZERO V->S gate stall!)
-//   2001/2011 : SPLIT_INDICES      (2D [B, 2] state indices with -1 padding, MIX_AIV_1_0 0:1)
-constexpr uint64_t kKeySmallSingleFla = 101;
+// A single Q/K group has 1..4 V heads. When cores would otherwise sit
+// idle, split its V stripe; in the balanced multi-group cases a stripe
+// can also span Q/K groups within one batch row.
+constexpr uint64_t kSingleGroupFla[] = {101, 107, 108, 109};
+constexpr uint64_t kKeySharedQkFla = 106;
+constexpr uint64_t kKeySharedPairFla = 110;
+constexpr uint64_t kKeyStripeFourFla = 115;
+constexpr uint64_t kKeyStripeEightFla = 116;
 constexpr uint64_t kKeySmallSingleNonFla = 111;
 constexpr uint64_t kKeyUpfrontPureFla = 104;
 constexpr uint64_t kKeyUpfrontPureNonFla = 114;
@@ -68,8 +66,8 @@ ge::graphStatus GetShapeInfo(gert::TilingContext* context,
     return ge::GRAPH_FAILED;
   }
 
-  const gert::Shape& qkv = qkvShape->GetStorageShape();
-  const gert::Shape& z = zShape->GetStorageShape();
+  const gert::Shape& qkv = qkvShape->GetOriginShape();
+  const gert::Shape& z = zShape->GetOriginShape();
   const gert::Shape& convWeight = convWeightShape->GetStorageShape();
   const gert::Shape& convState = convStateShape->GetStorageShape();
   const gert::Shape& ssmState = ssmStateShape->GetStorageShape();
@@ -165,6 +163,11 @@ bool AllCoresSingleBatchUpfront(uint32_t B, uint32_t NK, uint32_t NV, uint32_t c
 static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
   if (platform_ascendc::PlatformAscendC(context->GetPlatformInfo())
           .GetSocVersion() == platform_ascendc::SocVersion::ASCEND950) {
+    for (size_t i = 0; i < 4; ++i) {
+      if (context->InputIsView(i)) {
+        return ge::GRAPH_FAILED;
+      }
+    }
     return gdn_a5_backend::optiling::MegaGdnDecodeTiling(context);
   }
 
@@ -178,7 +181,36 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
     return ge::GRAPH_FAILED;
   }
 
+  // Accept either four dense inputs or the matching row views of the
+  // packed QKVZ and BA projections. Storage offsets are applied by ACLNN.
+  const int64_t conv = convTileCount * kHeadDim;
+  const int64_t value = numVHeads * kHeadDim;
+  const int64_t pitches[] = {conv + value, conv + value, 2 * numVHeads, 2 * numVHeads};
+  const int64_t dense[] = {conv, value, numVHeads, numVHeads};
+  int packedCount = 0;
+  for (size_t i = 0; i < 4; ++i) {
+    if (!context->InputIsView(i)) {
+      continue;
+    }
+    const auto* st = context->GetInputStride(i);
+    const size_t rank = i == 1 ? 3 : 2;
+    if (st == nullptr || st->GetDimNum() != rank || st->GetStride(rank - 1) != 1 ||
+        (i == 1 && st->GetStride(1) != kHeadDim)) {
+      return ge::GRAPH_FAILED;
+    }
+    if (batchSize == 1 || st->GetStride(0) == dense[i]) {
+      continue;
+    }
+    if (st->GetStride(0) != pitches[i]) {
+      return ge::GRAPH_FAILED;
+    }
+    ++packedCount;
+  }
+  if (packedCount != 0 && (packedCount != 4 || splitIndices)) {
+    return ge::GRAPH_FAILED;
+  }
   MegaGdnDecodeTilingData tiling;
+  tiling.set_packed_projection(packedCount != 0);
   tiling.set_batch_size(batchSize);
   tiling.set_state_index_width(splitIndices ? 2 : 1);
   tiling.set_num_k_heads(numKHeads);
@@ -211,6 +243,9 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
     return ge::GRAPH_FAILED;
   }
   const ge::DataType ssmDtype = ssmDesc->GetDataType();
+  if (packedCount != 0 && ssmDtype != ge::DT_FLOAT) {
+    return ge::GRAPH_FAILED;
+  }
   if (ssmOutDesc != nullptr && ssmOutDesc->GetDataType() != ssmDtype) {
     return ge::GRAPH_FAILED;
   }
@@ -235,8 +270,20 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
     if (splitIndices) {
       tilingKey = isFla ? kKeySplitIdxFla : kKeySplitIdxNonFla;
       blockDim = std::min(std::max(convTasks, totalHeads), aivCoreNum);
+    } else if (isFla && numVHeads > numKHeads && totalHeads <= aivCoreNum / 2) {
+      tilingKey = kKeySharedQkFla;
+      blockDim = totalHeads;
+    } else if (isFla && numVHeads == 4 * numKHeads && qkGroups <= aivCoreNum / 3) {
+      tilingKey = kKeySharedPairFla;
+      blockDim = 2 * qkGroups;
+    } else if (isFla && numVHeads == 3 * numKHeads && aivCoreNum % batchSize == 0 &&
+               (totalHeads == 4 * aivCoreNum || totalHeads == 8 * aivCoreNum)) {
+      tilingKey = totalHeads == 4 * aivCoreNum ? kKeyStripeFourFla
+                                               : kKeyStripeEightFla;
+      blockDim = aivCoreNum;
     } else if (qkGroups <= aivCoreNum) {
-      tilingKey = isFla ? kKeySmallSingleFla : kKeySmallSingleNonFla;
+      tilingKey = isFla ? kSingleGroupFla[numVHeads / numKHeads - 1]
+                        : kKeySmallSingleNonFla;
       blockDim = qkGroups;
     } else if (AllCoresSingleBatchUpfront(static_cast<uint32_t>(batchSize),
                                           static_cast<uint32_t>(numKHeads),
@@ -284,7 +331,9 @@ static ge::graphStatus MegaGdnDecodeTiling(gert::TilingContext* context) {
   }
   context->SetTilingKey(tilingKey);
   context->SetBlockDim(blockDim);
-  if (splitIndices) {
+  if (splitIndices || tilingKey == kKeySharedQkFla ||
+      tilingKey == kKeySharedPairFla || tilingKey == kKeyStripeFourFla ||
+      tilingKey == kKeyStripeEightFla) {
     if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
       return ge::GRAPH_FAILED;
     }

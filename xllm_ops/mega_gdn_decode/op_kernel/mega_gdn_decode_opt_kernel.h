@@ -724,7 +724,8 @@ __aicore__ inline void RunUpfrontPureV6(
     __gm__ bfloat16_t* outGm,
     int32_t B,
     int32_t NK,
-    int32_t NV) {
+    int32_t NV,
+    int32_t packed) {
   set_mask_norm();
   set_vector_mask(-1, -1);
 
@@ -804,7 +805,7 @@ __aicore__ inline void RunUpfrontPureV6(
   copy_gm_to_ubuf_align_b32(writeIdxUb, writeIdxGm + b0, 0, 1, 4, 0, 0, 0, 0);
   set_flag(PIPE_MTE2, PIPE_S, EVENT_ID3);
 
-  const int32_t flatHead0 = b0 * NV + hv0;
+  const int32_t flatHead0 = b0 * (NV + packed * NV) + hv0;
   copy_gm_to_ubuf(normWBf16, normWGm, 0, 1, 8, 0, 0);
   copy_gm_to_ubuf_align_b16(aGrpBf16,    aGm + flatHead0, 0, 1, static_cast<uint32_t>(totalHeads * 2), 0, 0, 0, 0);
   copy_gm_to_ubuf_align_b16(bGrpBf16,    bGm + flatHead0, 0, 1, static_cast<uint32_t>(totalHeads * 2), 0, 0, 0, 0);
@@ -813,7 +814,7 @@ __aicore__ inline void RunUpfrontPureV6(
   set_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
 
   copy_gm_to_ubuf(defZBf16,
-                  zGm + static_cast<int64_t>(b0) * vWidth + static_cast<int64_t>(hv0) * kHeadDim,
+                  zGm + static_cast<int64_t>(b0) * (vWidth + packed * convDim) + static_cast<int64_t>(hv0) * kHeadDim,
                   0, 1, static_cast<uint16_t>(totalHeads * 8), 0, 0);
 
   const int32_t qOff = hk0 * kHeadDim;
@@ -841,7 +842,7 @@ __aicore__ inline void RunUpfrontPureV6(
   const int32_t ws0 = writeIdxUb[0];
 
   __gm__ bfloat16_t* csBase  = convStateGm + static_cast<int64_t>(rs0) * convStateStride;
-  __gm__ bfloat16_t* qkvBase = qkvGm + static_cast<int64_t>(b0) * convDim;
+  __gm__ bfloat16_t* qkvBase = qkvGm + static_cast<int64_t>(b0) * (convDim + packed * vWidth);
   copy_gm_to_ubuf(convInBf16 + 0,      csBase + qOff, 0, 3, lenQ, gmStrQ, ubStrQ);
   copy_gm_to_ubuf(convInBf16 + ubKOff, csBase + kOff, 0, 3, lenQ, gmStrQ, ubStrQ);
   copy_gm_to_ubuf(convInBf16 + ubVOff, csBase + vOff, 0, 3, lenV, gmStrV, ubStrV);
@@ -1056,7 +1057,8 @@ __aicore__ inline void RunUpfrontPureV6(
 //   - 2 x 32 KB split on H[0] (half startup) AND H[last] (half drain), full 64 KB on middle heads!
 //   - UB bank de-conflicted (hBuf=B0, accBuf=B8, brcK/Q/Decay/Beta=B16, deltaBuf=B24)!
 // ============================================================================
-template <bool Fla, bool SingleGroupPerCore>
+template <bool Fla, bool SingleGroupPerCore, int32_t FixedRatio = 0,
+          int32_t Stripe = 0>
 __aicore__ inline void RunUpfrontCoalescedV4(
     __gm__ bfloat16_t* qkvGm,
     __gm__ bfloat16_t* zGm,
@@ -1076,21 +1078,29 @@ __aicore__ inline void RunUpfrontCoalescedV4(
     __gm__ bfloat16_t* outGm,
     int32_t B,
     int32_t NK,
-    int32_t NV) {
+    int32_t NV,
+    int32_t packed) {
   set_mask_norm();
   set_vector_mask(-1, -1);
 
   const int32_t coreIdx = static_cast<int32_t>(get_block_idx());
   const int32_t coreNum = static_cast<int32_t>(get_block_num());
-  const int32_t ratio = NV / NK;
-  const int32_t tilesPerGrp = 2 + ratio;
+  constexpr bool Compact = SingleGroupPerCore && Fla;
+  constexpr bool SharedQk = Stripe != 0;
+  constexpr bool CrossesGroups = Stripe >= 4;
+  constexpr int32_t stripeWidth = Stripe ? Stripe : 1;
+  const int32_t ratio = FixedRatio ? FixedRatio : NV / NK;
   const int32_t totalGroups = B * NK;
 
   int32_t grpStart = 0;
   int32_t G = 0;
-  if constexpr (SingleGroupPerCore) {
-    grpStart = coreIdx;
-    G = (coreIdx < totalGroups) ? 1 : 0;
+  const int32_t firstV = coreIdx * stripeWidth;
+  if constexpr (CrossesGroups) {
+    grpStart = firstV / 3;
+    G = (firstV + Stripe - 1) / 3 - grpStart + 1;
+  } else if constexpr (SingleGroupPerCore) {
+    grpStart = SharedQk ? firstV / (NV / NK) : coreIdx;
+    G = (Compact || coreIdx < totalGroups) ? 1 : 0;
   } else {
     grpStart = (coreIdx * totalGroups) / coreNum;
     G = ((coreIdx + 1) * totalGroups) / coreNum - grpStart;
@@ -1099,12 +1109,13 @@ __aicore__ inline void RunUpfrontCoalescedV4(
     return;
   }
 
-  // Guaranteed single-batch by host tiling: b0 owns contiguous hk0 .. hk0 + G - 1!
+  // Every stripe is contained in one sequence. Its first and last Q/K
+  // groups can also be read by the neighbouring stripe.
   const int32_t b0  = grpStart / NK;
   const int32_t hk0 = grpStart % NK;
-  const int32_t hv0 = hk0 * ratio;
-  const int32_t totalHeads = G * ratio;          // <= 16 (at B=16 TP=2: 4 or 6)
-  const int32_t totalTiles = G * tilesPerGrp;    // <= 16 (at B=16 TP=2: 8 or 12)
+  const int32_t hv0 = SharedQk ? firstV % NV : hk0 * ratio;
+  const int32_t totalHeads = CrossesGroups ? Stripe : G * ratio;          // <= 16 (at B=16 TP=2: 4 or 6)
+  const int32_t totalTiles = 2 * G + totalHeads;    // <= 16 (at B=16 TP=2: 8 or 12)
   const int32_t convTilesTotal = 2 * NK + NV;
   const int32_t convDim = convTilesTotal * kHeadDim;
   const int32_t convStateStride = 3 * convDim;
@@ -1142,7 +1153,7 @@ __aicore__ inline void RunUpfrontCoalescedV4(
   // Deferred RMSNorm+SiLU caches (up to 16 heads -> 1 single batch, zero mid-loop flush!)
   __ubuf__ bfloat16_t* defReadoutBf16 = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 168960); // 4 KB
   __ubuf__ bfloat16_t* defZBf16       = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 173056); // 4 KB
-  __ubuf__ bfloat16_t* defOutBf16     = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 177152); // 4 KB
+  __ubuf__ bfloat16_t* defOutBf16     = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + (Compact ? 169984 : 177152));
 
   // Small startup metadata & gate scratch
   __ubuf__ int32_t* readIdxUb    = reinterpret_cast<__ubuf__ int32_t*>(ub + 181248);    // 64B
@@ -1176,6 +1187,16 @@ __aicore__ inline void RunUpfrontCoalescedV4(
   __ubuf__ float* convAccFp32    = reinterpret_cast<__ubuf__ float*>(convWs + 36864);
   __ubuf__ float* siluTmpFp32    = reinterpret_cast<__ubuf__ float*>(convWs + 45056);
 
+  // A single Q/K group has at most six tiles. Keep the four-tap window
+  // outside both state banks, so H[1] need not wait for the cache stores.
+  if constexpr (Compact) {
+    convWBf16 = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 184960);
+    convInBf16 = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 174080);
+    convOutBf16 = reinterpret_cast<__ubuf__ bfloat16_t*>(ub + 171008);
+    convAccFp32 = allQkvFp32;
+    siluTmpFp32 = allQkvFp32 + 1024;
+  }
+
   // ---------------- Step 0: Ultra-Fast Upfront Loads ----------------
   // 1. Load ONLY the single int32 readSlot & writeSlot for batch b0 FIRST!
   copy_gm_to_ubuf_align_b32(readIdxUb,  readIdxGm  + b0, 0, 1, 4, 0, 0, 0, 0);
@@ -1184,7 +1205,7 @@ __aicore__ inline void RunUpfrontCoalescedV4(
 
   // 2. Immediately (NO WAIT!) load normW, a/b/aLog/dtBias (1 contiguous DMA each!),
   //    ALL Z rows (1 SINGLE DMA!), AND ALL G groups' ConvW (3 COALESCED DMAs!)!
-  const int32_t flatHead0 = b0 * NV + hv0;
+  const int32_t flatHead0 = b0 * (NV + packed * NV) + hv0;
   copy_gm_to_ubuf(normWBf16, normWGm, 0, 1, 8, 0, 0);
   copy_gm_to_ubuf_align_b16(aGrpBf16,    aGm + flatHead0, 0, 1, static_cast<uint32_t>(totalHeads * 2), 0, 0, 0, 0);
   copy_gm_to_ubuf_align_b16(bGrpBf16,    bGm + flatHead0, 0, 1, static_cast<uint32_t>(totalHeads * 2), 0, 0, 0, 0);
@@ -1194,7 +1215,7 @@ __aicore__ inline void RunUpfrontCoalescedV4(
 
   // Load ALL Z[b0, hv0..hv0+totalHeads-1] in ONE single contiguous DMA!
   copy_gm_to_ubuf(defZBf16,
-                  zGm + static_cast<int64_t>(b0) * vWidth + static_cast<int64_t>(hv0) * kHeadDim,
+                  zGm + static_cast<int64_t>(b0) * (vWidth + packed * convDim) + static_cast<int64_t>(hv0) * kHeadDim,
                   0, 1, static_cast<uint16_t>(totalHeads * 8), 0, 0);
 
   // Load ALL G groups' ConvW in 3 coalesced DMAs into hBuf[1]!
@@ -1225,7 +1246,7 @@ __aicore__ inline void RunUpfrontCoalescedV4(
 
   // 3. Load ALL G groups' ConvIn (6 coalesced DMAs into hBuf[1]) + IMMEDIATELY prefetch H[0] (2x32KB into hBuf[0])!
   __gm__ bfloat16_t* csBase  = convStateGm + static_cast<int64_t>(rs0) * convStateStride;
-  __gm__ bfloat16_t* qkvBase = qkvGm + static_cast<int64_t>(b0) * convDim;
+  __gm__ bfloat16_t* qkvBase = qkvGm + static_cast<int64_t>(b0) * (convDim + packed * vWidth);
   copy_gm_to_ubuf(convInBf16 + 0,      csBase + qOff, 0, 3, lenQ, gmStrQ, ubStrQ);
   copy_gm_to_ubuf(convInBf16 + ubKOff, csBase + kOff, 0, 3, lenQ, gmStrQ, ubStrQ);
   copy_gm_to_ubuf(convInBf16 + ubVOff, csBase + vOff, 0, 3, lenV, gmStrV, ubStrV);
@@ -1234,7 +1255,13 @@ __aicore__ inline void RunUpfrontCoalescedV4(
   copy_gm_to_ubuf(row3 + ubKOff, qkvBase + kOff, 0, 1, lenQ, 0, 0);
   copy_gm_to_ubuf(row3 + ubVOff, qkvBase + vOff, 0, 1, lenV, 0, 0);
   set_flag(PIPE_MTE2, PIPE_V,    EVENT_ID2);
-  set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
+  if constexpr (SharedQk) {
+    // All Q/K history reads must finish before the first in-place write.
+    // Post the fence on MTE2 and overlap it with the FP32 state load.
+    ffts_cross_core_sync(PIPE_MTE2, 1u | (14u << 8));
+  } else {
+    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
+  }
 
   __gm__ float* ssmInBase  = ssmStateGm    + static_cast<int64_t>(rs0) * ssmStateStride + static_cast<int64_t>(hv0) * kSsmElems;
   __gm__ float* ssmOutBase = ssmStateOutGm + static_cast<int64_t>(ws0) * ssmStateStride + static_cast<int64_t>(hv0) * kSsmElems;
@@ -1242,6 +1269,14 @@ __aicore__ inline void RunUpfrontCoalescedV4(
   // Issue H[0] as ONE full 64 KB contiguous burst into hBuf[0] RIGHT NOW!
   copy_gm_to_ubuf(hBuf[0], ssmInBase, 0, 1, 2048, 0, 0);
   set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+
+  if constexpr (Compact) {
+    if (totalHeads >= 2) {
+      copy_gm_to_ubuf(hBuf[1], ssmInBase + kSsmElems, 0, 1, 2048, 0, 0);
+      set_flag(PIPE_MTE2, PIPE_V,    EVENT_ID1);
+      set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID1);
+    }
+  }
 
   // ---------------- Step 1 (Overlapped with H[0] MTE2!): Gates + 1-Shot All-G Conv1d + NormQK ----------------
   wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID3);
@@ -1263,17 +1298,33 @@ __aicore__ inline void RunUpfrontCoalescedV4(
   __ubuf__ float* wTmp  = accBuf;
   __ubuf__ float* inTmp = accBuf + 2048;
 
-  vconv_bf162f32(wTmp,  convWBf16,  repConv, 1, 1, 8, 4);
-  vconv_bf162f32(inTmp, convInBf16, repConv, 1, 1, 8, 4);
-  pipe_barrier(PIPE_V);
-  vmul(convAccFp32, wTmp, inTmp, repConv, 1, 1, 1, 8, 8, 8);
-  pipe_barrier(PIPE_V);
-  for (int32_t k = 1; k < 4; ++k) {
-    vconv_bf162f32(wTmp,  convWBf16  + k * rowElems, repConv, 1, 1, 8, 4);
-    vconv_bf162f32(inTmp, convInBf16 + k * rowElems, repConv, 1, 1, 8, 4);
+  if constexpr (Compact) {
+    // Before normalization, reuse the accumulator and Q/K broadcast space.
+    // 4 * 6 * 128 FP32 elements per operand; the second ends at brcDecayUb.
+    inTmp = reinterpret_cast<__ubuf__ float*>(ub + 143872);
+    vconv_bf162f32(wTmp, convWBf16, 4 * repConv, 1, 1, 8, 4);
+    vconv_bf162f32(inTmp, convInBf16, 4 * repConv, 1, 1, 8, 4);
     pipe_barrier(PIPE_V);
-    vmla(convAccFp32, wTmp, inTmp, repConv, 1, 1, 1, 8, 8, 8);
+    vmul(convAccFp32, wTmp, inTmp, repConv, 1, 1, 1, 8, 8, 8);
     pipe_barrier(PIPE_V);
+    for (int32_t k = 1; k < 4; ++k) {
+      vmla(convAccFp32, wTmp + k * rowElems, inTmp + k * rowElems,
+           repConv, 1, 1, 1, 8, 8, 8);
+      pipe_barrier(PIPE_V);
+    }
+  } else {
+    vconv_bf162f32(wTmp,  convWBf16,  repConv, 1, 1, 8, 4);
+    vconv_bf162f32(inTmp, convInBf16, repConv, 1, 1, 8, 4);
+    pipe_barrier(PIPE_V);
+    vmul(convAccFp32, wTmp, inTmp, repConv, 1, 1, 1, 8, 8, 8);
+    pipe_barrier(PIPE_V);
+    for (int32_t k = 1; k < 4; ++k) {
+      vconv_bf162f32(wTmp,  convWBf16  + k * rowElems, repConv, 1, 1, 8, 4);
+      vconv_bf162f32(inTmp, convInBf16 + k * rowElems, repConv, 1, 1, 8, 4);
+      pipe_barrier(PIPE_V);
+      vmla(convAccFp32, wTmp, inTmp, repConv, 1, 1, 1, 8, 8, 8);
+      pipe_barrier(PIPE_V);
+    }
   }
   vmuls(siluTmpFp32, convAccFp32, -1.0f, repConv, 1, 1, 8, 8);
   pipe_barrier(PIPE_V);
@@ -1287,29 +1338,52 @@ __aicore__ inline void RunUpfrontCoalescedV4(
   pipe_barrier(PIPE_V);
   vconv_bf162f32(allQkvFp32, convOutBf16, repConv, 1, 1, 8, 4);
   set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
-  set_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+  if constexpr (!Compact) {
+    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+  }
   wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
-  wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
+  if constexpr (SharedQk) {
+    wait_flag_dev(14);
+  } else {
+    wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
+  }
   {
     __gm__ bfloat16_t* coBase  = convOutGm + static_cast<int64_t>(b0) * convDim;
     __gm__ bfloat16_t* csoBase = convStateOutGm + static_cast<int64_t>(ws0) * convStateStride;
     __ubuf__ bfloat16_t* saveBase = convInBf16 + rowElems;
-    copy_ubuf_to_gm(coBase + qOff, convOutBf16 + 0,      0, 1, lenQ, 0, 0);
-    copy_ubuf_to_gm(coBase + kOff, convOutBf16 + ubKOff, 0, 1, lenQ, 0, 0);
+    if constexpr (CrossesGroups) {
+      // Only the stripe containing a group's first V head writes its Q/K
+      // result and history. All other stripes have already finished loading.
+      const int32_t skip = (hv0 % 3 == 0) ? 0 : 1;
+      const int32_t delta = skip * kHeadDim;
+      const uint16_t blocks = static_cast<uint16_t>((G - skip) * 8);
+      copy_ubuf_to_gm(coBase + qOff + delta, convOutBf16 + delta, 0, 1, blocks, 0, 0);
+      copy_ubuf_to_gm(coBase + kOff + delta, convOutBf16 + ubKOff + delta, 0, 1, blocks, 0, 0);
+      copy_ubuf_to_gm(csoBase + qOff + delta, saveBase + delta, 0, 3, blocks,
+                      ubStrQ + 8 * skip, gmStrQ + 8 * skip);
+      copy_ubuf_to_gm(csoBase + kOff + delta, saveBase + ubKOff + delta, 0, 3, blocks,
+                      ubStrQ + 8 * skip, gmStrQ + 8 * skip);
+    } else if (!SharedQk || hv0 % (NV / NK) == 0) {
+      copy_ubuf_to_gm(coBase + qOff, convOutBf16 + 0,      0, 1, lenQ, 0, 0);
+      copy_ubuf_to_gm(coBase + kOff, convOutBf16 + ubKOff, 0, 1, lenQ, 0, 0);
+      copy_ubuf_to_gm(csoBase + qOff, saveBase + 0,      0, 3, lenQ, ubStrQ, gmStrQ);
+      copy_ubuf_to_gm(csoBase + kOff, saveBase + ubKOff, 0, 3, lenQ, ubStrQ, gmStrQ);
+    }
     copy_ubuf_to_gm(coBase + vOff, convOutBf16 + ubVOff, 0, 1, lenV, 0, 0);
-    copy_ubuf_to_gm(csoBase + qOff, saveBase + 0,      0, 3, lenQ, ubStrQ, gmStrQ);
-    copy_ubuf_to_gm(csoBase + kOff, saveBase + ubKOff, 0, 3, lenQ, ubStrQ, gmStrQ);
     copy_ubuf_to_gm(csoBase + vOff, saveBase + ubVOff, 0, 3, lenV, ubStrV, gmStrV);
   }
-  set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
+  if constexpr (!Compact) {
+    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
 
-  wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
-  wait_flag(PIPE_V,    PIPE_MTE2, EVENT_ID2);
-  // Queue H[1] (full 64 KB) immediately behind H[0]; tag MTE2->MTE3(1) so H[0] MTE3 waits for H[1] MTE2!
-  if (totalHeads >= 2) {
-    copy_gm_to_ubuf(hBuf[1], ssmInBase + kSsmElems, 0, 1, 2048, 0, 0);
-    set_flag(PIPE_MTE2, PIPE_V,    EVENT_ID1);
-    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID1);
+    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID2);
+    wait_flag(PIPE_V,    PIPE_MTE2, EVENT_ID2);
+    // Queue H[1] (full 64 KB) immediately behind H[0]; tag MTE2->MTE3(1) so H[0] MTE3 waits for H[1] MTE2!
+    if (totalHeads >= 2) {
+      copy_gm_to_ubuf(hBuf[1], ssmInBase + kSsmElems, 0, 1, 2048, 0, 0);
+      set_flag(PIPE_MTE2, PIPE_V,    EVENT_ID1);
+      set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID1);
+    }
+
   }
 
   pipe_barrier(PIPE_V);
@@ -1324,7 +1398,8 @@ __aicore__ inline void RunUpfrontCoalescedV4(
   // Every MTE3 is a pure 64 KB WRITE (zero concurrent MTE2!);
   // All 5 VEC steps (A..E) overlap completely with MTE2(h+1) and MTE3(h-1)!
   int32_t curG = 0;
-  int32_t curR = 0;
+  int32_t curR = CrossesGroups ? hv0 % ratio : 0;
+#pragma unroll (Stripe >= 4 ? 2 : (FixedRatio ? FixedRatio : 1))
   for (int32_t h = 0; h < totalHeads; ++h) {
     const int32_t curBuf  = h & 1;
     const int32_t nextBuf = 1 - curBuf;
@@ -1337,7 +1412,7 @@ __aicore__ inline void RunUpfrontCoalescedV4(
     __ubuf__ float* kPtr = allK + curG * kHeadDim;
     __ubuf__ float* vPtr = allV + h * kHeadDim;
     if constexpr (Fla) {
-      if (curR == 0) {
+      if (curR == 0 || (CrossesGroups && h == 0)) {
         Broadcast128(brcQBuf, qPtr);
         Broadcast128(brcKBuf, kPtr);
         pipe_barrier(PIPE_V);
@@ -1375,7 +1450,15 @@ __aicore__ inline void RunUpfrontCoalescedV4(
     set_flag(PIPE_MTE3, PIPE_MTE2, curEv);
 
     // Step E runs on PIPE_V while H[h] MTE3 is running (or H[h+1] MTE2 is finishing)
-    MatVec128<Fla>(predBuf, hPtr, qPtr, brcQBuf, accBuf);
+    // The previous two-QK-group schedule reduces its sixth head with 16
+    // accumulators. Preserve that reduction order when repartitioning V.
+    if (Stripe == 4 && (hv0 + h + 1) % 6 == 0) {
+      MatVec64FlaInit(accBuf, hPtr, brcQBuf);
+      MatVec64FlaAccum(accBuf, hPtr + kHalfElems, brcQBuf + 512);
+      ReduceAcc16To1(predBuf, accBuf);
+    } else {
+      MatVec128<Fla>(predBuf, hPtr, qPtr, brcQBuf, accBuf);
+    }
     vconv_f322bf16r(defReadoutBf16 + h * kHeadDim, predBuf, 2, 1, 1, 4, 8);
     set_flag(PIPE_V, PIPE_MTE2, curEv);
 
@@ -1403,7 +1486,10 @@ __aicore__ inline void RunUpfrontCoalescedV4(
   const event_t lastEv  = static_cast<event_t>(lastBuf);
   const event_t freeEv  = static_cast<event_t>(freeBuf);
 
-  if (totalHeads >= 2) {
+  if constexpr (CrossesGroups) {
+    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_V,    PIPE_MTE2, EVENT_ID0);
+  } else if (totalHeads >= 2) {
     wait_flag(PIPE_MTE3, PIPE_MTE2, freeEv);
     wait_flag(PIPE_V,    PIPE_MTE2, freeEv);
   }
@@ -1416,8 +1502,13 @@ __aicore__ inline void RunUpfrontCoalescedV4(
   copy_ubuf_to_gm(outGm + static_cast<int64_t>(b0) * vWidth + static_cast<int64_t>(hv0) * kHeadDim,
                   defOutBf16, 0, 1, static_cast<uint16_t>(totalHeads * 8), 0, 0);
 
-  wait_flag(PIPE_MTE3, PIPE_MTE2, lastEv);
-  wait_flag(PIPE_V,    PIPE_MTE2, lastEv);
+  if constexpr (CrossesGroups) {
+    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+    wait_flag(PIPE_V,    PIPE_MTE2, EVENT_ID1);
+  } else {
+    wait_flag(PIPE_MTE3, PIPE_MTE2, lastEv);
+    wait_flag(PIPE_V,    PIPE_MTE2, lastEv);
+  }
   pipe_barrier(PIPE_ALL);
 }
 
@@ -1446,7 +1537,8 @@ __aicore__ inline void RunMultiGrpStreamV4(
     __gm__ bfloat16_t* outGm,
     int32_t B,
     int32_t NK,
-    int32_t NV) {
+    int32_t NV,
+    int32_t packed) {
   set_mask_norm();
   set_vector_mask(-1, -1);
 
@@ -1557,10 +1649,17 @@ __aicore__ inline void RunMultiGrpStreamV4(
   copy_gm_to_ubuf_align_b32(writeIdxUb, writeIdxGm + b0, 0, 1, static_cast<uint32_t>(bSpan * 4), 0, 0, 0, 0);
   set_flag(PIPE_MTE2, PIPE_S, EVENT_ID3);
 
-  const int32_t flatHead0 = b0 * NV + hv0;
+  const int32_t flatHead0 = b0 * (NV + packed * NV) + hv0;
   copy_gm_to_ubuf(normWBf16, normWGm, 0, 1, 8, 0, 0);
-  copy_gm_to_ubuf_align_b16(aGrpBf16, aGm + flatHead0, 0, 1, static_cast<uint32_t>(gateCount * 2), 0, 0, 0, 0);
-  copy_gm_to_ubuf_align_b16(bGrpBf16, bGm + flatHead0, 0, 1, static_cast<uint32_t>(gateCount * 2), 0, 0, 0, 0);
+  // A stripe may straddle BA rows. Keep its head order (including
+  // first/last split reductions) and skip the interleaved half in UB.
+  // The two broadcast buffers are not live until after gate computation.
+  const bool gather = packed && !singleBatch;
+  auto* rawA = gather ? reinterpret_cast<__ubuf__ bfloat16_t*>(brcDecayUb) : aGrpBf16;
+  auto* rawB = gather ? reinterpret_cast<__ubuf__ bfloat16_t*>(brcBetaUb) : bGrpBf16;
+  const uint32_t spanBytes = (gateCount + packed * (bSpan - 1) * NV) * 2;
+  copy_gm_to_ubuf_align_b16(rawA, aGm + flatHead0, 0, 1, spanBytes, 0, 0, 0, 0);
+  copy_gm_to_ubuf_align_b16(rawB, bGm + flatHead0, 0, 1, spanBytes, 0, 0, 0, 0);
   if (singleBatch) {
     copy_gm_to_ubuf_align_b32(aLogGrpFp32, aLogGm + hv0,   0, 1, static_cast<uint32_t>(gateCount * 4), 0, 0, 0, 0);
     copy_gm_to_ubuf_align_b32(dtGrpFp32,   dtBiasGm + hv0, 0, 1, static_cast<uint32_t>(gateCount * 4), 0, 0, 0, 0);
@@ -1586,12 +1685,12 @@ __aicore__ inline void RunMultiGrpStreamV4(
   }
   const int32_t rs0 = rSlotLocal[0];
 
-  IssueConvInputLoad(convInBf16, convStateGm, qkvGm, b0, rs0, hk0, NK, ratio, tilesPerGrp, rowElems, convDim, convStateStride, convStrideBlk, convVStrideBlk);
+  IssueConvInputLoad(convInBf16, convStateGm, qkvGm, b0, rs0, hk0, NK, ratio, tilesPerGrp, rowElems, convDim + packed * vWidth, convStateStride, convStrideBlk, convVStrideBlk);
   set_flag(PIPE_MTE2, PIPE_V,    EVENT_ID2);
   set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
 
   const int32_t firstZCnt = totalOwnedHeads < kDeferredCap ? totalOwnedHeads : kDeferredCap;
-  LoadCoalescedZ(defZBf16, zGm, hBi, hHv, 0, firstZCnt, vWidth);
+  LoadCoalescedZ(defZBf16, zGm, hBi, hHv, 0, firstZCnt, vWidth + packed * convDim);
 
   __gm__ float* h0Src = ssmStateGm + static_cast<int64_t>(rs0) * ssmStateStride +
                         static_cast<int64_t>(hv0) * kSsmElems;
@@ -1604,6 +1703,11 @@ __aicore__ inline void RunMultiGrpStreamV4(
     wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID7);
     for (int32_t i = 0; i < gateCount; ++i) {
       const int32_t hv = hHv[i];
+      if (gather) {
+        const int32_t src = i + (hBi[i] - b0) * NV;
+        aGrpBf16[i] = rawA[src];
+        bGrpBf16[i] = rawB[src];
+      }
       aLogGrpFp32[i] = aLogUb[hv];
       dtGrpFp32[i]   = dtBiasUb[hv];
     }
@@ -1671,7 +1775,7 @@ __aicore__ inline void RunMultiGrpStreamV4(
         if (NK > 1) {
           IssueConvWeightLoad(convWBf16, convWGm, nhk, NK, ratio, tilesPerGrp, convStrideBlk, convVStrideBlk);
         }
-        IssueConvInputLoad(convInBf16, convStateGm, qkvGm, nbi, nrs, nhk, NK, ratio, tilesPerGrp, rowElems, convDim, convStateStride, convStrideBlk, convVStrideBlk);
+        IssueConvInputLoad(convInBf16, convStateGm, qkvGm, nbi, nrs, nhk, NK, ratio, tilesPerGrp, rowElems, convDim + packed * vWidth, convStateStride, convStrideBlk, convVStrideBlk);
         set_flag(PIPE_MTE2, PIPE_V,    EVENT_ID2);
         set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID2);
       }
@@ -1835,7 +1939,7 @@ __aicore__ inline void RunMultiGrpStreamV4(
       defCount = 0;
       const int32_t rem = totalOwnedHeads - (h + 1);
       const int32_t zCnt = rem < kDeferredCap ? rem : kDeferredCap;
-      LoadCoalescedZ(defZBf16, zGm, hBi, hHv, h + 1, zCnt, vWidth);
+      LoadCoalescedZ(defZBf16, zGm, hBi, hHv, h + 1, zCnt, vWidth + packed * convDim);
     }
   }
 

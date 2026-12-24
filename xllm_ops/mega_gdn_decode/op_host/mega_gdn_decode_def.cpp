@@ -14,10 +14,10 @@ public:
         const std::vector<ge::DataType> stateTypes = {ge::DT_FLOAT, ge::DT_FLOAT16, ge::DT_BF16};
         const std::vector<ge::Format>   ndFormats  = {ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND};
 
-        this->Input("qkv").ParamType(REQUIRED).DataType(bf16Types).FormatList(ndFormats).AutoContiguous();
-        this->Input("z").ParamType(REQUIRED).DataType(bf16Types).FormatList(ndFormats).AutoContiguous();
-        this->Input("b").ParamType(REQUIRED).DataType(bf16Types).FormatList(ndFormats).AutoContiguous();
-        this->Input("a").ParamType(REQUIRED).DataType(bf16Types).FormatList(ndFormats).AutoContiguous();
+        this->Input("qkv").ParamType(REQUIRED).DataType(bf16Types).FormatList(ndFormats).IgnoreContiguous();
+        this->Input("z").ParamType(REQUIRED).DataType(bf16Types).FormatList(ndFormats).IgnoreContiguous();
+        this->Input("b").ParamType(REQUIRED).DataType(bf16Types).FormatList(ndFormats).IgnoreContiguous();
+        this->Input("a").ParamType(REQUIRED).DataType(bf16Types).FormatList(ndFormats).IgnoreContiguous();
         this->Input("convWeight")
             .ParamType(REQUIRED)
             .DataType(bf16Types)
