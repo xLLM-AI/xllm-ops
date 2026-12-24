@@ -483,8 +483,6 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
       AscendC::TPosition::VECCALC, UbLayout::kNegMax, 128);
   auto tmp_ub = AscendC::LocalTensor<uint8_t>(
       AscendC::TPosition::VECCALC, UbLayout::kScratch, 4672);
-  auto bcast_buf = AscendC::LocalTensor<float>(
-      AscendC::TPosition::VECCALC, UbLayout::kBroadcast, 64 * head_dim);
   auto sumexp_is = AscendC::LocalTensor<float>(AscendC::TPosition::VECCALC,
                                                UbLayout::kPairSums,
                                                UbLayout::kPairStateElements);

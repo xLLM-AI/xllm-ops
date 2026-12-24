@@ -2599,9 +2599,8 @@ CATLASS_DEVICE_SIMD_VF void SaraFinishPrivateSmallPacked(
     Cast<float, bfloat16_t, up0>(v0, vb, full16);
     Cast<float, bfloat16_t, up1>(v1, vb, full16);
     Interleave(vlo, vhi, v0, v1);
-    Mul(vlo, vlo, selfp, outMask);
-    Add(a, a, vlo, outMask);
-    Mul(a, a, denom, outMask);
+    FusedMulDstAdd(vlo, selfp, a, outMask);
+    Mul(a, vlo, denom, outMask);
     if constexpr (DIM == 64) {
       Cast<bfloat16_t, float, roundBf16>(vb, a, outMask);
       StoreAlign<bfloat16_t, StoreDist::DIST_PACK_B32>(
@@ -2887,12 +2886,10 @@ __aicore__ inline void SegmentAttentionStreamSmall(
     const int pages = accurate ? 2 : 4;
     const int tiles = (smallTiles + pages - 1) / pages;
     auto otmp = LocalTensor<float>(TPosition::VECCALC, 231424, 64 * HEAD_DIM);
-    auto obtmp = LocalTensor<bfloat16_t>(TPosition::VECCALC, 231424, 8192);
     auto acc = LocalTensor<float>(TPosition::VECCALC, 198656, 8192);
     auto ph = LocalTensor<bfloat16_t>(TPosition::VECCALC, 131072, 33792);
     // The last score is consumed before these row inputs reuse its UB storage.
-    constexpr int privateElems = HEAD_DIM == 64 ? 12288 + 64 : 6144 + 128;
-    constexpr int privateScratch = (privateElems + 127) / 128 * 128;
+    constexpr int privateScratch = 3 * 64 * HEAD_DIM + 128;
     auto privateInputs =
         LocalTensor<bfloat16_t>(TPosition::VECCALC, 0, privateScratch + 384);
 
@@ -3888,14 +3885,6 @@ __aicore__ inline void SegmentAttentionStreamSmall(
       }
       if (tick >= 1) {
         const int pv = tick - 1, ps = pv % 2;
-        int ks[4], kn[4], ki[4];
-        for (int h = 0; h < pages; ++h) {
-          int i = pv * pages + h;
-          ki[h] = i >= gap0 && gap > 0 ? i + gap : i;
-          ks[h] = ki[h] * 128;
-          kn[h] =
-              i < smallTiles ? (kend - ks[h] < 128 ? kend - ks[h] : 128) : 0;
-        }
         if ASCEND_IS_AIV {
           if (privateDiagonal && tick == tiles) {
             int rows = qend - qstart - (int)vid * 64;
