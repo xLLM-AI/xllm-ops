@@ -1289,6 +1289,41 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> add_rms_norm_bias_impl_npu(
   return std::make_tuple(y, rstd, x);
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+fused_matmul_add_rms_norm_bias_impl_npu(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& residual,
+    const at::Tensor& gamma,
+    const c10::optional<at::Tensor>& beta,
+    double epsilon) {
+  // proj = bf16(x @ weight^T); x = proj + residual;
+  // rstd = 1/sqrt(mean(x^2, last dim) + eps); y = x*rstd*gamma+beta.
+  // x is [rows, hidden] or [batch, seq, hidden]; outputs are flattened.
+  TORCH_CHECK(x.dim() == 2 || x.dim() == 3,
+              "x must be rank-2 [rows,hidden] or rank-3 [batch,seq,hidden], got rank ",
+              x.dim());
+  const int64_t rows = x.dim() == 3 ? x.size(0) * x.size(1) : x.size(0);
+  const int64_t columns = weight.size(0);
+  at::Tensor y = at::empty({rows, columns}, x.options());
+  at::Tensor rstd =
+      at::empty({rows, 1}, x.options().dtype(at::ScalarType::Float));
+  at::Tensor xOut = at::empty({rows, columns}, x.options());
+  if (rows != 0) {
+    EXEC_NPU_CMD(aclnnFusedMatmulAddRmsNormBias,
+                 x,
+                 weight,
+                 residual,
+                 gamma,
+                 beta,
+                 epsilon,
+                 y,
+                 rstd,
+                 xOut);
+  }
+  return std::make_tuple(y, rstd, xOut);
+}
+
 std::tuple<at::Tensor, at::Tensor> rms_norm_cast_va_impl_npu(
     const at::Tensor& x,
     const at::Tensor& gamma,
@@ -3446,6 +3481,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("hc_post", &hc_post_impl_npu, "hc_post");
   m.def("hc_post_va", &hc_post_va_impl_npu, "hc_post_va");
   m.def("add_rms_norm_bias", &add_rms_norm_bias_impl_npu, "add_rms_norm_bias");
+  m.def("fused_matmul_add_rms_norm_bias",
+        &fused_matmul_add_rms_norm_bias_impl_npu,
+        "fused_matmul_add_rms_norm_bias");
   m.def("rms_norm_cast_va", &rms_norm_cast_va_impl_npu, "rms_norm_cast_va");
   m.def("gamma_add_rms_norm",
         &gamma_add_rms_norm_impl_npu,
