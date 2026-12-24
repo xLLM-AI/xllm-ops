@@ -13,6 +13,7 @@ struct MegaGdnDecodeTilingData {
   int64_t num_k_heads;
   int64_t num_v_heads;
   int64_t state_index_width;
+  int64_t packed_projection;
 };
 
 extern "C" __global__ __aicore__ void mega_gdn_decode(
@@ -35,6 +36,10 @@ extern "C" __global__ __aicore__ void mega_gdn_decode(
     GM_ADDR workspace,
     GM_ADDR tiling) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+  KERNEL_TASK_TYPE(110,   KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(115,   KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(116,   KERNEL_TYPE_MIX_AIV_1_0);
+  KERNEL_TASK_TYPE(106,   KERNEL_TYPE_MIX_AIV_1_0);
   KERNEL_TASK_TYPE(2001,  KERNEL_TYPE_MIX_AIV_1_0);
   KERNEL_TASK_TYPE(2011,  KERNEL_TYPE_MIX_AIV_1_0);
   KERNEL_TASK_TYPE(12001, KERNEL_TYPE_MIX_AIV_1_0);
@@ -67,39 +72,68 @@ extern "C" __global__ __aicore__ void mega_gdn_decode(
   auto* pCSO = reinterpret_cast<__gm__ bfloat16_t*>(convStateOut);
   auto* pOut = reinterpret_cast<__gm__ bfloat16_t*>(out);
 
-  // ---- FP32 ssm_state (keys 101..2011, unchanged) ----
+  const int32_t packed = static_cast<int32_t>(td.packed_projection);
+  // ---- FP32 ssm_state ----
   if (TILING_KEY_IS(101)) {
-    mega_gdn_opt::RunUpfrontCoalescedV4<true, true>(
+    mega_gdn_opt::RunUpfrontCoalescedV4<true, true, 1>(
         pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),
-        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV);
+        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV, packed);
+  } else if (TILING_KEY_IS(106)) {
+    mega_gdn_opt::RunUpfrontCoalescedV4<true, true, 1, 1>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),
+        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV, packed);
+  } else if (TILING_KEY_IS(110)) {
+    mega_gdn_opt::RunUpfrontCoalescedV4<true, true, 2, 2>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),
+        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV, packed);
+  } else if (TILING_KEY_IS(115)) {
+    mega_gdn_opt::RunUpfrontCoalescedV4<true, false, 3, 4>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),
+        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV, packed);
+  } else if (TILING_KEY_IS(116)) {
+    mega_gdn_opt::RunUpfrontCoalescedV4<true, false, 3, 8>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),
+        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV, packed);
+  } else if (TILING_KEY_IS(107)) {
+    mega_gdn_opt::RunUpfrontCoalescedV4<true, true, 2>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),
+        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV, packed);
+  } else if (TILING_KEY_IS(108)) {
+    mega_gdn_opt::RunUpfrontCoalescedV4<true, true, 3>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),
+        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV, packed);
+  } else if (TILING_KEY_IS(109)) {
+    mega_gdn_opt::RunUpfrontCoalescedV4<true, true, 4>(
+        pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),
+        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV, packed);
   } else if (TILING_KEY_IS(111)) {
     mega_gdn_opt::RunUpfrontCoalescedV4<false, true>(
         pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),
-        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV);
+        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV, packed);
   } else if (TILING_KEY_IS(104)) {
     mega_gdn_opt::RunUpfrontPureV6<true>(
         pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),
-        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV);
+        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV, packed);
   } else if (TILING_KEY_IS(114)) {
     mega_gdn_opt::RunUpfrontPureV6<false>(
         pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),
-        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV);
+        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV, packed);
   } else if (TILING_KEY_IS(102)) {
     mega_gdn_opt::RunUpfrontCoalescedV4<true, false>(
         pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),
-        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV);
+        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV, packed);
   } else if (TILING_KEY_IS(112)) {
     mega_gdn_opt::RunUpfrontCoalescedV4<false, false>(
         pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),
-        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV);
+        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV, packed);
   } else if (TILING_KEY_IS(103)) {
     mega_gdn_opt::RunMultiGrpStreamV4<true>(
         pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),
-        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV);
+        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV, packed);
   } else if (TILING_KEY_IS(113)) {
     mega_gdn_opt::RunMultiGrpStreamV4<false>(
         pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),
-        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV);
+        pRI, pWI, pNW, pCO, pCSO, reinterpret_cast<__gm__ float*>(ssmStateOut), pOut, B, NK, NV, packed);
   } else if (TILING_KEY_IS(2001)) {
     mega_gdn_opt::RunSplitIndices<true>(
         pQkv, pZ, pB, pA, pCW, pCS, pAL, pDT, reinterpret_cast<__gm__ float*>(ssmState),

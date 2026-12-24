@@ -410,6 +410,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
         GdnPrefillFrontendTilingData frontend_tiling{};
         frontend_tiling.num_heads = num_heads;
         frontend_tiling.num_key_heads = num_key_heads;
+        frontend_tiling.workers = tiling_data.vector_task_count;
         if (use_stream_windows) {
             const uint32_t wt = static_cast<uint32_t>(win_tokens);
             const uint32_t tbs = (wt + token_core_budget - 1) / token_core_budget;
@@ -512,7 +513,7 @@ extern "C" __global__ __aicore__ void GDN_KERNEL_NAME(
                 ssm_state_read_indices_ptr,
                 static_cast<int64_t>(tiling_data.ssm_state_slots),
                 carry_in_fp32, carry_out_fp32);
-        } else if (TILING_KEY_IS(100)) {
+        } else if (TILING_KEY_IS(100) || TILING_KEY_IS(103) || TILING_KEY_IS(104)) {
             qwen35_e2e_pto::mega_kernel_impl<true, true, true, false, true, false, float>(
                 q_ptr, k_ptr, v_ptr, g_ptr, beta_compute_ptr, mask_lower_ptr,
                 mask_full_ptr, minus_identity_compute_ptr, win_cu_ptr,
