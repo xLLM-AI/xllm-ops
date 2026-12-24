@@ -1368,6 +1368,12 @@ add_gamma_add_rms_norm_impl_npu(const at::Tensor& x1,
   return std::make_tuple(y, rstd, x);
 }
 
+at::Tensor sigmoid_mul_impl_npu(const at::Tensor& x, const at::Tensor& gate) {
+  at::Tensor out = at::empty_like(x);
+  EXEC_NPU_CMD(aclnnSigmoidMul, x, gate, out);
+  return out;
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> split_qkv_norm_rope_impl_npu(
     const at::Tensor& qkv,
     const at::Tensor& q_gamma,
@@ -3361,6 +3367,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("add_gamma_add_rms_norm",
         &add_gamma_add_rms_norm_impl_npu,
         "add_gamma_add_rms_norm");
+  m.def("sigmoid_mul",
+        &sigmoid_mul_impl_npu,
+        "sigmoid_mul");
   m.def("split_qkv_norm_rope",
         &split_qkv_norm_rope_impl_npu,
         "split_qkv_norm_rope");

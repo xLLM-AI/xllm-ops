@@ -323,6 +323,11 @@ def add_gamma_add_rms_norm_npu(x1, x2, x3, gamma, eps=1e-6,
         x1, x2, x3, gamma, eps, add_gamma_offset)
 
 
+# sigmoid_mul: out = x * sigmoid(gate), bf16 2-D, gate [M,N] or [M,1].
+def sigmoid_mul_npu(x, gate):
+    return custom_ops_lib.sigmoid_mul(x, gate)
+
+
 # split_qkv_norm_rope: fused SplitQKV + QK-RMSNorm + RoPE (NeoX half-split).
 #   qkv:[B,S,(Nq+2*Nk)*D+tail], gamma:[D], cos/sin:[B,S,rope_stride].
 #   Returns (q, k, v): BSND [B,S,H*D] or BNSD [B,H,S,D] when layout_bnsd=True.
