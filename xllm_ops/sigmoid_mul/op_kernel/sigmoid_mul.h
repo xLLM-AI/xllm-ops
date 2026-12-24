@@ -9,6 +9,11 @@
 #ifndef SIGMOID_MUL_H
 #define SIGMOID_MUL_H
 
+#if (defined(__NPU_ARCH__) && (__NPU_ARCH__ == 3510)) || \
+    (defined(__CCE_AICORE__) && (__CCE_AICORE__ == 310))
+#include "arch35/sigmoid_mul_vf.h"
+#else
+
 #include <type_traits>
 #include "kernel_operator.h"
 #include "kernel_tiling/kernel_tiling.h"
@@ -321,4 +326,5 @@ __aicore__ inline void SigmoidMul<T, MODE>::CopyOutChunk(int64_t offset, int64_t
 }
 
 } // namespace NsSigmoidMul
+#endif // arch35 / arch22
 #endif // SIGMOID_MUL_H

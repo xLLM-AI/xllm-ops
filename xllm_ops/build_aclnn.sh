@@ -407,6 +407,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "ecr_routing_normalize_compact"
         "ecr_expert_selection_threshold"
         "ecr_token_routing_statistics"
+        "sigmoid_mul"
         "xllm_chunk_kda_fwd_prepare"
         "pre_process_fwd_kernel_merged"
         "merge_fwd_bwd_kernel"
