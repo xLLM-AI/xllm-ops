@@ -72,40 +72,72 @@ static ge::graphStatus TilingFunc(gert::TilingContext* ctx) {
 
   t.cinOpt = t.coutOpt = c;
   t.groupOpt = t.singleCoreGroupOpt = 1;
-  // 160x160 L0 tile with a 96-wide K slice. Pick the largest L1 K blocking
-  // (kAL1 in 144-element channel/kernel groups, kBL1 in 16-channel blocks)
-  // that fits next to the other buffers in the 512KB L1. A 480-wide weight
-  // ring reduces MTE2 reload pressure the most on A3; fall back to 288 when
-  // the activation buffer needs the space.
-  constexpr uint32_t kM0 = 160;
-  constexpr uint32_t kN0 = 160;
-  constexpr uint32_t kK0 = 96;
-  t.mL0 = t.mAL1 = kM0;
-  t.nL0 = t.nBL1 = kN0;
-  t.kL0 = kK0;
-  t.pBufferFlag = 27;
-  t.bl1BypassFlag = 0;
   const uint64_t alignK = static_cast<uint64_t>(c) * 27;
   const uint64_t wo = static_cast<uint64_t>(w) - 2;
   const uint64_t singleCoreM = static_cast<uint64_t>(h - 2) * wo;
-  const uint64_t hoAL1Max = std::min<uint64_t>(kM0, singleCoreM) / wo + 2;
-  const uint64_t hiAL1Max = std::min<uint64_t>(hoAL1Max - 1 + 3, h);
+  // Keep one full plane per core for 24 frames. Share shorter batches
+  // across the same 24 A3 cube cores by splitting the linear output-M range
+  // on 16-row fractal boundaries.
+  uint64_t stripes = std::min<uint64_t>(24 / frames, h - 2);
+  const uint64_t totalFrac = (singleCoreM + 15) / 16;
+  stripes = std::min<uint64_t>(stripes, totalFrac);
+  if (stripes == 0) stripes = 1;
+  const uint64_t maxCoreM = ((totalFrac + stripes - 1) / stripes) * 16;
+
+  // 160x160 L0 tile with a 96-wide K slice by default. Pick the largest L1
+  // K blocking (kAL1 in 144-element channel/kernel groups, kBL1 in
+  // 16-channel blocks) that fits next to the other buffers in the 512KB L1.
+  // A 480-wide weight ring reduces MTE2 reload pressure the most on A3;
+  // fall back to 288 when the activation buffer needs the space.
+  constexpr uint32_t kN0 = 160;
+  uint32_t kM0 = 160;
+  uint32_t kK0 = 96;
+  uint32_t kAL1 = 0;
+  uint32_t kBL1 = 480;
+  bool tuned = false;
+  // Single-frame batches have one M block per core, so a finer K0 slice
+  // overlaps MTE1/MAC better when two N blocks stream weights. A 192-row
+  // tile also removes one weight reload when M exceeds three base tiles.
+  if (frames == 1 && c == 320) {
+    kK0 = 80;
+    kAL1 = 720;
+    tuned = true;
+  } else if (frames == 1 && c < 320 && maxCoreM > 3 * 160) {
+    kM0 = 192;
+    kK0 = 80;
+    kAL1 = 720;
+    tuned = true;
+  }
   auto l1Fits = [&](uint64_t kal1, uint64_t kbl1) {
+    const uint64_t hoAL1Max = std::min<uint64_t>(kM0, singleCoreM) / wo + 2;
+    const uint64_t hiAL1Max =
+        std::min<uint64_t>(hoAL1Max - 1 + 3, static_cast<uint64_t>(h));
     const uint64_t al1 = (kal1 / 144) * 16 * hiAL1Max * w * 2;
     const uint64_t bl1 = static_cast<uint64_t>(kN0) * kbl1 * 2;
     const uint64_t aligned = 2 * (((al1 + 31) / 32) * 32) +
                              2 * (((bl1 + 31) / 32) * 32) + 4096;
     return aligned <= 512000;
   };
-  const std::pair<uint32_t, uint32_t> candidates[] = {
-      {864, 480}, {576, 480}, {864, 288}, {576, 288}, {288, 288}};
-  for (const auto& cand : candidates) {
-    if (l1Fits(cand.first, cand.second)) {
-      t.kAL1 = cand.first;
-      t.kBL1 = cand.second;
-      break;
+  if (!tuned || !l1Fits(kAL1, kBL1)) {
+    kM0 = 160;
+    kK0 = 96;
+    const std::pair<uint32_t, uint32_t> candidates[] = {
+        {864, 480}, {576, 480}, {864, 288}, {576, 288}, {288, 288}};
+    for (const auto& cand : candidates) {
+      if (l1Fits(cand.first, cand.second)) {
+        kAL1 = cand.first;
+        kBL1 = cand.second;
+        break;
+      }
     }
   }
+  t.mL0 = t.mAL1 = kM0;
+  t.nL0 = t.nBL1 = kN0;
+  t.kL0 = kK0;
+  t.kAL1 = kAL1;
+  t.kBL1 = kBL1;
+  t.pBufferFlag = 27;
+  t.bl1BypassFlag = 0;
   t.kAL1Tail = alignK % t.kAL1 ? alignK % t.kAL1 : t.kAL1;
   t.kBL1Tail = alignK % t.kBL1 ? alignK % t.kBL1 : t.kBL1;
   t.kBL1DivK0 = t.kBL1 / 16;
@@ -122,9 +154,6 @@ static ge::graphStatus TilingFunc(gert::TilingContext* ctx) {
   std::memcpy(raw, &t, sizeof(t));
   data.set_descriptor(raw);
 
-  // Keep one full plane per core for 24 frames. Share shorter batches
-  // across the same 24 A3 cube cores by splitting output rows.
-  const auto stripes = std::min(24 / frames, h - 2);
   data.set_stripes(stripes);
   ctx->SetBlockDim(frames * stripes);
   ctx->SetTilingKey(0);
