@@ -126,6 +126,93 @@ static __aicore__ __attribute__((noinline)) void RunZeroScale(
   }
 }
 
+// A finite BF16 product is an integer multiple of 2^-266 with magnitude
+// below 2^256. Seventeen 32-bit words hold the signed sum of 128 such
+// products and the difference between two sums.
+struct WideDot {
+  static constexpr int kWords = 17;
+  uint32_t words[kWords]{};
+
+  __aicore__ inline void AddProduct(uint16_t left, uint16_t right) {
+    const uint32_t leftExponent = (left >> 7) & 0xff;
+    const uint32_t rightExponent = (right >> 7) & 0xff;
+    const uint32_t leftSignificand = (left & 0x7f) + (leftExponent ? 128 : 0);
+    const uint32_t rightSignificand =
+        (right & 0x7f) + (rightExponent ? 128 : 0);
+    const uint32_t shift = (leftExponent ? leftExponent - 1 : 0) +
+                           (rightExponent ? rightExponent - 1 : 0);
+    uint64_t carry = static_cast<uint64_t>(leftSignificand * rightSignificand)
+                     << (shift % 32);
+    const bool subtract = ((left ^ right) & 0x8000) != 0;
+    for (int i = shift / 32; carry != 0 && i < kWords; ++i) {
+      const uint32_t part = static_cast<uint32_t>(carry);
+      const uint32_t previous = words[i];
+      if (subtract) {
+        words[i] = previous - part;
+        carry = (carry >> 32) + (previous < part);
+      } else {
+        words[i] = previous + part;
+        carry = (carry >> 32) + (words[i] < previous);
+      }
+    }
+  }
+
+  __aicore__ inline bool GreaterThan(const WideDot& other) const {
+    const uint32_t sign = words[kWords - 1] >> 31;
+    const uint32_t otherSign = other.words[kWords - 1] >> 31;
+    if (sign != otherSign) {
+      return sign < otherSign;
+    }
+    for (int i = kWords - 1; i >= 0; --i) {
+      if (words[i] != other.words[i]) {
+        return words[i] > other.words[i];
+      }
+    }
+    return false;
+  }
+
+  // Subtract in fixed point before rescaling. Converting the two logits to
+  // FP32 first would lose small gaps between otherwise large equal terms.
+  __aicore__ inline float ScaledGap(const WideDot& smaller,
+                                    uint32_t scaleBits) const {
+    uint32_t previous = 0;
+    uint32_t high = 0;
+    uint32_t next = 0;
+    uint64_t borrow = 0;
+    int top = -1;
+    for (int i = 0; i < kWords; ++i) {
+      const uint64_t subtrahend =
+          static_cast<uint64_t>(smaller.words[i]) + borrow;
+      const uint32_t word = static_cast<uint32_t>(words[i] - subtrahend);
+      borrow = words[i] < subtrahend;
+      if (word != 0) {
+        top = i;
+        high = word;
+        next = previous;
+      }
+      previous = word;
+    }
+    if (top < 0) {
+      return 0.0f;
+    }
+    const int exponent =
+        32 * top - 266 + static_cast<int>(scaleBits >> 23) - 127;
+    if (exponent >= 7) {
+      return 128.0f;
+    }
+    if (exponent < -126) {
+      return 0.0f;
+    }
+    const float scaleSignificand =
+        __builtin_bit_cast(float, 0x3f800000U | (scaleBits & 0x7fffffU));
+    const float powerOfTwo =
+        __builtin_bit_cast(float, static_cast<uint32_t>(exponent + 127) << 23);
+    const float leadingWords =
+        static_cast<float>(high) + static_cast<float>(next) * 0x1p-32f;
+    return leadingWords * scaleSignificand * powerOfTwo;
+  }
+};
+
 // Only nonpositive exponents are evaluated. A discarded term below exp(-80)
 // cannot affect a BF16 result at the accuracy required by this operator.
 __aicore__ inline float Weight(float exponent,
@@ -182,9 +269,11 @@ static __aicore__ __attribute__((noinline)) void Run(
     const int32_t dim = tiling.headDim;
     const int32_t step = tiling.usedCoreNum * 2;
     const int32_t core = GetBlockIdx();
-    const float magnitude = scale < 0 ? -scale : scale;
+    const uint32_t scaleBits =
+        __builtin_bit_cast(uint32_t, scale) & 0x7fffffffU;
+    const uint16_t scoreSign = scale < 0 ? 0x8000 : 0;
     const auto scalar = LocalTensor<float>(TPosition::VECCALC, 0, 8);
-    const auto queryRow = LocalTensor<float>(TPosition::VECCALC, 32, 128);
+    const auto queryRow = LocalTensor<uint16_t>(TPosition::VECCALC, 32, 128);
     const auto accumulated = LocalTensor<float>(TPosition::VECCALC, 544, 128);
     const auto outputRow =
         LocalTensor<bfloat16_t>(TPosition::VECCALC, 1056, 128);
@@ -210,10 +299,10 @@ static __aicore__ __attribute__((noinline)) void Run(
           const int64_t queryBase = ((first + row) * 8 + head) * dim;
           const int64_t kvHead = head / tiling.kvGroup;
           for (int32_t d = 0; d < dim; ++d) {
-            queryRow.SetValue(d, WidenBf16(q.GetValue(queryBase + d)));
+            queryRow.SetValue(d, q.GetValue(queryBase + d) ^ scoreSign);
             accumulated.SetValue(d, 0.0f);
           }
-          float maximum = 0.0f;
+          WideDot maximum;
           float denominator = 0.0f;
           for (int32_t j = 0; j < visibleCount; ++j) {
             const int32_t col = j < prefixEnd ? j : logicalRow;
@@ -225,19 +314,17 @@ static __aicore__ __attribute__((noinline)) void Run(
             const int64_t kvBase = (token * tiling.numKVHeads + kvHead) * dim;
             const auto& keys = fromCache ? kc : k;
             const auto& values = fromCache ? vc : v;
-            float dot = 0.0f;
+            WideDot score;
             for (int32_t d = 0; d < dim; ++d) {
-              dot +=
-                  queryRow.GetValue(d) * WidenBf16(keys.GetValue(kvBase + d));
+              score.AddProduct(queryRow.GetValue(d), keys.GetValue(kvBase + d));
             }
-            const float score = scale < 0 ? -dot : dot;
-            // Subtract the running maximum in unscaled score units before
-            // multiplying by |scale|. Even -Inf is a valid exponent here.
-            const bool updateMax = j == 0 || score > maximum;
-            const float difference =
-                updateMax ? maximum - score : score - maximum;
-            const float weight =
-                j == 0 ? 0.0f : Weight(difference * magnitude, scalar);
+            const bool updateMax = j == 0 || score.GreaterThan(maximum);
+            float weight = 0.0f;
+            if (j != 0) {
+              const float gap = updateMax ? score.ScaledGap(maximum, scaleBits)
+                                          : maximum.ScaledGap(score, scaleBits);
+              weight = Weight(-gap, scalar);
+            }
             const float oldWeight = updateMax ? weight : 1.0f;
             const float newWeight = updateMax ? 1.0f : weight;
             for (int32_t d = 0; d < dim; ++d) {
@@ -246,7 +333,9 @@ static __aicore__ __attribute__((noinline)) void Run(
                   d, oldWeight * accumulated.GetValue(d) + newWeight * element);
             }
             denominator = oldWeight * denominator + newWeight;
-            maximum = updateMax ? score : maximum;
+            if (updateMax) {
+              maximum = score;
+            }
           }
           for (int32_t d = 0; d < dim; ++d) {
             accumulated.SetValue(d, accumulated.GetValue(d) / denominator);

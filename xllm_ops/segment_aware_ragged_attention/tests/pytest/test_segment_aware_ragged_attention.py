@@ -73,3 +73,61 @@ def test_zero_scale_ignores_overflowing_scores(
         result = compare(actual, reference, rule2)
 
     assert result["passed"], result
+
+
+@pytest.mark.parametrize(
+    "head_dim,kv_group,requests,scale",
+    [
+        pytest.param(32, 1, [[8, 3, 2, 5, 6, 0]], 2.0**64, id="stream"),
+        pytest.param(128, 4, [[520, 3, 4, 5, 6, 512]], -(2.0**127), id="paged-prefix"),
+        pytest.param(
+            128, 2, [[9, 5, 2, 7, 11, 0], [8, 4, 2, 3, 6, 0]],
+            2.0**127, id="heterogeneous-batch",
+        ),
+        pytest.param(128, 8, [[8, 3, 4, 5, 6, 0]], -(2.0**64), id="paired"),
+    ],
+)
+def test_extreme_scale_preserves_tied_scores(
+    head_dim, kv_group, requests, scale, aclnn_runner
+):
+    case = {"head_dim": head_dim, "kv_group": kv_group, "requests": requests}
+    with torch.inference_mode():
+        inputs = make_inputs(case, CATALOG["input_seed"])
+        large = torch.finfo(torch.bfloat16).max if kv_group == 8 else 2.0**66
+        inputs[0].fill_(large)
+        inputs[1].fill_(large)
+        inputs[7].fill_(large)
+        inputs[-1].fill_(scale)
+        assert torch.isinf(torch.dot(inputs[0][0, 0].float(), inputs[1][0, 0].float()))
+
+        reference, rule2 = attention(inputs)
+        actual = run_on_device(aclnn_runner, inputs)
+        result = compare(actual, reference, rule2)
+
+    assert result["passed"], result
+
+
+def test_extreme_scale_preserves_score_after_cancellation(aclnn_runner):
+    case = {"head_dim": 32, "kv_group": 4, "requests": [[8, 3, 2, 5, 6, 0]]}
+    with torch.inference_mode():
+        inputs = make_inputs(case, CATALOG["input_seed"])
+        query, key = inputs[:2]
+        tiny = 2.0**-32
+        query.zero_()
+        key.zero_()
+        query[..., 1] = tiny
+        key[::2, :, 1] = tiny
+        key[1::2, :, 1] = -tiny
+        inputs[-1].fill_(2.0**64)
+        reference, rule2 = attention(inputs)
+
+        # The large products cancel in exact arithmetic, leaving logits ±1.
+        large = 2.0**66
+        query[..., 0] = large
+        query[..., 2] = large
+        key[..., 0] = large
+        key[..., 2] = -large
+        actual = run_on_device(aclnn_runner, inputs)
+        result = compare(actual, reference, rule2)
+
+    assert result["passed"], result
