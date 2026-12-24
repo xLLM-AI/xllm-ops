@@ -43,6 +43,18 @@ extern "C" __global__ __aicore__ void segment_aware_ragged_attention(
   GlobalTensor<float> scaleInput;
   scaleInput.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(smScale));
   const float scaleValue = scaleInput.GetValue(0);
+  if (scaleValue == 0.0f) {
+    SaraStableScale::RunZeroScale(value,
+                                  qSeqStarts,
+                                  segmentOffsets,
+                                  segmentRules,
+                                  prefixLens,
+                                  valueCache,
+                                  blockTable,
+                                  output,
+                                  tilingData);
+    return;
+  }
   if (!TILING_KEY_IS(3) && (scaleValue >= SaraStableScale::kScaleThreshold ||
                             scaleValue <= -SaraStableScale::kScaleThreshold)) {
     SaraStableScale::Run(query,

@@ -41,3 +41,35 @@ def test_segment_aware_ragged_attention(case, aclnn_runner, record_property):
     for name, value in result.items():
         record_property(name, value)
     assert result["passed"], result
+
+
+@pytest.mark.parametrize(
+    "head_dim,kv_group,requests,scale",
+    [
+        pytest.param(32, 1, [[8, 3, 2, 5, 6, 0]], 0.0, id="stream"),
+        pytest.param(128, 4, [[520, 3, 4, 5, 6, 512]], -0.0, id="paged-prefix"),
+        pytest.param(
+            128, 2, [[9, 5, 2, 7, 11, 0], [8, 4, 2, 3, 6, 0]],
+            0.0, id="heterogeneous-batch",
+        ),
+        pytest.param(128, 8, [[8, 3, 4, 5, 6, 0]], -0.0, id="paired"),
+    ],
+)
+def test_zero_scale_ignores_overflowing_scores(
+    head_dim, kv_group, requests, scale, aclnn_runner
+):
+    case = {"head_dim": head_dim, "kv_group": kv_group, "requests": requests}
+    with torch.inference_mode():
+        inputs = make_inputs(case, CATALOG["input_seed"])
+        large = 2.0**66
+        inputs[0].fill_(large)
+        inputs[1].fill_(large)
+        inputs[7].fill_(large)
+        inputs[-1].fill_(scale)
+        assert torch.isinf(torch.dot(inputs[0][0, 0].float(), inputs[1][0, 0].float()))
+
+        reference, rule2 = attention(inputs)
+        actual = run_on_device(aclnn_runner, inputs)
+        result = compare(actual, reference, rule2)
+
+    assert result["passed"], result
