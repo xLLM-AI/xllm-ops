@@ -6,11 +6,13 @@
 
 #include "kernel_operator.h"
 #include "qkv_projection_rmsnorm_rope_gate_common.h"
+#include "qkv_projection_rmsnorm_rope_gate_stream.h"
 #include "qkv_a2a_window.h"
 
 #include "catlass/arch/arch.hpp"
 #include "catlass/arch/resource.hpp"
 #include "catlass/gemm/block/block_mmad.hpp"
+#include "catlass/gemm/block/block_mmad_stream.hpp"
 #include "catlass/gemm/dispatch_policy.hpp"
 #include "catlass/gemm/gemm_type.hpp"
 #include "catlass/layout/layout.hpp"
@@ -35,6 +37,7 @@ struct QkvLaunchParams {
   int32_t worldSize;
   int32_t call_tag;
   int32_t dbgFlags;
+  int32_t weightNz;
 };
 
 // One produced head tile belongs to one of these; `head` indexes the Q heads or the KV heads.
@@ -50,6 +53,18 @@ constexpr int32_t kDbgProgress = 256;    // every Vector block: phase markers in
 constexpr int32_t kSubTileRows = 64;
 // Upper bound on the chunks a call is split into.
 constexpr int32_t kMaxChunks = 64;
+// Chunks of the resident plan (see the class comment): the copy-out of a chunk overlaps the
+// multiply-adds of the chunks behind it, so only the last one is copied out after the Cube.
+constexpr int32_t kResidentChunks = 4;
+// Whether calls that fit take the resident plan; off, every call goes chunk by chunk. The plan
+// shortens a call only with the NZ weight (about 60 us at 2606 rows per rank) and has been
+// checked at the operator level only, so it is off until the model and cross-host runs pass.
+constexpr bool kResidentPlan = false;
+// Where the tokens of a Vector block live in UB while it keeps processing tiles (the tiles and
+// their post-processing use the first 150 KiB).
+constexpr int32_t kTokenUbBytes = 160 * 1024;
+// Units of the copy-out that a Vector block copies between two of its tiles.
+constexpr int64_t kCopyUnitsPerVisit = 4;
 // Planes (64 rows x 128 columns) of one peer held in UB while a chunk is copied out.
 constexpr int32_t kMaxPlanes = 6;
 
@@ -60,6 +75,14 @@ constexpr int32_t kMaxPlanes = 6;
 // head is written to the rank that owns it after the Ulysses head-scatter all-to-all: into that
 // rank's output tensor directly when it is this rank, otherwise into its HCCL window, from where
 // the owner copies it out. The window holds one chunk of rows at a time.
+// When the data of a whole call fits into the window at once (the resident plan), the rows are
+// split into a few chunks that all stay there: every Vector block announces a chunk as soon as
+// it has written its part of it, and copies its share of a peer's chunk out as soon as that has
+// arrived, between two of its tiles. So the copy-out of every chunk but the last overlaps the
+// multiply-adds of the rows behind it. Each block returns the "consumed" token of a chunk as
+// soon as its share of it is out; the wait for the peers' tokens of the last chunk, at the end,
+// then covers every chunk: nothing else may write into this rank's window slots (not the next
+// call, nor another operator on the same communicator) before every peer has read them.
 template <int32_t TileM, int32_t TileN, int32_t TileK, bool ReferenceHeads>
 class QkvgCv final {
  public:
@@ -91,6 +114,9 @@ class QkvgCv final {
     int32_t world = 1;
     int32_t call_tag = 1;
     int32_t dbg_flags = 0;
+    // The weight is in the fractal NZ storage (as torch_npu's npu_format_cast leaves it) rather
+    // than row-major.
+    bool weight_nz = false;
   };
   template <int32_t Core = g_coreType>
   CATLASS_DEVICE void operator()(const QkvLaunchParams& launch) {
@@ -102,6 +128,7 @@ class QkvgCv final {
         ReferenceHeads ? kReferenceKvHeads : launch.kvHeads,
         ReferenceHeads ? kReferenceColumns : launch.columns,
         launch.kShift, launch.worldSize, launch.call_tag, launch.dbgFlags,
+        launch.weightNz != 0,
     };
     if constexpr (Core == AscendC::AIC) {
       cube(p);
@@ -140,14 +167,93 @@ class QkvgCv final {
     return offset | ((index % 2) ? 256U : 0U);
   }
 
+  // Whether any tile follows the reordered K of the installed MatMulV2 (see native_k_order). Those
+  // tiles keep the ping-pong block, which reproduces that order. It reads the weight row by row,
+  // so a weight in the fractal NZ storage keeps the usual order instead.
+  static CATLASS_DEVICE bool ShiftedK(const Params& p) {
+    return !p.weight_nz && p.k_shift != 0 &&
+           (p.rows <= 48 || p.rows == 737 || p.rows == 738 || p.rows == 807 || p.rows == 808);
+  }
+
   CATLASS_DEVICE void cube(const Params& p) {
-    if (p.k_shift != 0 && p.rows <= 48) {
-      cube_tiles<64>(p);
+    if (ShiftedK(p)) {
+      if (p.rows <= 48) {
+        cube_tiles<64>(p);
+      } else {
+        cube_tiles<128>(p);
+      }
+    } else if (p.weight_nz) {
+      cube_stream<true>(p);
     } else {
-      cube_tiles<128>(p);
+      cube_stream<false>(p);
     }
   }
 
+  // Output tiles of kStreamN columns in one stream (BlockMmadStream): A of every K stage is loaded
+  // once for two 128-column accumulators, and the first stages of the next tile are on their way
+  // while the current tile is still being multiplied.
+  // WeightNz: the weight is in the fractal NZ storage, one plain copy per K stage lands it in L1
+  // in the layout of the tile; otherwise it is row-major and every column of a K stage is a
+  // separate 2 * kStreamK-byte run.
+  template <bool WeightNz>
+  CATLASS_DEVICE void cube_stream(const Params& p) {
+    using namespace qkvrg;
+    using Stream = Catlass::Gemm::Block::BlockMmadStream<
+        kStreamStagesA, kStreamStagesB, WeightNz,
+        Catlass::GemmShape<TileM, kStreamN, kStreamK>,
+        Catlass::GemmShape<TileM, kStreamN, 64>, A, B, C>;
+    using StreamTile = typename Stream::Tile;
+    AscendC::GlobalTensor<bfloat16_t> workspace;
+    workspace.SetGlobalBuffer(
+        reinterpret_cast<__gm__ bfloat16_t*>(p.workspace));
+    const Catlass::layout::RowMajor layout_a(p.rows, 6144);
+    const Catlass::layout::ColumnMajor layout_b(6144, p.projection_columns);
+    const Catlass::layout::RowMajor layout_c(TileM, kStreamN);
+    Stream stream(resource_, layout_a, layout_b, 6144);
+    const int32_t core = AscendC::GetBlockIdx();
+    const int32_t core_count = AscendC::GetBlockNum();
+    const int64_t row_tiles = RowTiles(p);
+    const int32_t column_tiles = (p.projection_columns + kStreamN - 1) / kStreamN;
+    const int64_t tasks = row_tiles * column_tiles;
+    int32_t iteration = 0;
+    for (int64_t task = core; task < tasks; task += core_count, ++iteration) {
+      const StreamTile tile = StreamTileOf<StreamTile>(p, task, column_tiles);
+      const int64_t following = task + core_count;
+      StreamTile next{};
+      if (following < tasks) {
+        next = StreamTileOf<StreamTile>(p, following, column_tiles);
+      }
+      stream.Compute(tile, following < tasks, next);
+      const int32_t slot = iteration % 2;
+      // The accumulators go into this tile's slot: wait until both Vector subcores have copied
+      // the tile that was stored there out.
+      AscendC::CrossCoreWaitFlag(2 + slot);
+      stream.Store(tile, workspace[(core * 2 + slot) * TileM * kStreamN], layout_c);
+      AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(slot);
+    }
+    AscendC::CrossCoreWaitFlag(2);
+    AscendC::CrossCoreWaitFlag(3);
+    AscendC::PipeBarrier<PIPE_ALL>();
+  }
+
+  // Output tile `task` of a kStreamN stream: its operands and valid extents.
+  template <class StreamTile>
+  static CATLASS_DEVICE StreamTile StreamTileOf(const Params& p, int64_t task,
+                                                 int32_t column_tiles) {
+    using namespace qkvrg;
+    const int32_t row = static_cast<int32_t>((task / column_tiles) * TileM);
+    const int32_t column = static_cast<int32_t>((task % column_tiles) * kStreamN);
+    StreamTile tile{};
+    tile.a = p.x + static_cast<int64_t>(row) * 6144 * sizeof(bfloat16_t);
+    tile.b = p.w + static_cast<int64_t>(column) * 6144 * sizeof(bfloat16_t);
+    tile.column = column;
+    tile.rows = p.rows - row < TileM ? p.rows - row : TileM;
+    tile.columns = p.projection_columns - column < kStreamN ? p.projection_columns - column
+                                                            : kStreamN;
+    return tile;
+  }
+
+  // Tiles of the K order of the installed MatMulV2, one 128-column tile per task.
   template <int32_t ComputeN>
   CATLASS_DEVICE void cube_tiles(const Params& p) {
     using NativeL1 = Catlass::GemmShape<TileM, ComputeN, TileK>;
@@ -250,6 +356,37 @@ class QkvgCv final {
            static_cast<int64_t>(QueryLocal(p) + 2 * KvLocal(p)) * 128;
   }
 
+  // Resident plan (see the class comment): possible when the slots of a whole call fit into the
+  // window at once; the call then gets up to kResidentChunks chunks. Sets the chunking and the
+  // peer whose chunks this block copies out.
+  CATLASS_DEVICE bool PlanResident(const Params& p) {
+    const int64_t tiles = RowTiles(p);
+    if (static_cast<int64_t>(p.world) * tiles * TileM * SlotRowBytes(p) > window_.capacity()) {
+      return false;
+    }
+    chunk_count_ = tiles < kResidentChunks ? static_cast<int32_t>(tiles) : kResidentChunks;
+    tiles_per_chunk_ = static_cast<int32_t>((tiles + chunk_count_ - 1) / chunk_count_);
+    // The rounding up may leave the last of those chunks without a tile: five tiles in four chunks
+    // give two tiles per chunk, which three chunks hold. Every announced chunk has rows.
+    chunk_count_ = static_cast<int32_t>((tiles + tiles_per_chunk_ - 1) / tiles_per_chunk_);
+    source_ = window_.index() % (p.world - 1);
+    return true;
+  }
+
+  // First element of the chunk slots in a window: the slots of the chunks before `chunk` in the
+  // resident plan, where every chunk of the call keeps its own slots until it has been copied
+  // out; without it every chunk reuses the first slots.
+  CATLASS_DEVICE int64_t Slots0(const Params& p, int32_t chunk) const {
+    int64_t offset = 0;
+    if (!resident_) {
+      return offset;
+    }
+    for (int32_t c = 0; c < chunk; ++c) {
+      offset += static_cast<int64_t>(p.world) * SlotElements(p, c);
+    }
+    return offset;
+  }
+
   // First plane of a head kind inside a slot: the Q planes, then the K planes, then the V planes.
   static CATLASS_DEVICE int32_t FirstPlane(const Params& p, HeadKind kind) {
     return kind == HeadKind::kQuery ? 0
@@ -257,64 +394,157 @@ class QkvgCv final {
                                      : QueryLocal(p) + KvLocal(p);
   }
 
-  // Copies one chunk of every peer's slot from this rank's window into the output tensors.
-  // A unit is one 64-row group of one plane kind (Q, K or V) of one peer; the Q planes of a row
-  // group are interleaved into the [row, head, dim] layout on the way out.
-  CATLASS_DEVICE void StageChunk(const Params& p) {
+  // Units of one peer in a chunk: one 64-row group of each plane kind (Q, K or V).
+  CATLASS_DEVICE int64_t UnitsPerPeer(const Params& p, int32_t chunk) const {
+    return static_cast<int64_t>((ChunkRows(p, chunk) + kSubTileRows - 1) / kSubTileRows) * 3;
+  }
+
+  // Copies one unit of chunk `chunk` of peer `peer` (counted without this rank) from this rank's
+  // window into the output tensors. A unit is one 64-row group of one plane kind (Q, K or V);
+  // `unit / 3` is the row group and `unit % 3` the kind, both counted within that peer. The Q
+  // planes of a row group are interleaved into the [row, head, dim] layout on the way out.
+  CATLASS_DEVICE void CopyUnit(const Params& p, int32_t chunk, int64_t unit, int32_t peer) {
     const int32_t query_local = QueryLocal(p);
     const int32_t kv_local = KvLocal(p);
-    const int32_t rows = ChunkRows(p, chunk_);
-    const int32_t groups = (rows + kSubTileRows - 1) / kSubTileRows;
-    const int64_t slot = SlotElements(p, chunk_);
-    const int64_t units = static_cast<int64_t>(p.world - 1) * groups * 3;
+    const int32_t rows = ChunkRows(p, chunk);
+    const int64_t slot = SlotElements(p, chunk);
     AscendC::GlobalTensor<bfloat16_t> window;
     window.SetGlobalBuffer(window_.DataWindow(window_.rank()));
     auto planes = resource_.ubBuf.template GetBufferByByte<bfloat16_t>(0);
     constexpr int32_t plane_elements = kSubTileRows * 128;
-    const int32_t index = window_.index();
-    const int32_t count = window_.count();
-    for (int64_t unit = index; unit < units; unit += count) {
-      const int32_t kind = static_cast<int32_t>(unit % 3);
-      const int64_t group = unit / 3 % groups;
-      const int64_t peer = unit / (3 * groups);
-      // Peers are enumerated without this rank.
-      const int32_t source = peer >= rank_ ? static_cast<int32_t>(peer) + 1
-                                           : static_cast<int32_t>(peer);
-      const int32_t row = static_cast<int32_t>(group) * kSubTileRows;
-      const int32_t count_rows = rows - row < kSubTileRows ? rows - row : kSubTileRows;
-      const int32_t heads = kind == 0 ? query_local : kv_local;
-      const int64_t source_base =
-          static_cast<int64_t>(source) * slot +
-          static_cast<int64_t>(FirstPlane(p, static_cast<HeadKind>(kind))) * rows * 128 +
-          static_cast<int64_t>(row) * 128;
-      AscendC::GlobalTensor<bfloat16_t> output;
-      output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(
-          kind == 0 ? p.qk : kind == 1 ? p.v : p.prepared_v));
-      const int64_t out_row = static_cast<int64_t>(source) * p.rows + ChunkRow0(chunk_) + row;
-      const int64_t row_elements = static_cast<int64_t>(heads) * 128;
-      const AscendC::DataCopyParams load{static_cast<uint16_t>(count_rows), 8, 0, 0};
-      const AscendC::DataCopyParams store{
-          static_cast<uint16_t>(count_rows), 8, 0, static_cast<uint16_t>((heads - 1) * 8)};
-      // At most six 16 KB planes in UB at a time (a peer owns up to 24 Q planes at world size 2).
-      for (int32_t base = 0; base < heads; base += kMaxPlanes) {
-        const int32_t batch = heads - base < kMaxPlanes ? heads - base : kMaxPlanes;
-        for (int32_t plane = 0; plane < batch; ++plane) {
-          AscendC::DataCopy(planes[plane * plane_elements],
-                            window[source_base + static_cast<int64_t>(base + plane) * rows * 128],
-                            load);
-        }
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID6);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID6);
-        for (int32_t plane = 0; plane < batch; ++plane) {
-          AscendC::DataCopy(output[out_row * row_elements +
-                                   static_cast<int64_t>(base + plane) * 128],
-                            planes[plane * plane_elements], store);
-        }
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID6);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID6);
+    const int32_t kind = static_cast<int32_t>(unit % 3);
+    const int64_t group = unit / 3;
+    // Peers are enumerated without this rank.
+    const int32_t source = peer >= rank_ ? static_cast<int32_t>(peer) + 1 : static_cast<int32_t>(peer);
+    const int32_t row = static_cast<int32_t>(group) * kSubTileRows;
+    const int32_t count_rows = rows - row < kSubTileRows ? rows - row : kSubTileRows;
+    const int32_t heads = kind == 0 ? query_local : kv_local;
+    const int64_t source_base =
+        Slots0(p, chunk) + static_cast<int64_t>(source) * slot +
+        static_cast<int64_t>(FirstPlane(p, static_cast<HeadKind>(kind))) * rows * 128 +
+        static_cast<int64_t>(row) * 128;
+    AscendC::GlobalTensor<bfloat16_t> output;
+    output.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(
+        kind == 0 ? p.qk : kind == 1 ? p.v : p.prepared_v));
+    const int64_t out_row = static_cast<int64_t>(source) * p.rows + ChunkRow0(chunk) + row;
+    const int64_t row_elements = static_cast<int64_t>(heads) * 128;
+    const AscendC::DataCopyParams load{static_cast<uint16_t>(count_rows), 8, 0, 0};
+    const AscendC::DataCopyParams store{
+        static_cast<uint16_t>(count_rows), 8, 0, static_cast<uint16_t>((heads - 1) * 8)};
+    // At most six 16 KB planes in UB at a time (a peer owns up to 24 Q planes at world size 2).
+    for (int32_t base = 0; base < heads; base += kMaxPlanes) {
+      const int32_t batch = heads - base < kMaxPlanes ? heads - base : kMaxPlanes;
+      for (int32_t plane = 0; plane < batch; ++plane) {
+        AscendC::DataCopy(planes[plane * plane_elements],
+                          window[source_base + static_cast<int64_t>(base + plane) * rows * 128],
+                          load);
       }
+      AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID6);
+      AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE3>(EVENT_ID6);
+      for (int32_t plane = 0; plane < batch; ++plane) {
+        AscendC::DataCopy(output[out_row * row_elements +
+                                 static_cast<int64_t>(base + plane) * 128],
+                          planes[plane * plane_elements], store);
+      }
+      AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID6);
+      AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE2>(EVENT_ID6);
+    }
+  }
+
+  // Copies one chunk of every peer's slot from this rank's window into the output tensors, the
+  // units dealt over the Vector blocks: `unit` runs over [peer][row group][kind].
+  CATLASS_DEVICE void StageChunk(const Params& p, int32_t chunk) {
+    const int64_t groups = UnitsPerPeer(p, chunk) / 3;
+    const int64_t units = static_cast<int64_t>(p.world - 1) * UnitsPerPeer(p, chunk);
+    for (int64_t unit = window_.index(); unit < units; unit += window_.count()) {
+      CopyUnit(p, chunk, unit % (3 * groups), static_cast<int32_t>(unit / (3 * groups)));
     }
     AscendC::PipeBarrier<PIPE_ALL>();
+  }
+
+  // Resident plan: after the MTE3 pipe has carried this block's writes of the current chunk into
+  // the peers' windows, announces the chunk to every peer.
+  CATLASS_DEVICE void PublishChunk(const Params& p) {
+    window_.Mark(1, chunk_);
+    AscendC::PipeBarrier<PIPE_ALL>();
+    // The writes into the peers' windows for this chunk were issued on MTE3: wait until that
+    // pipe has carried them out. The tokens then follow them on the same pipe.
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID7);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID7);
+    auto tokens = resource_.ubBuf.template GetBufferByByte<int32_t>(kTokenUbBytes);
+    window_.PublishTokens(qkva2a::TokenKind::kData, chunk_, tokens);
+    window_.Mark(2, chunk_);
+  }
+
+  // Resident plan: the units of chunk `chunk` of this block's peer that this block copies out,
+  // a contiguous share of them so that the copy can go in several visits. Empty when the peer
+  // has fewer units than the blocks on it share.
+  CATLASS_DEVICE void UnitRange(const Params& p, int32_t chunk, int64_t& first,
+                                int64_t& past) const {
+    const int32_t peers = p.world - 1;
+    const int64_t units = UnitsPerPeer(p, chunk);
+    const int32_t share = (window_.count() - 1 - source_) / peers + 1;  // blocks on this peer
+    const int64_t length = (units + share - 1) / share;
+    first = (window_.index() / peers) * length;
+    if (first > units) {
+      first = units;
+    }
+    past = first + length;
+    if (past > units) {
+      past = units;
+    }
+  }
+
+  // Resident plan: copies out the arrived chunks of this block's peer, at most `budget` units on
+  // this visit, and returns; with `wait` it stays until every chunk is out. A chunk goes back to
+  // its producer as soon as this block's share of it has left the window.
+  CATLASS_DEVICE void CopyArrived(const Params& p, bool wait, int64_t budget) {
+    auto tokens = resource_.ubBuf.template GetBufferByByte<int32_t>(kTokenUbBytes);
+    // The planes of the copy-out go where the tile buffers were.
+    AscendC::PipeBarrier<PIPE_ALL>();
+    while (copied_ < chunk_count_) {
+      if (unit_ == unit_past_) {
+        if (staging_) {
+          staging_ = false;
+          // The last unit's loads and stores have been waited for: tell the peers.
+          window_.PublishTokens(qkva2a::TokenKind::kConsumed, copied_, tokens);
+          ++copied_;
+          continue;
+        }
+        if (!window_.TokensIn(qkva2a::TokenKind::kData, copied_, source_, tokens)) {
+          if (!wait) {
+            return;
+          }
+          continue;
+        }
+        window_.Mark(3, copied_);
+        staging_ = true;
+        UnitRange(p, copied_, unit_, unit_past_);
+        if (unit_ == unit_past_) {
+          // Nothing of this chunk falls to this block: it is through with the chunk as it is,
+          // and the next pass tells the peer so.
+          continue;
+        }
+      }
+      if (budget <= 0) {
+        return;
+      }
+      --budget;
+      CopyUnit(p, copied_, unit_, source_);
+      ++unit_;
+    }
+    AscendC::PipeBarrier<PIPE_ALL>();
+  }
+
+  // Resident plan: the end of the call. Every peer must have read this rank's slots before
+  // anything else (the next call, or another operator on the same communicator) writes into
+  // them. The consumed tokens of the last chunk stand for the others: the blocks copy the
+  // chunks out in order.
+  CATLASS_DEVICE void FinishResident(const Params& p) {
+    window_.Mark(4, chunk_count_ - 1);
+    auto tokens = resource_.ubBuf.template GetBufferByByte<int32_t>(0);
+    window_.WaitTokens(qkva2a::TokenKind::kConsumed, chunk_count_ - 1, tokens);
+    window_.Mark(6, chunk_count_ - 1);
   }
 
   // Closes the current chunk: publishes this rank's data tokens for it, waits until the peers'
@@ -335,7 +565,7 @@ class QkvgCv final {
     window_.WaitTokens(qkva2a::TokenKind::kData, chunk_, tokens);
     window_.Mark(3, chunk_);
     AscendC::PipeBarrier<PIPE_ALL>();
-    StageChunk(p);
+    StageChunk(p, chunk_);
     AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID7);
     AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(EVENT_ID7);
     window_.Mark(4, chunk_);
@@ -386,7 +616,7 @@ class QkvgCv final {
       if (peer == nullptr) return;
       output.SetGlobalBuffer(peer);
       // This rank's slot of the owner's window, the head's plane, the row inside the chunk.
-      offset = static_cast<int64_t>(rank_) * SlotElements(p, chunk_) +
+      offset = Slots0(p, chunk_) + static_cast<int64_t>(rank_) * SlotElements(p, chunk_) +
                static_cast<int64_t>(FirstPlane(p, kind) + local) * ChunkRows(p, chunk_) * 128 +
                static_cast<int64_t>(row - ChunkRow0(chunk_)) * 128;
       stride = 0;
@@ -396,9 +626,14 @@ class QkvgCv final {
   }
 
   CATLASS_DEVICE void vector(const Params& p) {
+    using namespace qkvrg;
     constexpr int32_t half_rows = TileM / 2;
+    // Columns of one Cube tile: kStreamN when the Cube streams (its accumulators of 128 columns
+    // lie side by side in the workspace tile and in UB), otherwise TileN.
+    const int32_t tile_n = ShiftedK(p) ? TileN : kStreamN;
+    const int32_t parts = tile_n / TileN;
     auto tile = resource_.ubBuf.template GetBufferByByte<bfloat16_t>(0);
-    constexpr int32_t tile_bytes = half_rows * TileN * sizeof(bfloat16_t);
+    const int32_t tile_bytes = half_rows * tile_n * sizeof(bfloat16_t);
     auto value = resource_.ubBuf.template GetBufferByByte<float>(tile_bytes);
     auto ones = resource_.ubBuf.template GetBufferByByte<float>(
         tile_bytes + half_rows * 128 * sizeof(float));
@@ -413,7 +648,7 @@ class QkvgCv final {
     const int32_t core = AscendC::GetBlockIdx() / AscendC::GetSubBlockNum();
     const int32_t subcore = AscendC::GetSubBlockIdx();
     const int32_t core_count = AscendC::GetBlockNum();
-    const int32_t column_tiles = (p.projection_columns + TileN - 1) / TileN;
+    const int32_t column_tiles = (p.projection_columns + tile_n - 1) / tile_n;
     const int32_t gate_start = (p.q_heads + 2 * p.kv_heads) * 128;
     constexpr int32_t block_elements = 32 / sizeof(bfloat16_t);
     const int32_t gate_stride = (p.q_heads + block_elements - 1) / block_elements * block_elements;
@@ -445,6 +680,7 @@ class QkvgCv final {
     } else {
       tiles_per_chunk_ = static_cast<int32_t>((row_tiles + chunk_count_ - 1) / chunk_count_);
     }
+    resident_ = comm_ && kResidentPlan && PlanResident(p);
     if ((p.dbg_flags & kDbgDumpContext) != 0 && AscendC::GetBlockIdx() == 0) {
       window_.DumpContext(p.gate);
     }
@@ -457,65 +693,86 @@ class QkvgCv final {
       // Close every chunk that ends before this task's row tile.
       while (chunk_ + 1 < chunk_count_ &&
              task / column_tiles >= static_cast<int64_t>(chunk_ + 1) * tiles_per_chunk_) {
-        FinishChunk(p);
+        if (resident_) {
+          PublishChunk(p);
+        } else {
+          FinishChunk(p);
+        }
         ++chunk_;
       }
       const int32_t row = static_cast<int32_t>((task / column_tiles) * TileM) +
                           subcore * half_rows;
-      const int32_t column =
-          static_cast<int32_t>((task % column_tiles) * TileN);
-      const bool is_gate = column >= gate_start;
+      const int32_t tile_column =
+          static_cast<int32_t>((task % column_tiles) * tile_n);
       const int32_t valid_rows =
           (p.rows <= row
                ? 0
                : (p.rows - row < half_rows ? p.rows - row : half_rows));
       const int32_t slot = iteration % 2;
+      // Resident plan, between two tiles: whatever has arrived of this block's peer's chunks goes
+      // out now, a few units at a time. A chunk is looked for only once this block has announced
+      // its own part of it; the peers are never much further ahead.
+      if (resident_ && chunk_ > copied_) {
+        CopyArrived(p, false, kCopyUnitsPerVisit);
+      }
       AscendC::CrossCoreWaitFlag(slot);
       // The preceding epilogue/output must finish before this UB tile is
       // reused.
       AscendC::PipeBarrier<PIPE_ALL>();
-      if (valid_rows > 0) {
+      // Every 128-column part of the Cube tile gets its own place in UB.
+      for (int32_t part = 0; part < parts; ++part) {
+        const int32_t column = tile_column + part * TileN;
+        if (valid_rows <= 0 || column >= p.projection_columns) {
+          continue;
+        }
+        // The Cube writes rows tile_n wide: a part starts at its column of the row.
         const int64_t offset =
-            (core * 2 + slot) * TileM * TileN + subcore * half_rows * TileN;
-        const int32_t width = is_gate ? p.q_heads : TileN;
+            (core * 2 + slot) * TileM * tile_n + subcore * half_rows * tile_n +
+            part * TileN;
+        const int32_t width = column >= gate_start ? p.q_heads : TileN;
         if (width % block_elements == 0) {
           const AscendC::DataCopyParams copy{
               static_cast<uint16_t>(valid_rows),
               static_cast<uint16_t>(width / block_elements),
-              static_cast<uint16_t>((TileN - width) / block_elements),
+              static_cast<uint16_t>((tile_n - width) / block_elements),
               0};
-          AscendC::DataCopy(tile, workspace[offset], copy);
+          AscendC::DataCopy(tile[part * half_rows * TileN], workspace[offset], copy);
         } else {
-          // GM rows are TileN wide. In UB, each gate row occupies just
+          // GM rows are tile_n wide. In UB, each gate row occupies just
           // its actual width rounded up to one 32-byte DMA alignment.
           const AscendC::DataCopyExtParams copy{
               static_cast<uint16_t>(valid_rows),
               static_cast<uint32_t>(width * sizeof(bfloat16_t)),
-              static_cast<uint32_t>((TileN - width) * sizeof(bfloat16_t)),
+              static_cast<uint32_t>((tile_n - width) * sizeof(bfloat16_t)),
               0,
               0};
           const AscendC::DataCopyPadExtParams<bfloat16_t> pad{
               true, 0, static_cast<uint8_t>(gate_stride - width), 0};
-          AscendC::DataCopyPad(tile, workspace[offset], copy, pad);
+          AscendC::DataCopyPad(tile[part * half_rows * TileN], workspace[offset], copy, pad);
         }
       }
       AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
       AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
       // Release only after both Vector subcores have copied their rows.
       AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(2 + slot);
-      if (valid_rows > 0) {
-        if (!is_gate) {
+      for (int32_t part = 0; part < parts; ++part) {
+        const int32_t column = tile_column + part * TileN;
+        if (valid_rows <= 0 || column >= p.projection_columns) {
+          continue;
+        }
+        const auto head = tile[part * half_rows * TileN];
+        if (column < gate_start) {
           const int32_t kv_column = column / 128 - p.q_heads;
           if (column < p.q_heads * 128 || kv_column % 2 == 0) {
-            prepare_head(p, tile, row, valid_rows, column);
+            prepare_head(p, head, row, valid_rows, column);
           } else {
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-            StoreHead(p, HeadKind::kValue, kv_column / 2, tile, row, valid_rows);
+            StoreHead(p, HeadKind::kValue, kv_column / 2, head, row, valid_rows);
           }
         } else {
           const uint32_t count = valid_rows * gate_stride;
-          AscendC::Cast(value, tile, AscendC::RoundMode::CAST_NONE, count);
+          AscendC::Cast(value, head, AscendC::RoundMode::CAST_NONE, count);
           AscendC::PipeBarrier<PIPE_V>();
           AscendC::Muls(value, value, -1.0f, count);
           AscendC::PipeBarrier<PIPE_V>();
@@ -547,7 +804,15 @@ class QkvgCv final {
     }
     // The last chunk, and any chunk that held no task of this block.
     for (; chunk_ < chunk_count_; ++chunk_) {
-      FinishChunk(p);
+      if (resident_) {
+        PublishChunk(p);
+      } else {
+        FinishChunk(p);
+      }
+    }
+    if (resident_) {
+      CopyArrived(p, true, static_cast<int64_t>(1) << 60);
+      FinishResident(p);
     }
     AscendC::PipeBarrier<PIPE_ALL>();
     window_.Mark(8, 0);
@@ -742,6 +1007,13 @@ class QkvgCv final {
   int32_t chunk_ = 0;
   int32_t chunk_count_ = 1;
   int32_t tiles_per_chunk_ = 0;
+  // Resident plan (see the class comment).
+  bool resident_ = false;
+  int32_t source_ = 0;   // the peer whose chunks this block copies out
+  int32_t copied_ = 0;   // chunks of the peer that are out
+  bool staging_ = false; // the units of chunk `copied_` are being copied out
+  int64_t unit_ = 0;     // the next unit of that copy-out ...
+  int64_t unit_past_ = 0;  // ... and the end of this block's range of units
 };
 }  // namespace
 
@@ -756,7 +1028,7 @@ extern "C" __global__ __aicore__ void qkv_projection_rmsnorm_rope_gate_alltoall(
         x, weight, q, k, v, gate, AscendC::GetUserWorkspace(workspace),
         qGamma, kGamma, rope, data.rows,
         data.qHeads, data.kvHeads, data.columns, data.kShift,
-        data.worldSize, data.call_tag, data.dbgFlags,
+        data.worldSize, data.call_tag, data.dbgFlags, data.weightNz,
     };
     // Preserve fixed strides and the aligned gate transfer for the common
     // 48Q/16KV shape, with a separate dynamic instantiation for other heads.

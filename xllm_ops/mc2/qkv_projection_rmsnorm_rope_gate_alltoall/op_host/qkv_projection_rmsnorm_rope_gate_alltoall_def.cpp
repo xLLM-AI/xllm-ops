@@ -8,28 +8,45 @@ class QkvProjectionRmsnormRopeGateAlltoall : public OpDef {
 public:
     explicit QkvProjectionRmsnormRopeGateAlltoall(const char* name) : OpDef(name)
     {
-        // Same inputs as QkvProjectionRmsnormRopeGate.
-        for (auto input : {"x", "weight", "q_gamma", "k_gamma"}) {
+        // Same inputs as QkvProjectionRmsnormRopeGate, in the same order: x, weight, q_gamma, k_gamma,
+        // rope. Every input and output lists its data type twice, once per format the weight takes:
+        // the entries at the same position make up one signature of the operator, so the lists of
+        // all of them have the same length.
+        this->Input("x")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_BF16, ge::DT_BF16})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        // The weight as the built-in matmul takes it: in its row-major storage, or in the fractal
+        // NZ storage that torch_npu's npu_format_cast produces once, when the model is loaded.
+        // The tiling reads which of the two arrived.
+        this->Input("weight")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_BF16, ge::DT_BF16})
+            .Format({ge::FORMAT_ND, ge::FORMAT_FRACTAL_NZ})
+            .AutoContiguous();
+        for (auto input : {"q_gamma", "k_gamma"}) {
             this->Input(input)
                 .ParamType(REQUIRED)
-                .DataType({ge::DT_BF16})
-                .Format({ge::FORMAT_ND})
-                .UnknownShapeFormat({ge::FORMAT_ND})
+                .DataType({ge::DT_BF16, ge::DT_BF16})
+                .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+                .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
                 .AutoContiguous();
         }
         this->Input("rope")
             .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT})
-            .Format({ge::FORMAT_ND})
-            .UnknownShapeFormat({ge::FORMAT_ND})
+            .DataType({ge::DT_FLOAT, ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
             .AutoContiguous();
         // q: [rows * world_size, q_heads / world_size, 128]; k and v likewise with the KV heads.
         for (auto output : {"q", "k", "v", "gate"}) {
             this->Output(output)
                 .ParamType(REQUIRED)
-                .DataType({ge::DT_BF16})
-                .Format({ge::FORMAT_ND})
-                .UnknownShapeFormat({ge::FORMAT_ND});
+                .DataType({ge::DT_BF16, ge::DT_BF16})
+                .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+                .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND});
         }
         this->Attr("group").AttrType(REQUIRED).String();
         this->Attr("world_size").AttrType(REQUIRED).Int();
