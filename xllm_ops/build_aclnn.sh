@@ -269,6 +269,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "mega_moe_ec_experts"
         "mega_moe_ec_publish"
         "mega_moe_ec_global_experts"
+        "mega_moe_ec_overlap"
         "mega_moe_ec_finalize"
         "convert_kv_cache_format"
         "beam_search"

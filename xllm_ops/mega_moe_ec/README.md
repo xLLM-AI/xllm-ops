@@ -1,8 +1,15 @@
 # MegaMoE EC
 
-Expert-choice MoE inference on one Ascend A3 host uses two ACLNN calls per
-layer. **Route** publishes the input, selects tokens and exchanges routing
-metadata. **Experts** runs the unchanged expert and combine kernel.
+On Ascend A3, MegaMoeEcOverlap runs router projection, expert selection,
+dispatch, shared and routed FFNs, and weighted aggregation in one MIX launch.
+Use BF16 with prepacked NZ weights and a single expert team (16 or 48 ranks).
+For EP48, all 48 ranks share one set of experts, one expert per rank.
+The first four outputs must point to the original symmetric SHMEM allocations
+(scores, published tokens, reverse positions and expert results). Only the
+last output is the model activation. All ranks must use the same OPP version.
+
+The xLLM runtime keeps Publish, GlobalExperts and Finalize for other layouts
+and older packages. Route and Experts remain available for two-call users.
 Router, Scores and Slots remain available for split-path comparisons.
 
 As in `mc2`, each operator has its own `op_host` and `op_kernel`.
