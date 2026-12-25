@@ -74,7 +74,26 @@ rearrange.
 
 ## Measured result (host102, Ascend910_9382, BF16)
 
-26 profile shapes, fp32 equivalence checked before timing, interleaved rounds:
+Current acceptance run over the 26 profile shapes (fp32 equivalence checked per shape
+before timing, arms interleaved round by round, 11 rounds, device load 57):
+
+```
+baseline total                       116.2 ms
+saved by conv3d_auto (gated shapes)   16.3 ms (14.0%)
+correctness failures                   0 / 26
+
+conv_1280_61_6_7_1280_3_3_3_2_0_0   2958.5 -> 1449.1 us  -51.0%  (10 calls, +15.1 ms)
+conv_1280_61_4_5_1280_1_1_1_0_0_0    323.3 ->  143.4 us  -55.7%  (4 calls, +0.72 ms, bit-exact)
+conv_1280_26_8_10_2560_3_1_1_0_0_0   645.3 ->  409.1 us  -36.6%  (temporal gate)
+conv_1280_14_8_10_2560_3_1_1_0_0_0   518.1 ->  283.4 us  -45.3%  (temporal gate)
+21 non-gated shapes                          bit-identical output, same code path
+```
+
+The 21 non-gated shapes run literally the same code in both arms, so their spread is
+the resolution of the table: median 3.8%, p90 10.1%, worst 12.4%. Deltas below ~5% on
+a single shape are not measurements.
+
+An earlier quiet-window run (load 24) on the previous version of the fold:
 
 ```
 baseline total            89.3 ms
@@ -86,6 +105,9 @@ conv_1280_61_4_5_1280_1_1_1         261.1  ->   92.5 us  -64.6%  (4 calls, +0.67
 conv_128_61_6_7_1280_3_3_3_2_0_0    331.7  ->  255.3 us  -23.0%
 23 non-gated shapes                          within noise (they keep F.conv3d)
 ```
+
+Absolute numbers track device load, so the two blocks are not comparable to each other;
+the same-process comparison below is the one that isolates the change.
 
 The same-process comparison between the previous fold and the single-pass fold,
 which is the number to trust for the incremental change (BF16, 13 interleaved
@@ -125,9 +147,12 @@ same shape with `pad_d = 2` is `+1.6%` and `ho * wo = 320` is `+34.9%`.
 The rewrite decision is cached per `(shape, dtype, padding)` because the gate
 arithmetic itself costs roughly 14 us per call on this device.
 
-BF16 output is not bit-exact because the reduction order changes; fp32 agreement
-is about `3e-7`. End-to-end quality validation in the consuming model is still
-required before enabling this by default.
+BF16 output is not bit-exact where a fold happens, because the reduction order
+changes; fp32 agreement is about `3e-7`. The `kd == 1` view path is the exception:
+it measured **bit-identical** output to `F.conv3d` while still being 55.7% faster,
+so that branch carries no numerical risk. End-to-end quality validation in the
+consuming model is still required for the folding branches before enabling this by
+default.
 
 Tests: `test/python_test/test_conv3d_thin_hw.py` (CPU float32 equivalence, gate
 behaviour, optional NPU speed check).
