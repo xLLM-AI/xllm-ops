@@ -34,6 +34,7 @@ from conv3d_thin_hw import (
     fold_kd1_view,
     fold_kd_only,
     is_beneficial,
+    is_beneficial_temporal,
     is_beneficial_kd1,
 )
 
@@ -46,6 +47,7 @@ SHAPES = [
     (8, 8, 6, 6, 7, 3, 3, 3, 2, 0, 0),    # thin spatial, short temporal
     (8, 8, 5, 4, 5, 1, 1, 1, 0, 0, 0),    # pointwise
     (6, 8, 7, 8, 10, 3, 1, 1, 2, 0, 0),   # temporal only
+    (6, 8, 7, 8, 10, 3, 1, 1, 0, 0, 0),   # temporal only, no D pad (kh == 1 fold)
     (4, 6, 4, 9, 12, 3, 3, 3, 0, 0, 0),   # no padding at all
     (4, 6, 5, 9, 12, 1, 3, 3, 0, 1, 1),   # spatial padding: must fall back safely
 ]
@@ -118,6 +120,50 @@ def test_gate_matches_measured_geometry():
     assert is_beneficial(*thin)
     assert not is_beneficial(*wide)   # measured +13% slower
     assert not is_beneficial(*big)    # measured +40% slower
+
+
+@pytest.mark.parametrize(
+    "cin,cout,d,h,w,kd,kh,kw,pad,expect",
+    [
+        # kh == 1 means Ho == H: the fold adds no FLOPs, so M=80 is worth rewriting
+        (1280, 2560, 26, 8, 10, 3, 1, 1, (0, 0, 0), True),   # measured -38.3%
+        (1280, 2560, 14, 8, 10, 3, 1, 1, (0, 0, 0), True),   # measured -45.6%
+        # padding D reintroduces the copy that the fold was saving
+        (1280, 2560, 25, 8, 10, 3, 1, 1, (2, 0, 0), False),  # measured +1.6%
+        # mAL1 is already 256 at Ho*Wo = 320, so a longer M axis buys nothing
+        (640, 1280, 26, 16, 20, 3, 1, 1, (0, 0, 0), False),  # measured +34.9%
+        # kh > 1 is the is_beneficial path, not this one
+        (1280, 1280, 61, 6, 7, 3, 3, 3, (2, 0, 0), False),
+        # kd == 1 has nothing to fold
+        (1280, 1280, 61, 8, 10, 1, 1, 1, (0, 0, 0), False),
+    ],
+)
+def test_temporal_gate(cin, cout, d, h, w, kd, kh, kw, pad, expect):
+    x = torch.zeros(1, cin, d, h, w)
+    wt = torch.zeros(cout, cin, kd, kh, kw)
+    assert is_beneficial_temporal(x, wt, pad) is expect
+
+
+def test_temporal_gate_needs_merged_rows():
+    """A short clip cannot amortise the rearrange even with kh == 1."""
+    x = torch.zeros(1, 1280, 3, 8, 10)
+    wt = torch.zeros(2560, 1280, 3, 1, 1)
+    assert not is_beneficial_temporal(x, wt, (0, 0, 0))
+
+
+def test_decision_cache_is_geometry_keyed():
+    """The cached choice must not leak across shapes with the same weight."""
+    from conv3d_thin_hw import _DECISIONS
+
+    thin = torch.zeros(1, 320, 31, 6, 7)
+    wide = torch.zeros(1, 320, 4, 40, 40)
+    wt = torch.zeros(320, 320, 3, 3, 3)
+    _DECISIONS.clear()
+    assert conv3d_auto(thin, wt) is not None
+    assert conv3d_auto(wide, wt) is not None
+    assert len(_DECISIONS) == 2
+    assert _DECISIONS[(thin.shape, wt.shape, thin.dtype, wt.dtype, (0, 0, 0))] is not None
+    assert _DECISIONS[(wide.shape, wt.shape, wide.dtype, wt.dtype, (0, 0, 0))] is None
 
 
 def test_non_gated_shape_is_bitwise_untouched():

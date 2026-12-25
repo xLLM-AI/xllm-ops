@@ -24,17 +24,24 @@ with ``H*W = 320`` reaches ~290 TF/s.
 
 Fix
 ---
-Fold the ``kd`` and ``kh`` taps into the input channel axis.  The remaining
-kernel is ``(1, 1, kw)``, so ``kH == 1`` no longer spans rows and the output
-``(d, h)`` axes can be stacked into one row axis.  ``singleCoreM`` then grows
-from ``ho * wo`` to ``Do * Ho * Wo`` without any FLOP inflation and without
-guard rows, because K stays ``Cin * kd * kh * kw``.
+Fold the temporal taps into the input channel axis.  With ``kd`` moved into the
+channels the kernel no longer spans frames, so the ``(d, h)`` axes can be
+stacked into one row axis and ``singleCoreM`` grows from ``ho * wo`` to
+``Do * H * Wo``.  No guard rows are needed: frame f owns rows
+``[f*H, f*H+H-1]`` and its ``Ho`` useful outputs end at ``f*H+H-1``.  K stays
+``Cin * kd * kh * kw``, so the price is ``H/Ho`` extra FLOPs (none at all when
+``kh == 1``) plus one rearrange pass.
 
-Measured on host102 (BF16, same-process back-to-back, including the cost of
-materialising the folded input): 2960 us -> 1495 us, i.e. 2.04x on
-``conv_1280_61_6_7_1280_3_3_3_2_0_0``.  The rewrite is only a win for thin
-spatial extents with fat channels; on ``H*W = 80`` and above it is *slower*, so
-callers must gate it (see :func:`is_beneficial`).
+Three variants are dispatched by the gates below: :func:`fold_kd1_view` (kd == 1,
+the merge is a pure view and costs nothing), :func:`fold_kd_only` (kd >= 2), and
+:func:`conv3d_folded` (kd >= 2 with a tall frame, where folding kh too is cheaper
+than the H/Ho inflation).
+
+Measured on host102 (BF16, same-process interleaved, all rearrange and slicing
+cost included): 2984 us -> 1490 us on ``conv_1280_61_6_7_1280_3_3_3_2_0_0`` and
+673 us -> 415 us on ``conv_1280_26_8_10_2560_3_1_1_0_0_0``.  The rewrite is only a
+win for thin spatial extents with fat channels; on ``H*W = 80`` with ``kh = 3`` and
+on every ``H*W >= 256`` shape it is *slower*, so callers must gate it.
 
 Usage
 -----
@@ -72,6 +79,15 @@ MIN_MERGED_ROWS = 512
 # 1030.6 us). 1.75 keeps the verified range and falls back to the double fold above it,
 # which is untested territory.
 KD_ONLY_MAX_INFLATION = 1.75
+# Temporal-only kernels (kh == 1) are the second case where folding pays: Ho == H, so
+# stacking frames onto the row axis adds no FLOPs at all and only costs the copy.
+# Measured on host102 (BF16, 15 interleaved rounds):
+#   1280x26x8x10 -> 2560, pad (0,0,0):  671.7 -> 414.6 us   -38.3%
+#   1280x14x8x10 -> 2560, pad (0,0,0):  529.9 -> 282.8 us   -46.6%
+#   1280x25x8x10 -> 2560, pad (2,0,0):  618.9 -> 628.8 us    +1.6%  (the D pad eats it)
+#   640x26x16x20 -> 1280, pad (0,0,0):  368.1 -> 496.7 us   +34.9%  (mAL1 already 256)
+# Hence: no padding on any axis, and the plain M still below the 256-row MMA block.
+MAX_PLAIN_M_TEMPORAL = 256
 
 
 def fold_kd1_view(x, weight, bias=None, padding=(0, 0, 0)):
@@ -135,6 +151,24 @@ def is_beneficial_kd1(x, weight, padding):
     return cout >= MIN_CHANNELS
 
 
+def is_beneficial_temporal(x, weight, padding):
+    """kd >= 2 with kh == 1: Ho == H, so the fold costs FLOPs nothing, only the copy."""
+    if x.dim() != 5 or weight.dim() != 5:
+        return False
+    _, cin, di, hi, wi = x.shape
+    cout, cin_w, kd, kh, kw = weight.shape
+    if cin != cin_w or kd < 2 or kh != 1:
+        return False
+    if isinstance(padding, int):
+        padding = (padding, padding, padding)
+    if any(padding):
+        return False
+    wo = wi - kw + 1
+    if wo <= 0 or hi * wo >= MAX_PLAIN_M_TEMPORAL:
+        return False
+    return cin >= MIN_CHANNELS and (di - kd + 1) * hi * wo >= MIN_MERGED_ROWS
+
+
 def fold_inputs(x, kd, kh, pad_d):
     """[b,C,D,H,W] -> [b, C*kd*kh, Do*Ho, W_in] with channel order (c, t, u)."""
     b, cin, _, _, wi = x.shape
@@ -191,13 +225,26 @@ def fold_kd_only(x, weight, bias=None, padding=(0, 0, 0)):
     b, cin, d, h, wi = x.shape
     cout, _, kd, kh, kw = weight.shape
     xp = F.pad(x, (0, 0, 0, 0, pad_d, pad_d)) if pad_d else x
+    ho = h - kh + 1
+    if ho <= 0:
+        raise ValueError("kh larger than H")
     do = xp.shape[2] - kd + 1
-    a = xp.unfold(2, kd, 1).permute(0, 1, 5, 2, 3, 4).contiguous()
-    a = a.reshape(b, cin * kd, do * h, wi).unsqueeze(2)
-    a = F.pad(a, (0, 0, 0, kh - 1, 0, 0))
+    # [b, cin, kd, Do, H, W]; the (Do, H) strides are nested so this merge is a view, and
+    # the resulting channel order c*kd+t keeps the weight reshape view-only too.
+    src = xp.unfold(2, kd, 1).permute(0, 1, 5, 2, 3, 4).reshape(b, cin, kd, do * h, wi)
+    rows = do * h
+    if kh == 1:
+        a = src.contiguous().reshape(b, cin * kd, 1, rows, wi)
+    else:
+        # Reserve the kh-1 trailing rows while allocating rather than padding after the
+        # fact: F.pad on the folded tensor copies it all over again, which measured
+        # 138 us of the 290 us input-side overhead on JoyOV2 shape 1.
+        buf = torch.empty((b, cin, kd, rows + kh - 1, wi), device=x.device, dtype=x.dtype)
+        buf[:, :, :, rows:, :].zero_()
+        buf[:, :, :, :rows, :].copy_(src)
+        a = buf.reshape(b, cin * kd, 1, rows + kh - 1, wi)
     w2 = weight.reshape(cout, cin * kd, 1, kh, kw)
     o = F.conv3d(a, w2, bias, 1, (0, 0, 0))
-    ho = h - kh + 1
     return o.reshape(b, cout, do, h, o.shape[4])[:, :, :, :ho, :].contiguous()
 
 
@@ -211,18 +258,51 @@ def _pick(x, weight, padding):
     return conv3d_folded
 
 
+def _choose(x, weight, padding):
+    """Return the rewrite for this geometry, or None to keep F.conv3d."""
+    if is_beneficial_kd1(x, weight, padding):
+        return fold_kd1_view
+    if is_beneficial_temporal(x, weight, padding):
+        return fold_kd_only
+    if is_beneficial(x, weight, padding):
+        return _pick(x, weight, padding)
+    return None
+
+
+# The decision is a pure function of the geometry, and a VAE replays the same handful of
+# shapes hundreds of times per step.  On this device every extra eager op costs roughly
+# 35-65 us regardless of size (a 1280-element bias cast measures 1.7-60 us), so the gate
+# arithmetic is worth caching.  Measured gate cost without the cache: ~14 us per call.
+_MISSING = object()
+_DECISIONS = {}
+_DECISION_LIMIT = 2048
+
+
+def _decision(x, weight, padding):
+    key = (x.shape, weight.shape, x.dtype, weight.dtype, padding)
+    hit = _DECISIONS.get(key, _MISSING)
+    if hit is not _MISSING:
+        return hit
+    try:
+        pick = _choose(x, weight, padding)
+    except Exception:
+        pick = None
+    if len(_DECISIONS) >= _DECISION_LIMIT:
+        _DECISIONS.clear()
+    _DECISIONS[key] = pick
+    return pick
+
+
 def conv3d_auto(x, weight, bias=None, stride=1, padding=(0, 0, 0)):
     """Drop-in replacement for F.conv3d; applies the rewrite only where it is faster."""
     if stride != 1 and stride != (1, 1, 1):
         return F.conv3d(x, weight, bias, stride, padding)
-    if is_beneficial_kd1(x, weight, padding):
-        try:
-            return fold_kd1_view(x, weight, bias=bias, padding=padding)
-        except ValueError:
-            pass
-    if is_beneficial(x, weight, padding):
-        try:
-            return _pick(x, weight, padding)(x, weight, bias=bias, padding=padding)
-        except ValueError:
-            pass
-    return F.conv3d(x, weight, bias, stride, padding)
+    if isinstance(padding, int):
+        padding = (padding, padding, padding)
+    fn = _decision(x, weight, tuple(padding))
+    if fn is None:
+        return F.conv3d(x, weight, bias, stride, padding)
+    try:
+        return fn(x, weight, bias=bias, padding=padding)
+    except ValueError:
+        return F.conv3d(x, weight, bias, stride, padding)
