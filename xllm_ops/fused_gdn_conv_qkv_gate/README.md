@@ -1,97 +1,104 @@
-# FusedGdnConvQkvGate
+# fused_gdn_conv_qkv_gate（FusedGdnConvQkvGate）
 
-Single-kernel, **strictly zero-workspace (`workspaceSize == 0 B`)**, pure-vector (`KERNEL_TYPE_AIV_ONLY`) Ascend C + ACLNN operator fusing Gated DeltaNet (GDN) depthwise causal Conv1d (with sparse indexed state cache read/write and optional column-offset slicing), SiLU activation, contiguous `Q/K/V` split, and per-head decay/beta gating (`g`, `beta`) for **Ascend Atlas 800T A3** (`ascend910_93`), Atlas A2 (`ascend910b`), and Atlas A5 (`ascend950`).
+> 目标平台：Ascend Atlas 800T A3（`Ascend910_93`）｜ACLNN 两段式｜极小系统辅助 workspace（512 B，无同尺度中间缓冲）
+> 状态：**v0.2 终态（2026-12-25 A3 实机验收通过）**——官方 66 例精度 66/66 PASS、自造 6 例 6/6 PASS；性能 16/16 PASS（core 档均值 30.09×、general 档均值 9.53×，`pass_all=true`）；workspace 取证与负例/边界检查 `rc=0`。
 
-## Semantics
+## 1. 功能
 
-Given packed projection `qkv` `[T, D]` (`D = 2 * key_dim + value_dim`), depthwise causal weights `conv_weight` `[K, D]` (`1 <= K <= 8`), sparse cache pool `conv_cache` `[num_slots, cache_hist, cache_stride]` (`cache_hist >= K - 1` when `T > 0` or `num_seqs > 0`; `cache_hist >= 0` when `T == 0 && num_seqs == 0`; `cache_col_offset + D <= cache_stride`), cumulative sequence boundaries `cu_seqlens` `[num_seqs + 1]` (`int32`), per-sequence `conv_read_indices` / `conv_write_indices` `[num_seqs]` (`int32`, `-1` supported), `initial_state` `[num_seqs]` (`bool`), and gating inputs `a`, `b` `[T, Hv]` (`0 <= Hv <= 1024`) with FP32 parameters `a_log`, `dt_bias` `[Hv]`:
+单次 ACLNN 核函数端到端完成 Gated-DeltaNet（GDN）线性注意力前端：
 
-1. **Causal Conv1d + SiLU + Split (`Q/K/V`)**:
-   - For each sequence `s` covering tokens `[start_s, end_s)` with length `L_s`:
-     - History taps `[0 .. K-2]` are loaded from `conv_cache[conv_read_indices[s], :, cache_col_offset : cache_col_offset + D]` when `initial_state[s]` is `True` and `conv_read_indices[s] >= 0`, otherwise zero-initialized.
-     - Depthwise causal convolution is accumulated in FP32, passed through `SiLU(x) = x / (1 + exp(-x))`, cast back to the input dtype (`BF16` / `FP16` / `FP32`), and directly written to contiguous `q_out` `[T, key_dim]`, `k_out` `[T, key_dim]`, `v_out` `[T, value_dim]`.
-     - Final `K - 1` pre-conv history rows are written back to `conv_cache_out[conv_write_indices[s], :, cache_col_offset : cache_col_offset + D]` (when `conv_write_indices[s] >= 0`, strictly preserving all untouched slots and out-of-slice columns).
-2. **Per-Head Gating (`g_out`, `beta_out`)**:
-   - When `compute_gate=True`:
-     - `g_out[t, h]    = cast_T(-exp(a_log[h]) * softplus(fp32(a[t, h]) + dt_bias[h]))`
-     - `beta_out[t, h] = cast_T(sigmoid(fp32(b[t, h])))`
-   - When `compute_gate=False`: `g_out` and `beta_out` are deterministically zero-filled (`0.0`).
+1. 变长打包 `qkv [T, conv_dim]` 的短程因果卷积（`kernel_size` taps，前缀取自 `conv_cache[read_idx]` 的 `[cache_col_offset, cache_col_offset+conv_dim)` 列区间，冷启动/读槽位为 -1 时前缀为零）+ SiLU（fp32 域）；
+2. 切分写出 `q_out [T, key_dim]`、`k_out [T, key_dim]`、`v_out [T, value_dim]`；
+3. 把每条序列最新 `kernel_size-1` 行（dtype 原值）就地写回 `conv_cache[write_idx]` 同列区间；`cache_hist > kernel_size-1` 时多余尾行清零；未写槽位与区间外列不动；
+4. `compute_gate=true` 时计算 `g_out = -exp(a_log) * softplus(a + dt_bias)`、`beta_out = sigmoid(b)`（fp32 域）。
 
-## Supported Platforms
+精度与语义以任务包 `golden.py`（`calc_reference_float64`）为唯一基准；设计细节见 `docs/zh/fused_gdn_conv_qkv_gate.md`。
 
-- **Ascend Atlas 800T A3** (`ascend910_93`, verified on `Ascend910_9382`, CANN `9.1.0`)
-- Ascend Atlas A2 (`ascend910b`)
-- Ascend Atlas A5 (`ascend950`)
-
-## Build & Install
+## 2. 编译与安装（A3 环境，CANN 9.2.1）
 
 ```bash
-source /usr/local/Ascend/cann-9.1.0/bin/setenv.bash
-
-# 1) Single-op build and install (generates cann-ops-xllm-custom_linux-aarch64.run)
-bash build.sh -n fused_gdn_conv_qkv_gate -c "ascend910_93" \
-  --no-build-transformer --no-build-flash
-
-# 2) Load custom OPP environment
-source /usr/local/Ascend/cann-9.1.0/opp/vendors/custom_xllm_math/bin/set_env.bash
-
-# 3) Build & install Python extension (custom_ops_lib)
-cd test/python_test && bash build_and_run.sh && cd ../..
+# 在 xllm-ops 仓库根目录（A3 上实际使用命令）
+source /workspace/env_a3.sh
+cd /workspace/xllm-ops
+bash build.sh -c ascend910_93 -n fused_gdn_conv_qkv_gate \
+    --build-dir=/workspace/xllm-ops/build \
+    --no-build-transformer --no-build-flash
+# 安装后加载环境
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
 ```
 
-## Usage Examples
+> 改内核后需清 `build/binary/ascend910_93/gen/fused_gdn_conv_qkv_gate_*.done` 与旧 `gen/FusedGdnConvQkvGate*`、`bin/fused_gdn_conv_qkv_gate` 再编（增量构建不会自动重编内核）。
 
-### Python (`custom_ops`)
+## 3. 调用（ACLNN / Python）
 
-See runnable example [`examples/example_fused_gdn_conv_qkv_gate.py`](./examples/example_fused_gdn_conv_qkv_gate.py):
+C API：
+
+```cpp
+#include "aclnn_fused_gdn_conv_qkv_gate.h"
+uint64_t ws = 0; aclOpExecutor* exec = nullptr;
+aclnnFusedGdnConvQkvGateGetWorkspaceSize(
+    qkv, convWeight, convCache, cuSeqlens, convReadIndices, convWriteIndices, initialState,
+    a, b, aLog, dtBias, keyDim, valueDim, /*computeGate=*/true, /*cacheColOffset=*/0,
+    qOut, kOut, vOut, gOut, betaOut, /*convCacheOutOut=*/convCache,  // 原地别名：同一张量
+    &ws, &exec);
+aclnnFusedGdnConvQkvGate(nullptr, ws, exec, stream);
+```
+
+Python 调用示例见 `tests/example_usage.py`（`custom_ops.fused_gdn_conv_qkv_gate_npu(...)`，返回 6 个输出，`conv_cache_out` 与输入 `conv_cache` 同一存储）。
+
+## 4. 自验
 
 ```bash
-python3 xllm_ops/fused_gdn_conv_qkv_gate/examples/example_fused_gdn_conv_qkv_gate.py
+# 运行环境（A3）
+source /usr/local/Ascend/ascend-toolkit/set_env.sh
+export PATH=/usr/local/python3.12.16/bin:$PATH
+export IMPL_DIR=/workspace/xllm-ops/xllm_ops/fused_gdn_conv_qkv_gate
+export FGDN_ROOT=/workspace/fgdn PYTHONPATH=/workspace/fgn_pytest ASCEND_RT_VISIBLE_DEVICES=0
+
+# 1) 精度：官方 66 例 + 自造 compute_gate=false 6 例（实机实测 66/66 + 6/6 PASS）
+bash 上机包/10_accuracy.sh
+
+# 2) 性能：16 例（warmup 20 / iters 100；实测 16/16 PASS，pass_all=true）
+python3 上机包/20_bench.py --package-dir pkg --warmup 20 --iters 100 --out results/perf_report.json
+
+# 3) workspace / 负例边界 / 性能 / 打包 四关
+bash run_d04_four_r3.sh
 ```
 
-```python
-import custom_ops
-
-q_out, k_out, v_out, g_out, beta_out, conv_cache_out = (
-    custom_ops.fused_gdn_conv_qkv_gate_npu(
-        qkv, conv_weight, conv_cache, cu_seqlens,
-        conv_read_indices, conv_write_indices, initial_state,
-        a, b, a_log, dt_bias,
-        key_dim=1024, value_dim=2048,
-        compute_gate=True, cache_col_offset=0, inplace_cache=True,
-    )
-)
-```
-
-### C++ ACLNN (`aclnnFusedGdnConvQkvGate`)
-
-Two-stage ACLNN call (`aclnnFusedGdnConvQkvGateGetWorkspaceSize` + `aclnnFusedGdnConvQkvGate`, with `workspaceSize == 0`), demonstrated in `test/cpp_test/fused_gdn_conv_qkv_gate_bench.cpp`.
-
-## Validation
+也可单独运行仓库内脚本：
 
 ```bash
-export ASCEND_RT_VISIBLE_DEVICES=0
-
-# 1) Repo pytest unit tests & benchmark
-pytest -q test/python_test/test_fused_gdn_conv_qkv_gate.py
-python3 test/python_test/bench_fused_gdn_conv_qkv_gate.py
-
-# 2) Standalone C++ ACLNN verification & mssanitizer check
-OPP=/usr/local/Ascend/cann-9.1.0/opp/vendors/custom_xllm_math
-A=/usr/local/Ascend/cann-9.1.0/aarch64-linux
-g++ -O2 -std=c++17 test/cpp_test/fused_gdn_conv_qkv_gate_bench.cpp -o /tmp/gdn_cpp_bench \
-  -I$OPP/op_api/include -I$A/include -L$A/lib64 -L$OPP/op_api/lib \
-  -Wl,-rpath,$OPP/op_api/lib -Wl,-rpath,$A/lib64 \
-  -lcust_opapi -lopapi -lnnopbase -lascendcl -lpthread
-/tmp/gdn_cpp_bench
-mssanitizer --tool=memcheck /tmp/gdn_cpp_bench
+python tests/verify_against_golden.py --package-dir <测试用例包目录> --actual-dir <actual 目录> --out verify_066.json
+FGDN_PACKAGE=<测试用例包目录> python -m pytest -q tests/test_fused_gdn_conv_qkv_gate.py -s -k accuracy
+python tests/bench_fused_gdn_conv_qkv_gate.py --package-dir <测试用例包目录> --warmup 20 --iters 100 --out logs/perf_report.json
 ```
 
-## Measured Results (Ascend Atlas 800T A3, CANN 9.1.0)
+## 5. 目录
 
-- **Accuracy and robustness**: **66/66** accuracy cases vs FP64 reference (`matched_ratio=1.0`, `conv_cache_out` exact `0.0` err), **15/15** engineering/invalid-input checks + **4/4** boundary probes, **5/5** standalone C++ ACLNN, **33/33** pytest.
-- **Performance (16 benchmark cases, `AI_VECTOR_CORE`)**:
-  - Core tier (6 Decode/MTP): **24.12x ~ 37.95x** vs reference implementation (avg **30.60x**, `dec_b8=9.39 us`) / **24.63x ~ 38.53x** vs on-device (avg **31.11x**).
-  - General tier (10 Prefill/Varlen/Wide): **4.91x ~ 15.95x** vs reference implementation (avg **8.21x**) / **5.10x ~ 16.65x** vs on-device (avg **8.51x**).
-- **Memory and safety**: Strictly **`workspaceSize == 0 B`** across all shapes, 0-byte leak over 20 iterations, dual-stream **6/6 passed**.
-- **MindStudio Sanitizer (`mssanitizer --tool=memcheck`)**: 10/10 kernel launches (`dec_b1`/`dec_b16`/`mtp_b4`/`prefill_t256`/`prefill_t1024`) `No error detected.`
+```text
+CMakeLists.txt
+README.md
+docs/zh/fused_gdn_conv_qkv_gate.md        算子设计文档（含 v0.2 实施补充与终态实测）
+op_host/                                  原型/推导/tiling/ACLNN 接口（含 op_api/）
+op_kernel/                                Ascend C kernel：
+  fused_gdn_conv_qkv_gate_base.h          公共 dtype 泛型 / DataCopyPad 封装 / StoreFlatF32
+  fused_gdn_conv_qkv_gate_general.h       GENERAL 流式并行路径（按 token 切块并行）
+  fused_gdn_conv_qkv_gate_latency.h       LATENCY 低延迟路径（纯单 token decode）
+  fused_gdn_conv_qkv_gate_kernel.h        通用路径主流程 + gate 子程序
+  fused_gdn_conv_qkv_gate.cpp             入口 + TILING_KEY_IS 分支
+tests/                                    pytest、对拍、性能、示例
+```
+
+## 6. 实现要点（v0.2）
+
+- **选路**：tiling 仅在 `totalTokens <= numSeqs`（每序列 1 token 的纯 decode）走 LATENCY 路径，其余（含 MTP `w4`、短变长、Prefill）走 GENERAL 流式并行路径。
+- **同步**：`--cce-auto-sync=off` 编译模式下所有 V→MTE3/MTE2 依赖必须显式 `PipeBarrier<PIPE_ALL>()`（`StoreFlatF32` 入口、`ZeroLocalT` 末尾），否则通用路径精度不通过。
+- **实测结果（2026-12-25，host 408cd11fe2c8）**：精度 66/66 + 6/6；性能 16/16（core 30.09× / general 9.53×）；workspace 15_rc=0；负例边界 16_rc=0。
+- **已知限制**：峰值 HBM 增量未实测；ACLNN `GetWorkspaceSize` 返回 512 B 系统辅助空间（任务书允许的极小辅助空间，无同尺度中间缓冲）；读写槽位合法性由调用方保证。
+
+---
+
+## v0.1.1 首编校正（2026-12-18，历史记录）
+
+- 已按设计 §7 与逐行走查完成首编前校正 12 项：base.h 引入独立 scratchT_ staging 区；kernel.h 修正前缀索引（len+h）、零前缀 UB 清零、写回主核规则、门控仅在 c0==0 写、删除未用 t16 与占位 MacTap；kernel 入口展开 K=1..8 × 3 dtype × 2 path × gate 0/1 共 96 个 TILING_KEY_IS；tiling.cpp UB 预算与 kernel 实耗统一并加 Tb>=hist / C>=Hv 校验。
+- 后续 A3 首编与终态验证见上文 v0.2 状态。
