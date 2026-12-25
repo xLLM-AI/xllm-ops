@@ -112,6 +112,10 @@ y = conv3d_auto(x, weight, bias=None, stride=1, padding=(2, 0, 0))
 另有 `kd == kh == kw == 1` 的零拷贝 view 路径。判据之外实测更慢（`ho*wo = 80` 慢 13%、`320` 慢 40%），
 而帧数过短时重排成本直接盖过收益（`Cin=128, D=21` 的情形慢 1.9 倍），因此判据是必需的、不是装饰。
 仅支持 stride 1；带空间 padding 的形状回退到 `F.conv3d`。
+bias 的 dtype 必须与输入一致：eager 的 `F.conv3d` 不接受 bf16 输入 + fp32 bias，
+而 profile 的图路径恰恰是这种组合（Conv3DV2 输入为 `DT_BF16;DT_BF16;FLOAT`，
+每次调用前有一个 `Cast` 专门造这个 bias）。`conv3d_auto` 遇到 dtype 不匹配的 bias
+直接交给 `F.conv3d`，保证调用方看到的是原版报错；改写内部任何其他失败也同样回退。
 
 时间卷积判据 `is_beneficial_temporal` 额外接受 `kd >= 2 且 kh == 1`：要求 `ho*wo < 256`
 且三个方向 padding 全为 0。实测 `(3,1,1)` 的 `ho*wo = 80` 两个形状为 -38.3% / -46.6%，

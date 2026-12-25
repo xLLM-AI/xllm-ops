@@ -137,7 +137,12 @@ handles `kd == kh == kw == 1`. Shapes outside the gate measured slower with the
 rewrite (`ho*wo = 80` by 13%, `320` by 40%), and for short clips the rearrange
 cost dominates outright (a `Cin=128, D=21` case loses 1.9x), so the gate is load
 bearing rather than cosmetic. Only stride 1 is supported; anything with spatial
-padding falls back to `F.conv3d`.
+padding falls back to `F.conv3d`. A bias must have the same dtype as the input:
+eager `F.conv3d` rejects bf16 activations with a fp32 bias, which is the combination
+the profiled graph uses (its Conv3DV2 inputs are `DT_BF16;DT_BF16;FLOAT`, and a
+`Cast` builds that bias per call). `conv3d_auto` hands a dtype-mismatched bias
+straight to `F.conv3d` so callers see the canonical error, and falls back on any
+other failure inside a rewrite as well.
 
 The temporal gate (`is_beneficial_temporal`) additionally accepts `kd >= 2` with
 `kh == 1` when `ho * wo < 256` and padding is zero on all three axes: measured

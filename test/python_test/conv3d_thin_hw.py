@@ -299,10 +299,18 @@ def conv3d_auto(x, weight, bias=None, stride=1, padding=(0, 0, 0)):
         return F.conv3d(x, weight, bias, stride, padding)
     if isinstance(padding, int):
         padding = (padding, padding, padding)
+    # torch_npu's eager conv requires bias.dtype == input dtype, while the aclnn graph
+    # path used by the model accepts a FLOAT bias on BF16 activations (that is what the
+    # profile shows).  Neither arm can do what the other cannot, so hand that case
+    # straight to F.conv3d and let it report the canonical error.
+    if bias is not None and bias.dtype != x.dtype:
+        return F.conv3d(x, weight, bias, stride, padding)
     fn = _decision(x, weight, tuple(padding))
     if fn is None:
         return F.conv3d(x, weight, bias, stride, padding)
     try:
         return fn(x, weight, bias=bias, padding=padding)
-    except ValueError:
+    except (ValueError, RuntimeError, IndexError):
+        # Anything the rewrite cannot express must degrade to exactly what the caller
+        # would have got without it, including the original error.
         return F.conv3d(x, weight, bias, stride, padding)

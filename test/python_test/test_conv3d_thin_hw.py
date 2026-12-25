@@ -174,6 +174,42 @@ def test_non_gated_shape_is_bitwise_untouched():
     assert torch.equal(conv3d_auto(x, wt, None, 1, (pd, ph, pw)), ref)
 
 
+def test_bias_dtype_mismatch_goes_to_the_reference():
+    """torch_npu rejects bf16 input + fp32 bias in eager; do not rewrite around it."""
+    x, wt = _mk((8, 8, 6, 6, 7, 3, 3, 3, 2, 0, 0), 21)
+    bias = torch.zeros(8, dtype=torch.float64)
+    assert x.dtype == torch.float32
+    with pytest.raises(Exception) as ref_exc:
+        F.conv3d(x, wt, bias, 1, (2, 0, 0))
+    # the wrapper must surface the reference error, not one of its own
+    with pytest.raises(Exception) as auto_exc:
+        conv3d_auto(x, wt, bias, 1, (2, 0, 0))
+    assert type(auto_exc.value) is type(ref_exc.value)
+    assert str(auto_exc.value) == str(ref_exc.value)
+
+
+def test_rejected_rewrite_falls_back_to_reference():
+    """A rewrite that cannot run must degrade to exactly what F.conv3d returns."""
+    import conv3d_thin_hw as mod
+
+    x, wt = _mk((128, 128, 24, 6, 7, 3, 3, 3, 2, 0, 0), 22)
+    pad = (2, 0, 0)
+    assert mod._decision(x, wt, pad) is mod.fold_kd_only  # the gate does engage
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated backend rejection")
+
+    saved = mod._DECISIONS.copy()
+    mod._DECISIONS.clear()
+    mod._DECISIONS[(x.shape, wt.shape, x.dtype, wt.dtype, pad)] = boom
+    try:
+        got = conv3d_auto(x, wt, None, 1, pad)
+    finally:
+        mod._DECISIONS.clear()
+        mod._DECISIONS.update(saved)
+    assert torch.equal(got, F.conv3d(x, wt, None, 1, pad))
+
+
 def test_fold_kd1_view_matches_conv3d():
     x, wt = _mk((16, 32, 9, 4, 5, 1, 1, 1, 0, 0, 0), 11)
     ref = F.conv3d(x, wt, None, 1, (0, 0, 0))
