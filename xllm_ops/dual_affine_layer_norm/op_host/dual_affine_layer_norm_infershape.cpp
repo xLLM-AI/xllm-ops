@@ -10,33 +10,41 @@
  * limitations under the License.
  */
 
-#include "op_common/log/log.h"
+#include <cstddef>
+
 #include "register/op_impl_registry.h"
 
 namespace ge {
 namespace {
 ge::graphStatus infer_shape(gert::InferShapeContext* context) {
+  if (context == nullptr) {
+    return ge::GRAPH_FAILED;
+  }
   const gert::Shape* x = context->GetInputShape(0);
   if (x == nullptr) {
-    OP_LOGE(context->GetNodeName(), "DualAffineLayerNorm: missing x");
     return ge::GRAPH_FAILED;
   }
   for (size_t i = 0; i < 2; ++i) {
     gert::Shape* y = context->GetOutputShape(i);
     if (y == nullptr) {
-      OP_LOGE(context->GetNodeName(), "DualAffineLayerNorm: missing y");
       return ge::GRAPH_FAILED;
     }
     *y = *x;
   }
-  return GRAPH_SUCCESS;
+  return ge::GRAPH_SUCCESS;
 }
+
 ge::graphStatus infer_dtype(gert::InferDataTypeContext* context) {
-  context->SetOutputDataType(0, context->GetInputDataType(0));
-  context->SetOutputDataType(1, context->GetInputDataType(0));
-  return GRAPH_SUCCESS;
+  if (context == nullptr) {
+    return ge::GRAPH_FAILED;
+  }
+  const ge::DataType dtype = context->GetInputDataType(0);
+  context->SetOutputDataType(0, dtype);
+  context->SetOutputDataType(1, dtype);
+  return ge::GRAPH_SUCCESS;
 }
 }  // namespace
+
 IMPL_OP_INFERSHAPE(DualAffineLayerNorm)
     .InferShape(infer_shape)
     .InferDataType(infer_dtype);
