@@ -74,24 +74,27 @@ rearrange.
 
 ## Measured result (host102, Ascend910_9382, BF16)
 
-Current acceptance run over the 26 profile shapes (fp32 equivalence checked per shape
-before timing, arms interleaved round by round, 11 rounds, device load 57):
+Acceptance run over the 26 profile shapes, using the file exactly as committed
+(fp32 equivalence checked per shape before timing, arms interleaved round by round,
+11 rounds, device load 54-56):
 
 ```
-baseline total                       116.2 ms
-saved by conv3d_auto (gated shapes)   16.3 ms (14.0%)
+baseline total (median)              117.6 ms
+saved by conv3d_auto (gated shapes)   17.2 ms (14.6%)
 correctness failures                   0 / 26
 
-conv_1280_61_6_7_1280_3_3_3_2_0_0   2958.5 -> 1449.1 us  -51.0%  (10 calls, +15.1 ms)
-conv_1280_61_4_5_1280_1_1_1_0_0_0    323.3 ->  143.4 us  -55.7%  (4 calls, +0.72 ms, bit-exact)
-conv_1280_26_8_10_2560_3_1_1_0_0_0   645.3 ->  409.1 us  -36.6%  (temporal gate)
-conv_1280_14_8_10_2560_3_1_1_0_0_0   518.1 ->  283.4 us  -45.3%  (temporal gate)
+conv_1280_61_6_7_1280_3_3_3_2_0_0   3083.5 -> 1440.0 us  -53.3%  (10 calls, +16.4 ms)
+conv_1280_61_4_5_1280_1_1_1_0_0_0    335.1 ->  179.5 us  -46.4%  (4 calls, +0.62 ms, bit-exact)
+conv_1280_14_8_10_2560_3_1_1_0_0_0   513.4 ->  288.6 us  -43.8%  (temporal gate)
+conv_1280_26_8_10_2560_3_1_1_0_0_0   642.6 ->  410.3 us  -36.2%  (temporal gate)
+conv_128_61_6_7_1280_3_3_3_2_0_0     449.7 ->  405.9 us   -9.7%  (within noise)
 21 non-gated shapes                          bit-identical output, same code path
 ```
 
 The 21 non-gated shapes run literally the same code in both arms, so their spread is
-the resolution of the table: median 3.8%, p90 10.1%, worst 12.4%. Deltas below ~5% on
-a single shape are not measurements.
+the resolution of the table: median 2.1%, p90 5.6%, worst 9.0%. Deltas below ~5% on
+a single shape are not measurements; the min-of-rounds column lands within 2 points of
+the median on every gated shape.
 
 An earlier quiet-window run (load 24) on the previous version of the fold:
 
