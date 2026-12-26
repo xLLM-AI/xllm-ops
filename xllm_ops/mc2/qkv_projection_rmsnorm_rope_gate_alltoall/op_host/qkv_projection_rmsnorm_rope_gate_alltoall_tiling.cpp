@@ -8,6 +8,7 @@
 #include "tiling/tiling_api.h"
 
 #include "../../../qkv_projection_rmsnorm_rope_gate/op_host/qkv_projection_rmsnorm_rope_gate_contract.h"
+#include "../op_kernel/qkv_projection_rmsnorm_rope_gate_stream.h"
 #include "qkv_projection_rmsnorm_rope_gate_alltoall_tiling.h"
 
 namespace optiling {
@@ -86,9 +87,23 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     const auto* qGamma = context->GetInputShape(2);
     const auto* kGamma = context->GetInputShape(3);
     const auto* rope = context->GetInputShape(4);
+    // The weight is row-major or fractal NZ (as the built-in matmul takes it). In both, its origin
+    // shape is the logical [columns, hidden]: an NZ weight is handed over with that shape and its
+    // padded storage shape [hidden / 16, ceil(columns / 16), 16, 16] on the side, as torch_npu
+    // hands it to the built-in matmul. A caller that announces the storage shape alone is
+    // understood as well, as long as the column count is a multiple of 16.
+    const auto* weightDesc = context->GetInputDesc(1);
+    const auto weightFormat = weightDesc == nullptr
+                                  ? ge::FORMAT_RESERVED
+                                  : static_cast<ge::Format>(ge::GetPrimaryFormat(weightDesc->GetStorageFormat()));
+    gert::Shape weightShape = weight->GetOriginShape();
+    if (weightFormat == ge::FORMAT_FRACTAL_NZ && weightShape.GetDimNum() == 4) {
+        weightShape = gert::Shape{weightShape.GetDim(1) * 16, weightShape.GetDim(0) * 16};
+    }
     HeadGeometry heads{};
     if (x == nullptr || weight == nullptr || qGamma == nullptr || kGamma == nullptr || rope == nullptr
-        || !CheckShapes(x->GetStorageShape(), weight->GetStorageShape(), qGamma->GetStorageShape(),
+        || (weightFormat != ge::FORMAT_ND && weightFormat != ge::FORMAT_FRACTAL_NZ)
+        || !CheckShapes(x->GetStorageShape(), weightShape, qGamma->GetStorageShape(),
                         kGamma->GetStorageShape(), rope->GetStorageShape(), false, heads)) {
         return ge::GRAPH_FAILED;
     }
@@ -132,7 +147,7 @@ ge::graphStatus Tiling(gert::TilingContext* context)
         return ge::GRAPH_FAILED;
     }
     data.set_rows(static_cast<int32_t>(rows));
-    const auto columns = static_cast<int32_t>(weight->GetStorageShape().GetDim(0));
+    const auto columns = static_cast<int32_t>(weightShape.GetDim(0));
     data.set_kShift(columns == kReferenceColumns ? static_cast<int32_t>(kShift) : 0);
     data.set_qHeads(heads.qHeads);
     data.set_kvHeads(heads.kvHeads);
@@ -141,12 +156,15 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     data.set_call_tag(static_cast<int32_t>(*callTag));
     const char* debug = getenv("XLLM_QKV_A2A_DBG");
     data.set_dbgFlags(debug != nullptr ? atoi(debug) : 0);
+    data.set_weightNz(weightFormat == ge::FORMAT_FRACTAL_NZ ? 1 : 0);
     if (data.GetDataSize() > raw->GetCapacity()) {
         return ge::GRAPH_FAILED;
     }
     data.SaveToBuffer(raw->GetData(), raw->GetCapacity());
     raw->SetDataSize(data.GetDataSize());
-    workspace[0] = platform.GetLibApiWorkSpaceSize() + kUserWorkspaceBytes;
+    // Two slots of one Cube tile (kTileM x kStreamN BF16) per core.
+    workspace[0] = platform.GetLibApiWorkSpaceSize() +
+                   kBlocks * 2ULL * kTileM * kStreamN * sizeof(uint16_t);
     context->SetBlockDim(kBlocks);
     context->SetTilingKey(0);
     return ge::GRAPH_SUCCESS;

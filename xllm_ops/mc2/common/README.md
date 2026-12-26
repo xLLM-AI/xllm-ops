@@ -6,7 +6,7 @@ ops-transformer: `alltoall_gate_matmul` and `alltoall_gate_matmul_rmsnorm_gate_a
 | File | Content |
 | --- | --- |
 | `mc2_common.cmake` | Build support. `add_mc2_common_support(<OpName>)`, called from the `op_host/CMakeLists.txt` of an operator, compiles the mc2 host sources of the `third_party/ops-transformer` submodule that the two operators use into the host targets of the build (once per build) and adds the include directories of that operator's kernel (the `mc2` directory of the submodule and `op_kernel/` of this directory). |
-| `op_kernel/window_communicator.h` | HcclShmem window direct-write communicator (`XLLM_A2AMM_WINCOMM=1`), used by the kernels of both operators. |
+| `op_kernel/window_communicator.h` | HcclShmem window direct-write communicator (default for `AlltoallGateMatmulRmsnormGateAdd`, `XLLM_A2AMM_WINCOMM=1` for `AlltoallGateMatmul`), used by the kernels of both operators. |
 | `op_kernel/mc2_vec_transpose_gate.h` | Gate transpose stage of the matmul pipeline, used by the kernels of both operators. |
 | `op_host/alltoall_gate_matmul_ext.h` | Input and attribute indices that the gate extension adds to AlltoAllMatmul. The tiling utilities of ops-transformer are used unchanged. |
 | `op_host/cann_log_macros.h` | Corrects `OP_LOGE_WITH_INVALID_INPUT` for the CANN 9.0.0 toolkit; included before every translation unit that compiles the mc2 host sources of ops-transformer. |

@@ -227,15 +227,18 @@ static aclnnStatus DealWithEmptyTensor(uint64_t* workspaceSize, aclOpExecutor** 
     return ACLNN_SUCCESS;
 }
 
-// xllm-ops routeB 开关：XLLM_A2AMM_WINCOMM=1 启用 HcclShmem 窗口直写通信（L0 传 "aiv" 计划 + MTE server
-// 类型，kernel 自管窗口通信、无 AICPU server 任务）。XLLM_A2AMM_AIVPLAN=0 仅供调试：单独退回 AICPU server 类型。
+// xllm-ops 通信路径开关。本算子默认走 HcclShmem 窗口直写（L0 传 "aiv" 计划 + MTE server 类型，kernel 自管窗口
+// 通信、无 AICPU server 任务）：16 rank、每 rank 2606 行时整算子 1.28 ms，MC2/AICPU 协议是 1.69 ms，而且分级任务、
+// 转置直读窗口只在窗口直写路径上生效。窗口直写是直接写对端设备的地址，要求通信组内的 rank 在同一台机器上，
+// 跨机器的通信组要设 XLLM_A2AMM_WINCOMM=0 走 MC2/AICPU 协议。XLLM_A2AMM_AIVPLAN=0 仅供调试：单独退回 AICPU
+// server 类型。
 bool XllmWindowCommEnabled()
 {
     const char* winCommEnv = getenv("XLLM_A2AMM_WINCOMM");
     const char* aivPlanEnv = getenv("XLLM_A2AMM_AIVPLAN");
-    const bool on = (winCommEnv != nullptr && winCommEnv[0] != '0' && winCommEnv[0] != '\0');
+    const bool off = (winCommEnv != nullptr && winCommEnv[0] == '0');
     const bool planOff = (aivPlanEnv != nullptr && aivPlanEnv[0] == '0');
-    return on && !planOff;
+    return !off && !planOff;
 }
 } // namespace
 
