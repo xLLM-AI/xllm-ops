@@ -315,6 +315,19 @@ bool Conv3dTilingEngine::GetConv3DV2TilingData(Ops::NN::Conv3dV2::Conv3DV2Tiling
         return false;
     }
 
+    // Pointwise (1x1x1, stride 1, zero padding) never couples the temporal axis.
+    // NCDHW stores D and H next to each other, so [N,C,D,H,W] is the same memory
+    // as [N,C,1,D*H,W].  Folding D into H raises the matmul M axis from ho*wo to
+    // D*H*Wo, which lets the thin-spatial shapes pick a much larger mAL1 tile.
+    // CheckAllParams() has already validated the pointwise contract above.
+    if (isPointWise && shapeInfo_.di > 1 && shapeInfo_.dOut == shapeInfo_.di &&
+        shapeInfo_.ho == shapeInfo_.hi) {
+        shapeInfo_.hi = static_cast<uint64_t>(shapeInfo_.di) * shapeInfo_.hi;
+        shapeInfo_.di = 1;
+        shapeInfo_.ho = static_cast<uint64_t>(shapeInfo_.dOut) * shapeInfo_.ho;
+        shapeInfo_.dOut = 1;
+    }
+
     if (!InitOutputOrder()) {
         OP_LOGE_WITHOUT_REPORT(logTag_.c_str(), "GetConv3DV2TilingData failed: InitOutputOrder failed.");
         return false;
