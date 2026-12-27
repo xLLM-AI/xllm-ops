@@ -1,0 +1,9 @@
+Source: tilelang-ascend, commit ce41146309e43fdd2d8f492f33bc469ed2a2b6e2.
+File: src/tl_templates/ascend/common.h.
+The local kernel_helpers.h retains TileLang-derived helpers and Ascend 950 adaptations.
+The GM-to-L1 transfer reuses the same xllm-ops ND-to-zN primitive as the common iterator.
+No TileLang Python runtime or shmem runtime is required.
+CATLASS is supplied by the enclosing xllm-ops repository.
+950 compatibility: preserve the existing native reduction override and SIMD
+function attributes; represent zero tile coordinates as uint32_t to avoid
+CATLASS v1.5 CeilDiv returning an unrepresentable type-level constant.
