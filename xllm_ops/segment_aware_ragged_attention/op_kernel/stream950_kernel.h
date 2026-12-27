@@ -2444,12 +2444,11 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
       WaitFlag<HardEvent::V_MTE3>(0);
       int valid = qend - qstart - (int)vid * 64;
       valid = valid < 0 ? 0 : valid > 64 ? 64 : valid;
-      tl::ascend::copy_ub_to_gm<bfloat16_t, 128, 64>(
+      tl::ascend::copy_ub_to_gm<128>(
           O[((int64_t)(packed + vid * 64) * 8 + head) * 128],
           privateDiagonal ? ph[24576] : ph,
           8 * 128,
-          valid,
-          128);
+          valid);
       SetFlag<HardEvent::MTE3_V>(0);
     }
   }
@@ -3934,19 +3933,17 @@ __aicore__ inline void SegmentAttentionStreamSmall(
       if (HEAD_DIM != 64 || !privateDiagonal) {
         WaitFlag<HardEvent::MTE3_V>(0);
         PipeBarrier<PIPE_V>();
-        tl::ascend::copy_ub_to_ub<bfloat16_t, float, 64 * HEAD_DIM>(
-            ph, acc, 64, HEAD_DIM, HEAD_DIM, 64, HEAD_DIM, HEAD_DIM);
+        AscendC::Cast(ph, acc, AscendC::RoundMode::CAST_RINT, 64 * HEAD_DIM);
       }
       SetFlag<HardEvent::V_MTE3>(0);
       WaitFlag<HardEvent::V_MTE3>(0);
       int valid = qend - qstart - (int)vid * 64;
       valid = valid < 0 ? 0 : valid > 64 ? 64 : valid;
-      tl::ascend::copy_ub_to_gm<bfloat16_t, HEAD_DIM, 64>(
+      tl::ascend::copy_ub_to_gm<HEAD_DIM>(
           O[((int64_t)(packed + vid * 64) * 8 + head) * HEAD_DIM],
           ph,
           8 * HEAD_DIM,
-          valid,
-          HEAD_DIM);
+          valid);
       SetFlag<HardEvent::MTE3_V>(0);
     }
   }

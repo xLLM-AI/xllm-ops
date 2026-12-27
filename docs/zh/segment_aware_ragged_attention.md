@@ -84,7 +84,7 @@ output[p,h,:] = cast_bfloat16(sum(weight_j * V_b[j,hkv,:] for j in J_b(i)))
 
 ## 2.2 内部适配模块
 
-OpDef、InferShape/InferDataType、Host Tiling、段元数据与任务调度、arch35 设备实现、ACLNN 调用示例和精度测试分别放置于仓内对应目录。
+OpDef、InferShape/InferDataType、Host Tiling、段元数据与任务调度、Ascend 950 设备实现、ACLNN 调用示例和精度测试分别放置于仓内对应目录。
 
 ## 2.3 需求模块设计
 
@@ -186,7 +186,7 @@ Host/API 检查 rank、dtype、shape 关系、head 配比与支持维度。段�
 
 ## 3.3 支持硬件
 
-本文描述的实现面向 Ascend 950，设备代码使用 arch35 架构路径，验证硬件为 Ascend950PR。
+本文描述的实现面向 Ascend 950，设备入口位于 `op_kernel/segment_aware_ragged_attention.cpp`，通过 `build_aclnn.sh` 中的 A5 分支纳入构建，验证硬件为 Ascend950PR。
 
 ## 3.4 算子约束限制
 
@@ -212,7 +212,7 @@ Host/API 检查 rank、dtype、shape 关系、head 配比与支持维度。段�
 
 正式精度验证包含 66 条用例，由 16 条固定用例、38 条采样用例和 12 条代表性组合构成，覆盖 head 维度、GQA 分组、分页 cache 和异构 batch。Q/K 使用标准正态分布采样并转换为 BF16，完整逻辑 V 使用标准正态分布采样、裁剪至 [-2,2] 后转换为 BF16。按逻辑序列截取 live K/V，并将命中前缀按随机物理页映射写入 cache。默认 sm_scale 采用 FP32 的 `1/sqrt(D)`。
 
-算子目录下的 `tests/pytest/` 提供 66 条精度用例，通过 ACLNN 运行算子并与 CPU float64 参考结果比对。pytest 可导出逐例精度报告。仓内 ACLNN 示例覆盖 tiling key 2、3、4、5 和单段边界。 [用例清单](../../xllm_ops/segment_aware_ragged_attention/tests/pytest/cases.json) · [构建与验证](#构建与验证)
+算子目录下的 `tests/pytest/` 将 66 条精度用例及溢出回归直接写在 pytest 参数里。测试通过仓内 `custom_ops` 绑定调用 ACLNN，与 CPU float64 参考结果比对，并可导出逐例精度报告。仓内 ACLNN 示例覆盖 tiling key 2、3、4、5 和单段边界。 [用例清单](../../xllm_ops/segment_aware_ragged_attention/tests/pytest/test_segment_aware_ragged_attention.py) · [构建与验证](#构建与验证)
 
 逐例将实际输入转换为 float64，计算未收窄参考结果。整体最大绝对误差须小于 1e-2，rule 2 行最大绝对误差须小于 5e-3。Top-10 一致率作为报告指标。
 
@@ -261,9 +261,11 @@ g++ -O2 -std=c++17 "$op_dir/examples/test_aclnn_segment_aware_ragged_attention.c
 "$example"
 ```
 
-安装 pytest、PyTorch 和配套的 `torch_npu` 后运行完整精度测试。需要单例复测时可追加 `-k base_b1`。
+安装 pytest、PyTorch 和配套的 `torch_npu` 后，构建仓内共用的 Python 扩展并运行完整精度测试。需要单例复测时可追加 `-k base_b1`。
 
 ```bash
-python -m pytest -q xllm_ops/segment_aware_ragged_attention/tests/pytest \
+(cd test/python_test && python setup.py build_ext --inplace)
+PYTHONPATH="$PWD/test/python_test:${PYTHONPATH:-}" \
+    python -m pytest -q xllm_ops/segment_aware_ragged_attention/tests/pytest \
     -o junit_family=xunit1 --junitxml=/tmp/segment_accuracy.xml
 ```

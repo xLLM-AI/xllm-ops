@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "acl/acl_rt.h"
 #include "mega_kda_ops.h"
@@ -1407,6 +1408,25 @@ at::Tensor sigmoid_mul_impl_npu(const at::Tensor& x, const at::Tensor& gate) {
   at::Tensor out = at::empty_like(x);
   EXEC_NPU_CMD(aclnnSigmoidMul, x, gate, out);
   return out;
+}
+
+at::Tensor segment_aware_ragged_attention_impl_npu(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& q_seq_starts,
+    const at::Tensor& segment_offsets,
+    const at::Tensor& segment_rules,
+    const at::Tensor& prefix_lens,
+    const at::Tensor& key_cache,
+    const at::Tensor& value_cache,
+    const at::Tensor& block_table,
+    const at::Tensor& sm_scale) {
+  auto output = at::full_like(query, std::numeric_limits<float>::quiet_NaN());
+  EXEC_NPU_CMD(aclnnSegmentAwareRaggedAttention,
+               query, key, value, q_seq_starts, segment_offsets, segment_rules,
+               prefix_lens, key_cache, value_cache, block_table, sm_scale, output);
+  return output;
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> split_qkv_norm_rope_impl_npu(
@@ -3491,6 +3511,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("add_gamma_add_rms_norm",
         &add_gamma_add_rms_norm_impl_npu,
         "add_gamma_add_rms_norm");
+  m.def("segment_aware_ragged_attention", &segment_aware_ragged_attention_impl_npu,
+        "segment_aware_ragged_attention");
   m.def("sigmoid_mul",
         &sigmoid_mul_impl_npu,
         "sigmoid_mul");

@@ -12,10 +12,11 @@
 
 #ifndef SEGMENT_ATTENTION_PAIRED_MIXED_H
 #define SEGMENT_ATTENTION_PAIRED_MIXED_H
-#include "../segment_metadata.h"
-#include "../segment_task_schedule.h"
-#include "../third_party/tilelang/common.h"
+#include "segment_metadata.h"
+#include "segment_task_schedule.h"
+#include "third_party/tilelang/kernel_helpers.h"
 #include "paired_ub_layout.h"
+#include "reduce_2d_950.h"
 
 // AIC: QK for a stage batch, then two PV MMAs per L0C output.
 // AIV: two 64x128 score tiles share one online maximum and output update.
@@ -217,74 +218,10 @@ __aicore__ inline void PairedMaskRows(const AscendC::LocalTensor<float>& s,
   PipeBarrier<PIPE_V>();
 }
 
-// Convert a 64x128 row-major BF16 tile to zN in UB before the MTE3 copy.
-CATLASS_DEVICE_SIMD_VF void SaraPackPzN(__ubuf__ bfloat16_t* dst,
-                                        __ubuf__ bfloat16_t* src) {
-  using namespace AscendC::MicroAPI;
-  RegTensor<bfloat16_t> row;
-  MaskReg full = CreateMask<bfloat16_t, MaskPattern::ALL>();
-  for (uint16_t r = 0; r < 64; ++r) {
-    LoadAlign(row, src + r * 128);
-    StoreAlign<bfloat16_t, DataCopyMode::DATA_BLOCK_COPY>(
-        dst + r * 16, row, 64, full);
-  }
-}
-
-__aicore__ inline void SaraStorePDirect(
-    const AscendC::LocalTensor<bfloat16_t>& ring,
-    const AscendC::LocalTensor<bfloat16_t>& packed,
-    const AscendC::LocalTensor<bfloat16_t>& rowmajor,
-    int tile,
-    int lane) {
-  using namespace AscendC;
-  WaitFlag<HardEvent::MTE3_V>(0);
-  SaraPackPzN((__ubuf__ bfloat16_t*)packed.GetPhyAddr(),
-              (__ubuf__ bfloat16_t*)rowmajor.GetPhyAddr());
-  SetFlag<HardEvent::V_MTE3>(0);
-  WaitFlag<HardEvent::V_MTE3>(0);
-  const int slot = tile & 1;
-  CrossCoreWaitFlag<4, PIPE_MTE3>(6 + slot);
-  // zN: eight column groups, 64 rows each, full destination has 128 rows.
-  DataCopy(
-      ring[slot * 16384 + lane * 1024], packed, DataCopyParams(8, 64, 0, 64));
-  CrossCoreSetFlag<4, PIPE_MTE3>(6 + slot);
-  // Exactly one outstanding UB-DMA-free token, including the last tile.
-  SetFlag<HardEvent::MTE3_V>(0);
-}
-
 // 950 native FIX writes row halves to the two AIV UBs at the same offset.
 constexpr AscendC::FixpipeConfig SARA_FIX_UB_CFG = {
     AscendC::CO2Layout::ROW_MAJOR,
     true};
-template <typename T>
-__aicore__ inline void SaraFixToUb(const AscendC::LocalTensor<T>& dst,
-                                   const AscendC::LocalTensor<float>& src,
-                                   int n) {
-  AscendC::FixpipeParamsC310<AscendC::CO2Layout::ROW_MAJOR> cp;
-  cp.nSize = n;
-  cp.mSize = 128;
-  cp.srcStride = 128;
-  cp.dstStride = n;
-  cp.quantPre = AscendC::IsSameType<T, float>::value  ? QuantMode_t::NoQuant
-                : AscendC::IsSameType<T, half>::value ? QuantMode_t::F322F16
-                                                      : QuantMode_t::F322BF16;
-  cp.reluEn = false;
-  cp.unitFlag = 0;
-  if constexpr (AscendC::IsSameType<T, float>::value) {
-    cp.dualDstCtl = 1;
-    AscendC::Fixpipe<T, float, SARA_FIX_UB_CFG>(dst, src, cp);
-  } else {
-    // 950 dual destination mode requires NoQuant. Split 16-bit conversion
-    // manually.
-    cp.mSize = 64;
-    cp.dualDstCtl = 0;
-    cp.subBlockId = false;
-    AscendC::Fixpipe<T, float, SARA_FIX_UB_CFG>(dst, src, cp);
-    cp.subBlockId = true;
-    AscendC::Fixpipe<T, float, SARA_FIX_UB_CFG>(dst, src[1024], cp);
-  }
-}
-
 __aicore__ inline void PairedStoreP(
     const AscendC::LocalTensor<float>& p,
     const AscendC::LocalTensor<bfloat16_t>& buffer,
@@ -305,8 +242,7 @@ __aicore__ inline void PairedStoreP(
   WaitFlag<HardEvent::MTE3_V>(0);
   PipeBarrier<PIPE_V>();
   if (!preconverted)
-    tl::ascend::copy_ub_to_ub<bfloat16_t, float, 8192>(
-        buffer, p, 64, 128, 128, 64, 128, 128);
+    AscendC::Cast(buffer, p, AscendC::RoundMode::CAST_RINT, 8192);
   SetFlag<HardEvent::V_MTE3>(0);
   WaitFlag<HardEvent::V_MTE3>(0);
   AscendC::DataCopy(
@@ -314,8 +250,7 @@ __aicore__ inline void PairedStoreP(
   SetFlag<HardEvent::MTE3_V>(0);
   if (accurate) {
     PipeBarrier<PIPE_V>();
-    tl::ascend::copy_ub_to_ub<float, bfloat16_t, 8192>(
-        scratch, buffer, 64, 128, 128, 64, 128, 128);
+    AscendC::Cast(scratch, buffer, AscendC::RoundMode::CAST_NONE, 8192);
     PipeBarrier<PIPE_V>();
     SetMaskNorm();
     SetVectorMask<uint8_t>(0, 0xffffffffffffffffULL);
@@ -323,16 +258,14 @@ __aicore__ inline void PairedStoreP(
         scratch, p, scratch, MASK_PLACEHOLDER, 128, BinaryRepeatParams());
     WaitFlag<HardEvent::MTE3_V>(0);
     PipeBarrier<PIPE_V>();
-    tl::ascend::copy_ub_to_ub<bfloat16_t, float, 8192>(
-        buffer, scratch, 64, 128, 128, 64, 128, 128);
+    AscendC::Cast(buffer, scratch, AscendC::RoundMode::CAST_RINT, 8192);
     SetFlag<HardEvent::V_MTE3>(0);
     WaitFlag<HardEvent::V_MTE3>(0);
-    tl::ascend::copy_ub_to_gm<bfloat16_t, 128, 64>(
+    tl::ascend::copy_ub_to_gm<128>(
         low[(core * stages + index) * 16384 + lane * 8192],
         buffer,
         128,
-        64,
-        128);
+        64);
     SetFlag<HardEvent::MTE3_V>(0);
   }
   if ((index + 1) % cross == 0 || index + 1 == iterations)
@@ -366,10 +299,6 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
                                               int64_t max_segs,
                                               int64_t max_blocks) {
   // Two QK tiles form one softmax/PV pair and fit entirely in AIV UB.
-  if constexpr (HEAD_DIM == 128) {
-    num_stages = 2;
-    cross_interval = 1;
-  }
   static_assert(HEAD_DIM == 32 || HEAD_DIM == 64,
                 "Paired attention supports small heads");
   using UbLayout = sara::PairedUbLayout950;
@@ -412,9 +341,7 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
   AscendC::GlobalTensor<float> sm_scale;
   sm_scale.SetGlobalBuffer((__gm__ float*)sm_scale_handle);
   const float scale_value = sm_scale.GetValue(0);
-  constexpr float default_scale =
-      HEAD_DIM == 128 ? 0.0883883461356163f
-                      : (HEAD_DIM == 64 ? 0.125f : 0.1767766922712326f);
+  constexpr float default_scale = HEAD_DIM == 64 ? 0.125f : 0.1767766922712326f;
   const bool non_default_scale = scale_value != default_scale;
 
   AscendC::TBuf<AscendC::TPosition::A2> ascend_l0a;
@@ -461,12 +388,6 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
   auto l0c_s = ascend_l0c.GetWithOffset<float>(32768, 0);
   auto v_l1 = ascend_l1.GetWithOffset<bfloat16_t>(16384, 65536);
   auto p_l1 = ascend_l1.GetWithOffset<bfloat16_t>(16384, 98304);
-  constexpr uint32_t kDirectPBase = 393216;
-  static_assert(
-      131072 + 2 * cached_candidate_tiles * 128 * HEAD_DIM * 2 <= kDirectPBase,
-      "K cache overlaps P ring");
-  static_assert(kDirectPBase + 2 * 32768 <= 524032, "P ring exceeds L1");
-  auto direct_p_l1 = ascend_l1.GetWithOffset<bfloat16_t>(32768, kDirectPBase);
   auto l0b_o = ascend_l0b.GetWithOffset<bfloat16_t>(32768, 0);
   auto l0a_o = ascend_l0a.GetWithOffset<bfloat16_t>(32768, 0);
   auto row_rule_buf = AscendC::LocalTensor<int>(
@@ -520,10 +441,6 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
     int64_t key_cache_tag0 = -1, key_cache_tag1 = -1;
     uint32_t key_cache_mask0 = 0, key_cache_mask1 = 0;
     AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(3);
-    AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(6);
-    AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(22);
-    AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(7);
-    AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(23);
     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(0);
     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(1);
     AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(2);
@@ -684,7 +601,7 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
         // Non-default scales reuse consumed FP32 score slots for partial O.
         // Finish consuming the previous O batch before overwriting its slots
         // with new scores, including when advancing to another query tile.
-        if (HEAD_DIM == 128 || non_default_scale) AscendC::CrossCoreWaitFlag(5);
+        if (non_default_scale) AscendC::CrossCoreWaitFlag(5);
         int32_t condval_13;
         if (_remaining < num_stages) {
           condval_13 = _remaining;
@@ -814,7 +731,7 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
           if ((i + 1) % cross_interval == 0 || i + 1 == condval_13)
             AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(0);
         }
-        if (HEAD_DIM != 128 && !non_default_scale)
+        if (!non_default_scale)
           AscendC::CrossCoreWaitFlag(5);
         int32_t condval_18;
         if (_remaining < num_stages) {
@@ -890,40 +807,25 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
           const int32_t pair = i_1 / 2;
           const int32_t out_side = pair % 2;
           const bool finish_pair = side == 1 || i_1 + 1 == condval_18;
-          const bool direct_p =
-              HEAD_DIM == 128 &&
-              !PairedUseProbabilityResidual(q_start, non_default_scale) &&
-              num_effective_k > 1;
-          if (direct_p) {
-            AscendC::CrossCoreWaitFlag<4, PIPE_MTE1>(6 + (i_1 & 1));
-            AscendC::CrossCoreWaitFlag<4, PIPE_MTE1>(22 + (i_1 & 1));
-          } else {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(1);
-            if (i_1 % cross_interval == 0) AscendC::CrossCoreWaitFlag(2);
-            tl::ascend::copy_gm_to_l1<bfloat16_t, 128, 128>(
-                p_l1,
-                workspace_2[(cid * num_stages + i_1) * 16384],
-                128,
-                128,
-                128,
-                true);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(1);
-          }
+          AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(1);
+          if (i_1 % cross_interval == 0) AscendC::CrossCoreWaitFlag(2);
+          tl::ascend::copy_gm_to_l1<bfloat16_t, 128, 128>(
+              p_l1,
+              workspace_2[(cid * num_stages + i_1) * 16384],
+              128,
+              128,
+              128,
+              true);
+          AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(1);
           AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(2);
           AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(side);
           tl::ascend::copy_l1_to_l0b<bfloat16_t, 128, HEAD_DIM, false>(
               l0b_o[side * 16384], v_l1, 128, HEAD_DIM);
           AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(2);
-          if (!direct_p) AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(1);
-          auto p_source = direct_p ? direct_p_l1[(i_1 & 1) * 16384] : p_l1;
+          AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(1);
           tl::ascend::copy_l1_to_l0a<bfloat16_t, 128, 128, false>(
-              l0a_o[side * 16384], p_source, 128, 128);
-          if (direct_p) {
-            AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(6 + (i_1 & 1));
-            AscendC::CrossCoreSetFlag<4, PIPE_MTE1>(22 + (i_1 & 1));
-          } else {
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(1);
-          }
+              l0a_o[side * 16384], p_l1, 128, 128);
+          AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(1);
           AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(side);
           AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(side);
           if (side == 0) AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(out_side);
@@ -963,42 +865,35 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
           if (finish_pair) {
             AscendC::SetFlag<AscendC::HardEvent::M_FIX>(out_side);
             AscendC::WaitFlag<AscendC::HardEvent::M_FIX>(out_side);
-            if constexpr (HEAD_DIM == 128) {
-              if (non_default_scale)
-                SaraFixToUb(o_work_buf, l0c_s[out_side * 16384], HEAD_DIM);
-              else
-                SaraFixToUb(o_io_buf, l0c_s[out_side * 16384], HEAD_DIM);
+            if (non_default_scale) {
+              // Pair p has consumed score slots 2p and 2p+1. Reusing slot p
+              // cannot overwrite an unread score; D<=128 fits in one slot.
+              tl::ascend::copy_l0c_to_gm<float,
+                                         float,
+                                         Catlass::layout::RowMajor,
+                                         128,
+                                         128,
+                                         0>(
+                  workspace_s_fp32[(cid * num_stages + pair) * 16384],
+                  l0c_s[out_side * 16384],
+                  HEAD_DIM,
+                  128,
+                  HEAD_DIM,
+                  0);
             } else {
-              if (non_default_scale) {
-                // Pair p has consumed score slots 2p and 2p+1. Reusing slot p
-                // cannot overwrite an unread score; D<=128 fits in one slot.
-                tl::ascend::copy_l0c_to_gm<float,
-                                           float,
-                                           Catlass::layout::RowMajor,
-                                           128,
-                                           128,
-                                           0>(
-                    workspace_s_fp32[(cid * num_stages + pair) * 16384],
-                    l0c_s[out_side * 16384],
-                    HEAD_DIM,
-                    128,
-                    HEAD_DIM,
-                    0);
-              } else {
-                tl::ascend::copy_l0c_to_gm<float,
-                                           bfloat16_t,
-                                           Catlass::layout::RowMajor,
-                                           128,
-                                           128,
-                                           0>(
-                    workspace_3_bf16[(cid * num_stages + pair) *
-                                     output_tile_elements],
-                    l0c_s[out_side * 16384],
-                    HEAD_DIM,
-                    128,
-                    HEAD_DIM,
-                    0);
-              }
+              tl::ascend::copy_l0c_to_gm<float,
+                                         bfloat16_t,
+                                         Catlass::layout::RowMajor,
+                                         128,
+                                         128,
+                                         0>(
+                  workspace_3_bf16[(cid * num_stages + pair) *
+                                   output_tile_elements],
+                  l0c_s[out_side * 16384],
+                  HEAD_DIM,
+                  128,
+                  HEAD_DIM,
+                  0);
             }
             AscendC::SetFlag<AscendC::HardEvent::FIX_M>(out_side);
             if ((pair + 1) % cross_interval == 0 || i_1 + 1 == condval_18)
@@ -1217,15 +1112,8 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
                            scale_value);
           const int32_t cur = (k_outer_1 * (num_stages / 2) + pair) % 2;
           const int32_t prv = 1 - cur;
-          tl::ascend::reduce_2d<float,
-                                reduce2d_v2::Reduce2DKind::kMax,
-                                true,
-                                64,
-                                128,
-                                -1,
-                                128,
-                                false>(
-              neg_sm[cur * 64], work_ub, tmp_ub.ReinterpretCast<float>());
+          reduce2d_v2::Reduce2D<reduce2d_v2::Reduce2DKind::kMax>(
+                neg_sm[cur * 64], work_ub);
           AscendC::PipeBarrier<PIPE_V>();
           AscendC::Muls<float, false>(neg_sm[cur * 64],
                                       neg_sm[cur * 64],
@@ -1234,16 +1122,8 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
                                       1,
                                       AscendC::UnaryRepeatParams());
           if (second) {
-            tl::ascend::reduce_2d<float,
-                                  reduce2d_v2::Reduce2DKind::kMax,
-                                  true,
-                                  64,
-                                  128,
-                                  -1,
-                                  128,
-                                  false>(sumexp_is[pair * 64],
-                                         score_pair,
-                                         tmp_ub.ReinterpretCast<float>());
+            reduce2d_v2::Reduce2D<reduce2d_v2::Reduce2DKind::kMax>(
+                sumexp_is[pair * 64], score_pair);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Muls<float, false>(sumexp_is[pair * 64],
                                         sumexp_is[pair * 64],
@@ -1301,21 +1181,13 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
           // a second rounding error from dividing an unnormalized BF16 sum.
           if (num_effective_k == 1) {
             AscendC::PipeBarrier<PIPE_V>();
-            tl::ascend::reduce_2d<float,
-                                  reduce2d_v2::Reduce2DKind::kSum,
-                                  true,
-                                  64,
-                                  128,
-                                  -1,
-                                  128,
-                                  false>(
-                sumexp_is[pair * 64], work_ub, tmp_ub.ReinterpretCast<float>());
+            reduce2d_v2::Reduce2D<reduce2d_v2::Reduce2DKind::kSum>(
+                sumexp_is[pair * 64], work_ub);
             AscendC::PipeBarrier<PIPE_V>();
-            tl::ascend::Broadcast<float, 2, 1, false>(buf_2d,
-                                                      sumexp_is[pair * 64],
-                                                      tmp_ub,
-                                                      (uint32_t[]){64, 128},
-                                                      (uint32_t[]){64, 1});
+            const uint32_t dstShape[] = {64, 128};
+            const uint32_t srcShape[] = {64, 1};
+            AscendC::Broadcast<float, 2, 1, false>(
+                buf_2d, sumexp_is[pair * 64], dstShape, srcShape, tmp_ub);
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::Div<float, false>(work_ub,
                                        work_ub,
@@ -1324,60 +1196,39 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
                                        128,
                                        AscendC::BinaryRepeatParams());
             AscendC::PipeBarrier<PIPE_V>();
-            tl::ascend::reduce_2d<float,
-                                  reduce2d_v2::Reduce2DKind::kSum,
-                                  true,
-                                  64,
-                                  128,
-                                  -1,
-                                  128,
-                                  false>(
-                sumexp_is[pair * 64], work_ub, tmp_ub.ReinterpretCast<float>());
+            reduce2d_v2::Reduce2D<reduce2d_v2::Reduce2DKind::kSum>(
+                sumexp_is[pair * 64], work_ub);
           }
-          if (HEAD_DIM == 128 && fast_p_cast) {
-            SaraStorePDirect(direct_p_l1,
-                             buf_2d.ReinterpretCast<bfloat16_t>(),
-                             acc_s_half,
-                             i0,
-                             vid);
-            if (second)
-              SaraStorePDirect(direct_p_l1,
-                               buf_2d.ReinterpretCast<bfloat16_t>(),
-                               o_io_buf,
-                               i1,
-                               vid);
-          } else {
+          PairedStoreP(
+              work_ub,
+              acc_s_half,
+              buf_2d,
+              workspace_2,
+              probability_residual,
+              cid,
+              vid,
+              num_stages,
+              i0,
+              condval_32,
+              cross_interval,
+              PairedUseProbabilityResidual(q_start_1, non_default_scale),
+              fast_p_cast);
+          if (second) {
+            auto second_p = fast_p_cast ? o_io_buf : acc_s_half;
             PairedStoreP(
-                work_ub,
-                acc_s_half,
+                score_pair,
+                second_p,
                 buf_2d,
                 workspace_2,
                 probability_residual,
                 cid,
                 vid,
                 num_stages,
-                i0,
+                i1,
                 condval_32,
                 cross_interval,
                 PairedUseProbabilityResidual(q_start_1, non_default_scale),
                 fast_p_cast);
-            if (second) {
-              auto second_p = fast_p_cast ? o_io_buf : acc_s_half;
-              PairedStoreP(
-                  score_pair,
-                  second_p,
-                  buf_2d,
-                  workspace_2,
-                  probability_residual,
-                  cid,
-                  vid,
-                  num_stages,
-                  i1,
-                  condval_32,
-                  cross_interval,
-                  PairedUseProbabilityResidual(q_start_1, non_default_scale),
-                  fast_p_cast);
-            }
           }
           if (second) {
             AscendC::PipeBarrier<PIPE_V>();
@@ -1434,36 +1285,22 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
           AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
           if (i_3 % cross_interval == 0) AscendC::CrossCoreWaitFlag(4);
           if (non_default_scale) {
-            {
-              if constexpr (HEAD_DIM != 128)
-                AscendC::DataCopy(
-                    o_work_buf,
-                    workspace_s_fp32[(cid * num_stages + i_3) * 16384 +
-                                     vid * (64 * HEAD_DIM)],
-                    64 * HEAD_DIM);
-            }
+            AscendC::DataCopy(
+                o_work_buf,
+                workspace_s_fp32[(cid * num_stages + i_3) * 16384 +
+                                 vid * (64 * HEAD_DIM)],
+                64 * HEAD_DIM);
           } else {
-            {
-              if constexpr (HEAD_DIM != 128)
-                AscendC::DataCopy(o_io_buf,
-                                  workspace_3_bf16[(cid * num_stages + i_3) *
-                                                       output_tile_elements +
-                                                   vid * (64 * HEAD_DIM)],
-                                  64 * HEAD_DIM);
-            }
+            AscendC::DataCopy(
+                o_io_buf,
+                workspace_3_bf16[(cid * num_stages + i_3) * output_tile_elements +
+                                vid * (64 * HEAD_DIM)],
+                64 * HEAD_DIM);
           }
           AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
           AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
           if (!non_default_scale) {
-            tl::ascend::copy_ub_to_ub<float, bfloat16_t, 64 * HEAD_DIM>(
-                o_work_buf,
-                o_io_buf,
-                64,
-                HEAD_DIM,
-                HEAD_DIM,
-                64,
-                HEAD_DIM,
-                HEAD_DIM);
+            AscendC::Cast(o_work_buf, o_io_buf, AscendC::RoundMode::CAST_NONE, 64 * HEAD_DIM);
           }
           AscendC::PipeBarrier<PIPE_V>();
           PairedRescaleAddVf<HEAD_DIM>(
@@ -1472,11 +1309,7 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
               (__ubuf__ float*)r_factors[i_3 * 64].GetPhyAddr());
           AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
         }
-        if constexpr (HEAD_DIM == 128) {
-          AscendC::CrossCoreSetFlag<0x2, PIPE_V>(5);
-        } else {
-          AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(5);
-        }
+        AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(5);
       }
       for (int32_t sub = 0; sub < 2; ++sub) {
         constexpr int32_t SUB_ELEMENTS = 32 * HEAD_DIM;
@@ -1492,32 +1325,20 @@ __aicore__ inline void SegmentAttentionPaired(GM_ADDR Q_handle,
             (__ubuf__ float*)sumexp[sub * 32].GetPhyAddr());
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
         AscendC::PipeBarrier<PIPE_V>();
-        tl::ascend::copy_ub_to_ub<bfloat16_t, float, SUB_ELEMENTS>(
-            o_acc_half[ub_offset],
-            acc_o[ub_offset],
-            32,
-            HEAD_DIM,
-            HEAD_DIM,
-            32,
-            HEAD_DIM,
-            HEAD_DIM);
+        AscendC::Cast(o_acc_half[ub_offset], acc_o[ub_offset], AscendC::RoundMode::CAST_RINT, SUB_ELEMENTS);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
         const int32_t head = task_id % 8;
         const int64_t out_offset =
             ((int64_t)(q_packed_start_1 + row_offset) * 8 + head) * HEAD_DIM;
-        tl::ascend::copy_ub_to_gm<bfloat16_t, HEAD_DIM, 32>(
+        tl::ascend::copy_ub_to_gm<HEAD_DIM>(
             Output[out_offset],
             o_acc_half[ub_offset],
             8 * HEAD_DIM,
-            valid_rows,
-            HEAD_DIM);
+            valid_rows);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
       }
     }
-    // Drain the two seeded free tokens; each direct tile returns its token.
-    AscendC::CrossCoreWaitFlag<4, PIPE_MTE3>(6);
-    AscendC::CrossCoreWaitFlag<4, PIPE_MTE3>(7);
     // Match the AIC's final P-consumed token before leaving the mixed block.
     AscendC::CrossCoreWaitFlag(3);
     AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);

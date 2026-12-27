@@ -1321,12 +1321,11 @@ __aicore__ inline void SegmentAttentionPrefixStream(
       WaitFlag<HardEvent::V_MTE3>(0);
       int valid = qend - qstart - (int)vid * 64;
       valid = valid < 0 ? 0 : valid > 64 ? 64 : valid;
-      tl::ascend::copy_ub_to_gm<bfloat16_t, 128, 64>(
+      tl::ascend::copy_ub_to_gm<128>(
           O[((int64_t)(packed + vid * 64) * 8 + head) * 128],
           privateDiagonal ? ph[24576] : ph,
           8 * 128,
-          valid,
-          128);
+          valid);
       SetFlag<HardEvent::MTE3_V>(0);
     }
   }

@@ -1723,20 +1723,18 @@ __aicore__ inline void SegmentAttentionStream(GM_ADDR Q_handle,
             WaitFlag<HardEvent::V_MTE3>(DOUBLE_S ? 1 : 0);
             if constexpr (DOUBLE_S) {
               auto output = acc.template ReinterpretCast<bfloat16_t>();
-              tl::ascend::copy_ub_to_gm<bfloat16_t, 128, 64>(
+              tl::ascend::copy_ub_to_gm<128>(
                   O[((int64_t)(qs[qi] - prefix + vid * 64) * 8 + head) * 128],
                   output[qi * 8192],
                   8 * 128,
-                  validRows,
-                  128);
+                  validRows);
               if (w == workCount) SetFlag<HardEvent::MTE3_V>(1);
             } else {
-              tl::ascend::copy_ub_to_gm<bfloat16_t, 128, 64>(
+              tl::ascend::copy_ub_to_gm<128>(
                   O[((int64_t)(qs[qi] - prefix + vid * 64) * 8 + head) * 128],
                   ph,
                   8 * 128,
-                  validRows,
-                  128);
+                  validRows);
               SetFlag<HardEvent::MTE3_V>(0);
             }
           } else if (commonFirstEpoch && workEpoch[w - 1] == 0)

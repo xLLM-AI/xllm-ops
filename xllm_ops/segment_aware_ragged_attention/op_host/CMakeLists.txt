@@ -19,6 +19,7 @@ add_ops_compile_options(
     OPTIONS
         -DCATLASS_ARCH=3510
         -I${CANN_3RD_LIB_PATH}/catlass/include
+        -I${OPS_XLLM_COMMON_INC}
 )
 
 if (NOT BUILD_OPS_RTY_KERNEL)

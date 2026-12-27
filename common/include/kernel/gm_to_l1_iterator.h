@@ -16,6 +16,7 @@
 #ifndef GM_TO_L1_ITERATOR_H
 #define GM_TO_L1_ITERATOR_H
 
+#include "gm_to_l1_nd_to_zn.h"
 #include "iterator.h"
 
 constexpr uint32_t STRIDE_LIMIT_H = 65536;
@@ -139,16 +140,8 @@ struct gm_to_l1<ArchTag, DataType, DataFormatT::ND, DataFormatT::ZN> {
                         uint32_t dVal)
     {
         if (dVal < STRIDE_LIMIT_H) {
-            AscendC::DataCopy(l1Tensor,
-                              gmTensor,
-                              AscendC::Nd2NzParams(1,           // ndNum
-                                                   nTileActual, // nValue
-                                                   dTileActual, // dValue
-                                                   0,           // srcNdMatrixStride, unused
-                                                   dVal,        // srcDValue
-                                                   nTileCeil,   // dstNzC0Stride
-                                                   1,           // dstNzNStride
-                                                   0));         // dstNzMatrixStride, unused
+            xllm::kernel::CopyGmToL1NdToZn(
+                l1Tensor, gmTensor, nTileActual, dTileActual, dVal, nTileCeil);
         } else {
             for (uint32_t i = 0; i < nTileActual; ++i) {
                 AscendC::DataCopy(l1Tensor,

@@ -1,6 +1,7 @@
 Source: tilelang-ascend, commit ce41146309e43fdd2d8f492f33bc469ed2a2b6e2.
 File: src/tl_templates/ascend/common.h.
-The local common.h contains the helper functions used by SegmentAwareRaggedAttention and the Ascend 950 adaptations described below.
+The local kernel_helpers.h retains TileLang-derived helpers and Ascend 950 adaptations.
+The GM-to-L1 transfer reuses the same xllm-ops ND-to-zN primitive as the common iterator.
 No TileLang Python runtime or shmem runtime is required.
 CATLASS is supplied by the enclosing xllm-ops repository.
 950 compatibility: preserve the existing native reduction override and SIMD

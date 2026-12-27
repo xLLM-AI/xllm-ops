@@ -340,6 +340,16 @@ def sigmoid_mul_npu(x, gate):
     return custom_ops_lib.sigmoid_mul(x, gate)
 
 
+def segment_aware_ragged_attention(
+    query, key, value, q_seq_starts, segment_offsets, segment_rules,
+    prefix_lens, key_cache, value_cache, block_table, sm_scale,
+):
+    return custom_ops_lib.segment_aware_ragged_attention(
+        query, key, value, q_seq_starts, segment_offsets, segment_rules,
+        prefix_lens, key_cache, value_cache, block_table, sm_scale,
+    )
+
+
 # split_qkv_norm_rope: fused SplitQKV + QK-RMSNorm + RoPE (NeoX half-split).
 #   qkv:[B,S,(Nq+2*Nk)*D+tail], gamma:[D], cos/sin:[B,S,rope_stride].
 #   Returns (q, k, v): BSND [B,S,H*D] or BNSD [B,H,S,D] when layout_bnsd=True.
