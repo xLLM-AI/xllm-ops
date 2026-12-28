@@ -16,9 +16,8 @@ constexpr uint32_t kRouterChunks = ::mega_moe_ec::kHidden / kRouterChunkK;
 constexpr uint32_t kRotatedStripes = 2 * (kRouterChunks - 1);
 static_assert(::mega_moe_ec::kHidden % kRouterChunkK == 0 && kRouterChunks > 0);
 
-template <bool Nz>
 using RouterBase =
-    Gemm::Tile::TileCopy<Arch::AtlasA2, Row, Weight<Nz>, Row, void>;
+    Gemm::Tile::TileCopy<Arch::AtlasA2, Row, Weight, Row, void>;
 
 template <class Copy, int32_t KStride = 1>
 struct LoadTileRouterChunk {
@@ -45,37 +44,53 @@ struct LoadTileRouterChunk {
   }
 };
 
-template <bool Nz>
-struct TileRouterCopies : RouterBase<Nz> {
-  using CopyGmToL1A = LoadTileRouterChunk<typename RouterBase<Nz>::CopyGmToL1A>;
-  using CopyGmToL1B = LoadTileRouterChunk<typename RouterBase<Nz>::CopyGmToL1B,
-                                          Nz ? ::mega_moe_ec::kBlock : 1>;
+struct TileRouterCopies : RouterBase {
+  using CopyGmToL1A = LoadTileRouterChunk<typename RouterBase::CopyGmToL1A>;
+  using CopyGmToL1B = LoadTileRouterChunk<typename RouterBase::CopyGmToL1B,
+                                          ::mega_moe_ec::kBlock>;
 };
 
-template <bool Nz>
 using TileRouterBlock =
     Gemm::Block::BlockMmad<Gemm::MmadAtlasA2Pingpong<true>,
                            GemmShape<kRouterTileRows, 64, kRouterTileK>,
                            GemmShape<kRouterTileRows, 64, 64>,
                            Row,
-                           Weight<Nz>,
+                           Weight,
                            Row,
                            void,
-                           TileRouterCopies<Nz>>;
+                           TileRouterCopies>;
 
-template <bool Nz>
-struct TileRouter : TileRouterBlock<Nz> {
+struct TileRouter : TileRouterBlock {
   CATLASS_DEVICE TileRouter(Arch::Resource<Arch::AtlasA2>& res)
-      : TileRouterBlock<Nz>(res) {}
+      : TileRouterBlock(res) {}
   CATLASS_DEVICE void stripe(uint32_t n) {
     this->copyGmToL1A.stripeIndex = n;
     this->copyGmToL1B.stripeIndex = n;
   }
 };
 
-// The router and metadata stages share a stream. X is published past the
-// expert bank, so the following exchanges cannot overwrite it.
-template <bool Nz>
+CATLASS_DEVICE void publishTokens(GM_ADDR x, GM_ADDR published, uint32_t rows,
+                                  uint32_t workers) {
+  using namespace AscendC;
+  constexpr uint32_t width = ::mega_moe_ec::kHidden, depth = 4;
+  GlobalTensor<bfloat16_t> src, dst;
+  src.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(x));
+  dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(published));
+  LocalTensor<bfloat16_t> buf(TPosition::VECIN, 0, depth * width);
+  for (uint32_t j = 0; j < depth; ++j) SetFlag<HardEvent::MTE3_MTE2>(j);
+  uint32_t j = 0;
+  for (uint32_t row = GetBlockIdx(); row < rows; row += workers) {
+    WaitFlag<HardEvent::MTE3_MTE2>(j);
+    DataCopy(buf[j * width], src[row * width], width);
+    SetFlag<HardEvent::MTE2_MTE3>(j);
+    WaitFlag<HardEvent::MTE2_MTE3>(j);
+    DataCopy(dst[row * width], buf[j * width], width);
+    SetFlag<HardEvent::MTE3_MTE2>(j);
+    j = (j + 1) % depth;
+  }
+  for (uint32_t i = 0; i < depth; ++i) WaitFlag<HardEvent::MTE3_MTE2>(i);
+}
+
 CATLASS_DEVICE void ProjectRouterAndPublishTokens(GM_ADDR x,
                                                   GM_ADDR weight,
                                                   GM_ADDR scores,
@@ -91,7 +106,7 @@ CATLASS_DEVICE void ProjectRouterAndPublishTokens(GM_ADDR x,
     b.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(weight));
     c.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(scores));
     Arch::Resource<Arch::AtlasA2> resource;
-    TileRouter<Nz> block(resource);
+    TileRouter block(resource);
     // Match the per-rank BF16 projection in xLLM. K accumulation order
     // matters when two tokens tie at the expert-choice cutoff. The last
     // pair of stripes uses natural K order, including the partial tile.
@@ -108,13 +123,13 @@ CATLASS_DEVICE void ProjectRouterAndPublishTokens(GM_ADDR x,
       block(a[row * k],
             layout::RowMajor(rows, k),
             b,
-            weightLayout<Nz>(k, n),
+            weightLayout(k, n),
             c[row * n],
             layout::RowMajor(rows, n),
             GemmCoord(m, n, k));
     }
   } else {
-    copyRowsWithPitch<k>(x, published, rows, k, k, workers);
+    publishTokens(x, published, rows, workers);
   }
   AscendC::PipeBarrier<PIPE_ALL>();
 }

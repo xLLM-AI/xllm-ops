@@ -1,13 +1,13 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
 // Validate the ACLNN descriptors before launching any collective.
 #pragma once
-#include "mega_moe_ec_world.h"
-#include "mega_moe_ec_route_workspace.h"
+#include "mega_moe_ec_window.h"
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 #include <initializer_list>
 namespace optiling::ec_world {
 using namespace ::mega_moe_ec;
+constexpr uint32_t kRouteTile = 4096;
 template <class Shape, class Desc>
 inline bool Matches(const Shape* s,
                     const Desc* d,
