@@ -110,10 +110,25 @@ build_ops() {
         exit 1
     fi
 
+    # 仅 A2/A3 的构建由 xllm_ops/megamoe_prefill_a3_glm5.3flash 以一等算子提供，不再从
+    # ops-transformer 子模块重复构建；其他 SoC（如 ascend950）以及同时包含
+    # A5 的混合 SoC 构建仍走子模块，避免同名算子落入两个 vendor。
+    local -a build_ops_list=("${OPS[@]}")
+    if [[ ",${SOC}," != *",ascend950,"* && ",${SOC}," != *",ascend960dt,"* \
+          && ( ",${SOC}," == *",ascend910b,"* || ",${SOC}," == *",ascend910_93,"* ) ]]; then
+        local -a filtered_ops=()
+        for op in "${build_ops_list[@]}"; do
+            if [[ "${op}" != "mega_moe" ]]; then
+                filtered_ops+=("${op}")
+            fi
+        done
+        build_ops_list=("${filtered_ops[@]}")
+    fi
+
     # 将 OPS 数组转换为逗号分隔字符串
     local ops_str=""
     local op
-    for op in "${OPS[@]}"; do
+    for op in "${build_ops_list[@]}"; do
         if [[ -z "${ops_str}" ]]; then
             ops_str="${op}"
         else
