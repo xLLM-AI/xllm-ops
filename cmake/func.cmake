@@ -250,9 +250,14 @@ function(add_ops_info_target)
     # opbuild only writes the inner/exc ini when that group has an op, so a
     # filtered build (-n) leaves them missing; depending on them would fail
     # with "No rule to make target". parse_ini_to_json skips absent files.
-    set(_ops_info_deps ${OPS_INFO_INI}
+    # The same applies to the default group when every selected operator is
+    # aclnn_inner (for example a single mc2 operator built with -n).
+    set(_ops_info_deps
             ${ASCENDC_CMAKE_UTIL_DIR}/parse_ini_to_json.py
             ${XLLM_OPS_SOURCE_IDENTITY_DEPENDENCY})
+    if (generate_aclnn_srcs)
+        list(APPEND _ops_info_deps ${OPS_INFO_INI})
+    endif()
     if (generate_aclnn_inner_srcs)
         list(APPEND _ops_info_deps ${OPS_INFO_INNER_INI})
     endif()
