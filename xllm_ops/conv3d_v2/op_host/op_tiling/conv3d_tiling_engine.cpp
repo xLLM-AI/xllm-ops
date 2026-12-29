@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <array>
 #include <cinttypes>
+#include <cstdlib>
 #include <sstream>
 #include <set>
 #include <unordered_set>
@@ -328,14 +329,89 @@ bool Conv3dTilingEngine::GetConv3DV2TilingData(Ops::NN::Conv3dV2::Conv3DV2Tiling
         shapeInfo_.dOut = 1;
     }
 
+    // Time-into-M: stack the (d, h) axes into the matmul M axis so a thin spatial frame
+    // is no longer capped at mAL1 = align(ho*wo, 16).  Unlike the graph-side rewrite this
+    // does NOT fold kd into the channels: the Conv3DV2 K walk is (kd, c1, kh*kw, c0), so
+    // merging kd into the channel axis would demand a (cin, kd) transposed weight, which
+    // the op cannot get for free.  Keeping kd means the weight tensor is untouched and the
+    // kernel only has to turn the kd tap into a row shift.  See shape1_fold_design.md.
+    if (FoldTimeIntoMApplies()) {
+        uint64_t mergedOutRows = static_cast<uint64_t>(shapeInfo_.dOut) * shapeInfo_.hi;
+        OP_LOGD(logTag_.c_str(),
+                "Conv3D AscendC: [FOLD-TIME-INTO-M] before merge di=%u hi=%lu wi=%lu ho=%lu wo=%lu do=%u cin=%u kd=%u head=%ld",
+                shapeInfo_.di, shapeInfo_.hi, shapeInfo_.wi, shapeInfo_.ho, shapeInfo_.wo,
+                shapeInfo_.dOut, shapeInfo_.cIn, shapeInfo_.kd, attrInfo_.padHead);
+        mergedPlaneRows_ = static_cast<uint32_t>(static_cast<uint64_t>(shapeInfo_.di) * shapeInfo_.hi);
+        mergedFrameRows_ = static_cast<uint32_t>(shapeInfo_.hi);
+        mergedValidRows_ = static_cast<uint32_t>(shapeInfo_.ho);
+        mergedFramesOut_ = shapeInfo_.dOut;
+        mergedHeadPadRows_ = static_cast<uint32_t>(attrInfo_.padHead) * mergedFrameRows_;
+        foldTimeIntoM_ = true;
+        // Snapshot what the rewrite overwrites, so the fold can be withdrawn if the tiling afterwards
+        // decides on HW_Mode: the frame-by-frame copy-out only exists in the M-mode tools.
+        svDi_ = shapeInfo_.di;
+        svHi_ = shapeInfo_.hi;
+        svHo_ = shapeInfo_.ho;
+        svDOut_ = shapeInfo_.dOut;
+        svPadHead_ = attrInfo_.padHead;
+        svPadTail_ = attrInfo_.padTail;
+        // Report a shape that is self-consistent under the Conv3dApiTiling checks: the merged
+        // axis is handed over as the H extent, with kh-1 trailing guard rows so that
+        // orgHo = hi - kh + 1 comes out to Do*H on its own, and di = kd keeps the (now unused)
+        // D extent legal.  The real channel-plane stride and the frame period travel in the
+        // fold* fields instead, because the kernel addresses rows absolutely.
+        shapeInfo_.hi = mergedOutRows + shapeInfo_.kh - 1;
+        shapeInfo_.ho = mergedOutRows;
+        shapeInfo_.di = shapeInfo_.kd;
+        shapeInfo_.dOut = 1;
+        // The temporal padding becomes a head shift of the merged row axis, applied per kd tap.
+        attrInfo_.padHead = 0;
+        attrInfo_.padTail = 0;
+        OP_LOGD(logTag_.c_str(),
+                "Conv3D AscendC: [FOLD-TIME-INTO-M] after  merge di=%u hi=%lu wi=%lu ho=%lu wo=%lu do=%u cin=%u kd=%u head=%u",
+                shapeInfo_.di, shapeInfo_.hi, shapeInfo_.wi, shapeInfo_.ho, shapeInfo_.wo,
+                shapeInfo_.dOut, shapeInfo_.cIn, shapeInfo_.kd, mergedHeadPadRows_);
+    }
+
     if (!InitOutputOrder()) {
         OP_LOGE_WITHOUT_REPORT(logTag_.c_str(), "GetConv3DV2TilingData failed: InitOutputOrder failed.");
         return false;
     }
 
+    if (foldTimeIntoM_ && outputOrder_ != static_cast<uint8_t>(Conv3dApiTiling::M_Mode)) {
+        OP_LOGD(logTag_.c_str(), "Conv3D AscendC: [FOLD-TIME-INTO-M] withdrawn: tiling chose HW_Mode.");
+        foldTimeIntoM_ = false;
+        shapeInfo_.di = svDi_;
+        shapeInfo_.hi = svHi_;
+        shapeInfo_.ho = svHo_;
+        shapeInfo_.dOut = svDOut_;
+        attrInfo_.padHead = svPadHead_;
+        attrInfo_.padTail = svPadTail_;
+        if (!InitOutputOrder()) {
+            OP_LOGE_WITHOUT_REPORT(logTag_.c_str(), "GetConv3DV2TilingData failed: InitOutputOrder retry failed.");
+            return false;
+        }
+    }
+
     if (!ComputeNumBlocks()) {
         OP_LOGE(logTag_.c_str(), "GetConv3DV2TilingData failed: ComputeNumBlocks failed.");
         return false;
+    }
+
+    if (foldTimeIntoM_ && numBlocksResOpt_.mDim > 1) {
+        /*
+         * The merged axis is a run of rows and the frame-by-frame copy-out addresses whole rows, so every
+         * M block has to start on a row boundary.  CeilDiv(ho*wo, mDim) does not guarantee that (1770/12 =
+         * 148 with wo=5), so re-derive the split in rows: round the rows per block up, then let fewer
+         * blocks cover the axis.
+         */
+        const uint64_t mergedRows = shapeInfo_.ho;
+        const uint64_t rowsPerBlock = CeilDiv(mergedRows, static_cast<uint64_t>(numBlocksResOpt_.mDim));
+        const uint64_t mDimAligned = CeilDiv(mergedRows, rowsPerBlock);
+        OP_LOGD(logTag_.c_str(),
+                "Conv3D AscendC: [FOLD-TIME-INTO-M] M split %u -> %lu blocks of %lu rows (merged rows=%lu).",
+                numBlocksResOpt_.mDim, mDimAligned, rowsPerBlock, mergedRows);
+        numBlocksResOpt_.mDim = static_cast<uint32_t>(mDimAligned);
     }
 
     GetConv3DRunInfo(tilingData);
@@ -345,11 +421,132 @@ bool Conv3dTilingEngine::GetConv3DV2TilingData(Ops::NN::Conv3dV2::Conv3DV2Tiling
         return false;
     }
 
+    if (foldTimeIntoM_) {
+        ApplyFoldTimeIntoM(tilingData);
+    }
+
     PrintOpTilingData(tilingData);
     PrintApiTilingDataShapeInfo(tilingData);
     PrintApiTilingDataDecisionInfo(tilingData);
     PrintApiTilingDataScalarInfo(tilingData);
     return true;
+}
+
+bool Conv3dTilingEngine::FoldTimeIntoMApplies() const
+{
+    // Escape hatch for the folded geometry: unset means enabled, "0" falls back to the
+    // unfolded tiling for a shape that hits the gate below.
+    const char* env = getenv("XLLM_CONV3D_THINM_FOLD");
+    if (env != nullptr && atoi(env) == 0) {
+        return false;
+    }
+
+    // mAL1 is capped by the output plane of one frame, that is the whole problem here.
+    constexpr uint64_t kMaxThinOutputPlane = 32;
+    // The fold trades FLOPs (H/Ho) and one extra output pass for a wider MMA tile.
+    constexpr uint64_t kMinMergedOutputs = 512;
+
+    if (isPointWise || shapeInfo_.kd < 2) {
+        return false;
+    }
+    // The merged frame layout is only plumbed through the M-mode copy-out, whose per-batch stride comes
+    // from the merged shape; batching would need the real y stride instead, so keep the fold to N==1.
+    if (shapeInfo_.batch != 1) {
+        return false;
+    }
+    if (shapeInfo_.ho * shapeInfo_.wo > kMaxThinOutputPlane) {
+        return false;
+    }
+    if (static_cast<uint64_t>(shapeInfo_.dOut) * shapeInfo_.ho * shapeInfo_.wo < kMinMergedOutputs) {
+        return false;
+    }
+    // Spatial padding would fall inside the merged row axis and the kd row shift would
+    // have to carry it as well; temporal padding is fine because dOut already accounts for it.
+    if (attrInfo_.padTop != 0 || attrInfo_.padBottom != 0 || attrInfo_.padLeft != 0 || attrInfo_.padRight != 0) {
+        return false;
+    }
+    if (attrInfo_.strideH != 1 || attrInfo_.strideW != 1 || attrInfo_.strideD != 1 ||
+        attrInfo_.dilationH != 1 || attrInfo_.dilationW != 1 || attrInfo_.dilationD != 1) {
+        return false;
+    }
+    if (attrInfo_.groups > 1 || shapeInfo_.kh > shapeInfo_.hi || flagInfo_.hasScale) {
+        return false;
+    }
+    // The merged addressing walks NDC1HWC0 channel planes; the NCDHW input path (fp32 in
+    // practice) uses different LoadAL1 tools and must stay on the unfolded geometry.
+    if (descInfo_.fMapFormat != Conv3dApiTiling::ConvFormat::NDC1HWC0 ||
+        descInfo_.outFormat != Conv3dApiTiling::ConvFormat::NDC1HWC0) {
+        return false;
+    }
+    return true;
+}
+
+// Describe the merged axis to the kernel and keep the K blocking compatible with it: one
+// kAL1 block must stay inside one kd tap group, because the merged row origin (and with it
+// the head/tail pad) is a per-kd-tap quantity that LoadAL1 assumes constant across a block.
+void Conv3dTilingEngine::ApplyFoldTimeIntoM(Ops::NN::Conv3dV2::Conv3DV2TilingData& tilingData)
+{
+    auto& api = tilingData.convApiTiling;
+    const uint64_t k0 = g_cubeMknMap.GetMKN(descInfo_.fMapDtype, MKN_K_IDX);
+    uint64_t cin1 = CeilDiv(shapeInfo_.cinOpt, static_cast<uint32_t>(k0));
+    uint64_t ci0HkWk = static_cast<uint64_t>(api.kernelH) * api.kernelW * k0;
+    uint64_t alignCinKhKwKd = cin1 * ci0HkWk * api.kernelD;
+    uint64_t cap = cin1 * ci0HkWk;
+    uint64_t kAL1 = api.kAL1;
+
+    if (cap == 0 || ci0HkWk == 0) {
+        return;
+    }
+    /*
+     * One kAL1 block has to stay inside one kd tap group: LoadAL1 carries the kd tap as a shift of the
+     * merged row axis, so every channel plane of a block shares one padTopEff.  The plain K walk visits
+     * cin1 planes per tap, hence the planes-per-block has to DIVIDE cin1 - a step of ci0HkWk down from
+     * kAL1 can walk past every legal divisor, so pick the largest one that fits instead.  kL0 is aligned
+     * below and is deliberately not a filter here.
+     */
+    uint64_t planes = kAL1 / ci0HkWk;
+    if (planes < 1) {
+        planes = 1;
+    }
+    if (planes > cin1) {
+        planes = cin1;
+    }
+    while (planes > 1 && cin1 % planes != 0) {
+        --planes;
+    }
+    kAL1 = planes * ci0HkWk;
+    if (kAL1 != api.kAL1) {
+        OP_LOGD(logTag_.c_str(), "Conv3D AscendC: [FOLD-TIME-INTO-M] kAL1 %u -> %lu to keep one kd group per AL1 block.",
+                api.kAL1, static_cast<unsigned long>(kAL1));
+        api.kAL1 = static_cast<uint32_t>(kAL1);
+        api.kAL1Tail = alignCinKhKwKd % kAL1 == 0 ? static_cast<uint32_t>(kAL1)
+                                                  : static_cast<uint32_t>(alignCinKhKwKd % kAL1);
+    }
+    api.cin1InAL1 = static_cast<uint32_t>(api.kAL1 / ci0HkWk);
+    api.cin1InAL1Tail = static_cast<uint32_t>(api.kAL1Tail / ci0HkWk);
+
+    // The kernel walks an AL1 block in kL0 chunks (multiKAL1 = kAL1 / kL0) and the B side in the
+    // same chunks, so kL0 has to divide both.  The shrink above can land on a value that is a
+    // multiple of kh*kw*k0 but not of kL0; follow ReCalculationKTilingWithGroups and drop kL0 to a
+    // shared divisor rather than leave the L0 loop bounds inconsistent with the loaded tile.
+    uint64_t kL0 = api.kL0;
+    while (kL0 > k0 && (api.kAL1 % kL0 != 0 || api.kBL1 % kL0 != 0)) {
+        kL0 -= k0;
+    }
+    if (kL0 != api.kL0) {
+        OP_LOGD(logTag_.c_str(), "Conv3D AscendC: [FOLD-TIME-INTO-M] kL0 %u -> %lu to divide kAL1 and kBL1.",
+                api.kL0, static_cast<unsigned long>(kL0));
+        api.kL0 = static_cast<uint32_t>(kL0);
+        uint64_t n0 = static_cast<uint64_t>(g_cubeMknMap.GetMKN(descInfo_.fMapDtype, MKN_N_IDX));
+        api.kL0xorgCoAlignN0 = kL0 * AlignUp(static_cast<uint64_t>(api.orgCo), n0);
+    }
+
+    api.foldTimeIntoM = 1;
+    api.mergedFrameRows = static_cast<uint16_t>(mergedFrameRows_);
+    api.mergedValidRows = static_cast<uint16_t>(mergedValidRows_);
+    api.mergedFramesOut = mergedFramesOut_;
+    api.mergedHeadPadRows = mergedHeadPadRows_;
+    api.mergedPlaneRows = mergedPlaneRows_;
 }
 
 // Map internal engine state into Conv3DV2TilingData::convRunInfo.

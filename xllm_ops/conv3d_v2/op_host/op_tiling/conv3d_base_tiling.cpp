@@ -392,8 +392,9 @@ void Conv3dBaseTiling::GetShapeInfo()
 // calculate total tilingdata
 ge::graphStatus Conv3dBaseTiling::DoOpTiling()
 {
-    // Path 1: Try to get tiling from AOE knowledge repository
-    if (GetTilingFromRepo()) {
+    // Path 1: Try to get tiling from AOE knowledge repository.  A folded candidate must go
+    // through the engine, which is where the merged geometry is derived.
+    if (!engine_->FoldTimeIntoMApplies() && GetTilingFromRepo()) {
         OP_LOGD(context_->GetNodeName(), "Conv3D AscendC: get tiling from knowledge_tiling.");
         numBlocksRes.batchDim = tilingData_.convRunInfo.batchDim;
         numBlocksRes.nDim = tilingData_.convRunInfo.nDim;

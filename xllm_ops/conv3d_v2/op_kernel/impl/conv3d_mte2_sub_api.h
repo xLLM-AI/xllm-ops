@@ -84,11 +84,15 @@ private:
     __aicore__ inline void CopyDataGMToL1()
     {
         CalcAL1GmOffset();
+        if (TimeStacked()) [[unlikely]] {
+            CopyMergedRowsGMToL1();
+            return;
+        }
         uint64_t dataCopyLoop = CeilDIV(cin1LoadL1, self_->ctx.cin1);
         uint64_t dataCopySubLoop = 0;
         uint64_t blockCount = self_->ctx.cin1;
         bool srcStrideBeyondMaxU16 = false;
-        if (self_->ctx.conv3dTiling->orgHixWi - hiLoadL1 * self_->ctx.orgWi > MAX_UINT16) [[unlikely]] {
+        if (RowUnitsPerPlane() - hiLoadL1 * self_->ctx.orgWi > MAX_UINT16) [[unlikely]] {
             dataCopySubLoop = dataCopyLoop > 0 ? cin1LoadL1 / dataCopyLoop : 0;
             blockCount = 1;
             srcStrideBeyondMaxU16 = true;
@@ -164,11 +168,77 @@ private:
                           cin1L1Idx * self_->ctx.conv3dTiling->oriHixOriWixk0 +
                           hiIdx * self_->ctx.conv3dTiling->oriWixk0;
         } else {
-            aL1GmOffset = diIdx * self_->ctx.conv3dTiling->cin1xOriHixOriWixk0 +
-                          cin1L1Idx * self_->ctx.conv3dTiling->oriHixOriWixk0 +
-                          hiIdx * self_->ctx.conv3dTiling->oriWixk0;
+            if (TimeStacked()) [[unlikely]] {
+                // First segment: the merged row hiIdx sits inside its own frame and channel block.
+                aL1GmOffset = MergedRowAddr(hiIdx, cin1L1Idx);
+            } else {
+                aL1GmOffset = diIdx * self_->ctx.conv3dTiling->cin1xOriHixOriWixk0 +
+                              cin1L1Idx * self_->ctx.conv3dTiling->oriHixOriWixk0 +
+                              hiIdx * self_->ctx.conv3dTiling->oriWixk0;
+            }
         }
         ASC_OP_LOGD("[LoadAL1] aL1GmOffset %d.\n", aL1GmOffset);
+    }
+
+    /*
+     * Address of one merged row inside one channel block, in elements.
+     *
+     * The fmap is [N][D][C1][H][W][C0]: the output frame axis sits OUTSIDE the channel axis, so past
+     * the last row of a frame the next frame starts (c1Num - 1) channel blocks further away.  The
+     * merged (d, h) axis is therefore contiguous only inside one frame, and a tile that spans frames
+     * has to be gathered frame by frame instead of as one strided copy.
+     */
+    __aicore__ inline uint64_t MergedRowAddr(uint64_t row, uint64_t c1Idx) const
+    {
+        const uint64_t rowsPerFrame = self_->ctx.conv3dTiling->mergedFrameRows;
+        const uint64_t rowStride = self_->ctx.conv3dTiling->oriWixk0;
+        const uint64_t c1Num = CeilDIV(self_->ctx.conv3dTiling->orgCi, self_->ctx.cin0);
+        return (row / rowsPerFrame) * c1Num * rowsPerFrame * rowStride +
+               c1Idx * rowsPerFrame * rowStride + (row % rowsPerFrame) * rowStride;
+    }
+
+    // Fill the AL1 tile of one kAL1 block: for every channel block, copy the merged rows of the
+    // window frame by frame so that the tile ends up contiguous in the merged axis, which is what the
+    // fmatrix and the L0A Load3D read.  Segment lengths differ only at the two frame edges.
+    __aicore__ inline void CopyMergedRowsGMToL1()
+    {
+        const uint64_t rowsPerFrame = self_->ctx.conv3dTiling->mergedFrameRows;
+        const uint64_t rowUnits = self_->ctx.orgWi;
+        const uint64_t rowStride = self_->ctx.conv3dTiling->oriWixk0;
+        if (rowsPerFrame == 0 || hiLoadL1 == 0) [[unlikely]] {
+            return;
+        }
+        /*
+         * hiLoadL1 already counts only rows that exist in GM (ProcessMPadStacked took padTopL1 out of it),
+         * and the fmatrix synthesises those rows from padList[PAD_IDX_T], so the gathered data goes to tile
+         * row 0 - same contract as the un-folded strided copy.  Reserving padTopL1 rows here would shift
+         * the whole tile down by padTopL1 rows, which is what corrupted the first output frames whenever
+         * padHead > 0.
+         */
+        uint64_t aL1Offset = 0;
+        for (uint64_t j = 0; j < cin1LoadL1; ++j) {
+            uint64_t row = hiIdx;
+            uint64_t left = hiLoadL1;
+            aL1Offset = j * hiLoadL1 * rowStride;
+            while (left > 0) {
+                uint64_t inFrame = rowsPerFrame - (row % rowsPerFrame);
+                uint64_t take = inFrame < left ? inFrame : left;
+                DataCopyParams params;
+                params.blockCount = 1;
+                params.blockLen = static_cast<uint16_t>(take * rowUnits);
+                params.srcStride = 0;
+                params.dstStride = 0;
+                const uint64_t segAddr = MergedRowAddr(row, cin1L1Idx + j);
+                DataCopy<typename Intf::FmapT>(self_->ctx.al1[aL1Offset],
+                                               self_->ctx.agm[segAddr], params);
+                aL1Offset += take * rowStride;
+                row += take;
+                left -= take;
+            }
+        }
+        ASC_OP_LOGD("[MERGE-AL1] gathered rowsPerFrame %d rects %d rows %d aL1Offset %d.\n",
+                    static_cast<int>(rowsPerFrame), static_cast<int>(cin1LoadL1),
+                    static_cast<int>(hiLoadL1), static_cast<int>(aL1Offset));
     }
 
     __aicore__ inline void Set2DForDinPadTail(uint64_t& aL1Offset)
@@ -207,7 +277,7 @@ private:
     {
         dataCopyParams.blockCount = blockCount;
         dataCopyParams.blockLen = hiLoadL1 * self_->ctx.orgWi;
-        dataCopyParams.srcStride = self_->ctx.conv3dTiling->orgHixWi - dataCopyParams.blockLen;
+        dataCopyParams.srcStride = static_cast<uint16_t>(RowUnitsPerPlane() - dataCopyParams.blockLen);
         dataCopyParams.dstStride = 0;
         ASC_OP_LOGD("[LoadAL1] dataCopyParams.blockCount %d, dataCopyParams.blockLen %d, "
                     "dataCopyParams.srcStride %d.\n",
@@ -226,7 +296,12 @@ private:
         hoEndIdx = CeilDIV(currentM + currentML1, self_->ctx.orgWo);
         hiLoadL1 = ((hoEndIdx - hoStartIdx) - 1) * self_->ctx.strideH + self_->ctx.dilatedKernelH;
         uint64_t tmpCurCoreHiStartIdx = (self_->ctx.mStartPos / self_->ctx.orgWo) * self_->ctx.strideH;
-        curCoreHiStartIdx = tmpCurCoreHiStartIdx <= self_->ctx.padTop ? 0 : tmpCurCoreHiStartIdx - self_->ctx.padTop;
+        // After stacking D and H into M: fmapGm points at the start of the channel plane and the merged row
+        // window is addressed absolutely, so there is no core-local origin to subtract.
+        curCoreHiStartIdx = TimeStacked() ? 0
+                                     : (tmpCurCoreHiStartIdx <= self_->ctx.padTop
+                                            ? 0
+                                            : tmpCurCoreHiStartIdx - self_->ctx.padTop);
 
         uint64_t currentCin1LoadL1 = self_->ctx.kAL1Iter * self_->ctx.conv3dTiling->cin1InAL1;
         uint64_t kAL1Tmp = IsKaL1Tail() ? self_->ctx.conv3dTiling->kAL1Tail : self_->ctx.conv3dTiling->kAL1;
@@ -243,13 +318,58 @@ private:
 
         padTopL1 = 0;
         padBottomL1 = 0;
+        // One kAL1 block stays inside one kd tap group (the host guarantees it), so the kd tap
+        // - a shift of mergedFrameRows merged rows - can be absorbed into the head pad instead
+        // of the channel-plane offset the unfolded path uses.
+        padTopEff = TimeStacked() ? static_cast<int64_t>(self_->ctx.conv3dTiling->mergedHeadPadRows) -
+                                   static_cast<int64_t>(kdL1Idx) * self_->ctx.conv3dTiling->mergedFrameRows
+                             : self_->ctx.padTop;
         aL1IsFullPad = false;
         set2dFlagDHead = false;
         set2dFlagDTail = false;
     }
 
+    __aicore__ inline bool TimeStacked() const { return self_->ctx.conv3dTiling->foldTimeIntoM != 0; }
+
+    // In this path orgHi/orgHixWi describe the merged window domain (Do*H + kh - 1 rows),
+    // while the data lives in planes of mergedPlaneRows = di*hi rows.  Anything that walks from one
+    // channel plane to the next has to use the physical extent.
+    __aicore__ inline uint64_t RowUnitsPerPlane() const
+    {
+        return TimeStacked() ? static_cast<uint64_t>(self_->ctx.conv3dTiling->mergedPlaneRows) * self_->ctx.orgWi
+                        : self_->ctx.conv3dTiling->orgHixWi;
+    }
+
+    // Row window after stacking D and H into M.  The kd tap shows up as a shift of the merged row axis
+    // (padTopEff, possibly negative), so the clamp runs against the plane bounds.
+    __aicore__ inline bool ProcessMPadStacked()
+    {
+        int64_t planeRows = static_cast<int64_t>(self_->ctx.conv3dTiling->mergedPlaneRows);
+        int64_t start = static_cast<int64_t>(hoStartIdx * self_->ctx.strideH) - padTopEff;
+        int64_t end = start + static_cast<int64_t>(hiLoadL1);
+        int64_t lo = start < 0 ? 0 : start;
+        int64_t hi = end > planeRows ? planeRows : end;
+        if (lo >= hi) [[unlikely]] {
+            aL1IsFullPad = true;
+            return true;
+        }
+        hiIdx = static_cast<uint64_t>(lo);
+        hiLoadL1 = static_cast<uint64_t>(hi - lo);
+        padTopL1 = static_cast<uint64_t>(lo - start);
+        padBottomL1 = end > planeRows ? static_cast<uint64_t>(end - planeRows) : 0;
+        ASC_OP_LOGD("[MERGE-AL1] kd=%lu r0=%lu rows=%lu hiIdx=%lu padT=%lu padB=%lu plane=%lu\n",
+                    static_cast<unsigned long>(kdL1Idx), static_cast<unsigned long>(hoStartIdx),
+                    static_cast<unsigned long>(hiLoadL1), static_cast<unsigned long>(hiIdx),
+                    static_cast<unsigned long>(padTopL1), static_cast<unsigned long>(padBottomL1),
+                    static_cast<unsigned long>(planeRows));
+        return false;
+    }
+
     __aicore__ inline bool ProcessMPad()
     {
+        if (TimeStacked()) [[unlikely]] {
+            return ProcessMPadStacked();
+        }
         uint64_t hiStartIdxWithPad = hoStartIdx * self_->ctx.strideH;
         uint64_t hiEndIdxWithPad = hiStartIdxWithPad + hiLoadL1;
         hiIdx = hiStartIdxWithPad - self_->ctx.padTop - curCoreHiStartIdx;
@@ -288,6 +408,13 @@ private:
     __aicore__ inline void ProcessMMiddleData()
     {
         if (ProcessMPad()) {
+            return;
+        }
+
+        if (TimeStacked()) [[unlikely]] {
+            // ProcessMPadStacked already resolved hiIdx (it folds the kd tap shift into the row
+            // origin).  Recomputing it from padTop below would drop that shift and make every kd
+            // tap read the same rows.
             return;
         }
 
@@ -348,6 +475,12 @@ private:
 
     __aicore__ inline void ProcessDoutMiddleData()
     {
+        if (TimeStacked()) [[unlikely]] {
+            // The kd tap is carried by the merged row window, so no channel-plane offset is
+            // left to apply and no whole-plane pad block has to be synthesised.
+            diIdx = 0;
+            return;
+        }
         if (ProcessDoutPad()) {
             return;
         }
@@ -376,6 +509,7 @@ private:
 
     uint64_t padTopL1 = 0;
     uint64_t padBottomL1 = 0;
+    int64_t padTopEff = 0;
 
     uint8_t aL1IsFullPad = false;
     uint8_t set2dFlagDHead = false;

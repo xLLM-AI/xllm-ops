@@ -24,6 +24,11 @@
 using namespace AscendC;
 using namespace conv3d;
 
+// Time-into-M: the merged (d, h) axis contains rows whose kernel window crossed into the next frame,
+// so a single Fixpipe call cannot write an L0C tile straight into y.  CopyOutTools::CopyOutFolded
+// emits one Fixpipe per output frame instead, which keeps the destination contiguous without ever
+// bouncing the tile through the workspace.
+
 struct DataToFill {
     __aicore__ inline DataToFill(uint64_t& singleCoreDim_, uint64_t& dimIdxStart_, bool& isDimTail_)
         : singleCoreDim(singleCoreDim_), dimIdxStart(dimIdxStart_), isDimTail(isDimTail_)
@@ -163,7 +168,12 @@ protected:
     __aicore__ inline void InitBuffer(GM_ADDR x, GM_ADDR filter, GM_ADDR bias, GM_ADDR y, GM_ADDR scale,
                                       GM_ADDR workspace)
     {
-        fmapOneBatchSize = conv3dRunInfo->din * c1In * conv3dRunInfo->hin * conv3dRunInfo->win * c0In;
+        // With D and H stacked, the shape reported to the Conv3D API is self-consistent for tiling
+        // (di = kd, hi = Do*H + kh - 1), so the batch stride has to come from the physical
+        // plane extent instead of that reported D x H product.
+        fmapOneBatchSize = conv3dApiTiling->foldTimeIntoM != 0
+                               ? c1In * conv3dApiTiling->mergedPlaneRows * conv3dRunInfo->win * c0In
+                               : conv3dRunInfo->din * c1In * conv3dRunInfo->hin * conv3dRunInfo->win * c0In;
         if constexpr (CONV_CFG::quantType == static_cast<int8_t>(QuantType::PER_CHANNEL_NO_OFFSET)) {
             outputOneBatchSize = conv3dRunInfo->cout * conv3dRunInfo->dout * conv3dRunInfo->hout * conv3dRunInfo->wout;
         } else {
@@ -173,9 +183,14 @@ protected:
         int64_t diIdxStart = doIdxStart * conv3dRunInfo->strideD - conv3dRunInfo->padHead;
         int64_t hiIdxStart = (mIdxStart / conv3dRunInfo->wout) * conv3dRunInfo->strideH - conv3dRunInfo->padTop;
 
-        uint64_t fmStartAddr = batchIdxStart * fmapOneBatchSize +
-                               Max(diIdxStart, 0) * c1In * conv3dRunInfo->hin * conv3dRunInfo->win * c0In +
-                               Max(hiIdxStart, 0) * conv3dRunInfo->win * c0In;
+        // With D and H stacked, hin is the physical rows of one channel plane and the merged row window is
+        // addressed absolutely inside it, so only the batch offset belongs here.
+        uint64_t fmStartAddr = conv3dApiTiling->foldTimeIntoM != 0
+                                   ? batchIdxStart * fmapOneBatchSize
+                                   : batchIdxStart * fmapOneBatchSize +
+                                         Max(diIdxStart, 0) * c1In * conv3dRunInfo->hin *
+                                             conv3dRunInfo->win * c0In +
+                                         Max(hiIdxStart, 0) * conv3dRunInfo->win * c0In;
         uint64_t weightStartAddr = nIdxStart * c0K;
         uint64_t outputStartAddr = batchIdxStart * outputOneBatchSize +
                                    doIdxStart * c1Out * conv3dRunInfo->hout * conv3dRunInfo->wout * c0Out +
@@ -190,7 +205,20 @@ protected:
 
         fmapGm.SetGlobalBuffer(reinterpret_cast<__gm__ A_T*>(x + fmStartAddr * sizeof(A_T)));
         filterGm.SetGlobalBuffer(reinterpret_cast<__gm__ B_T*>(filter + weightStartAddr * sizeof(B_T)));
-        outputGm.SetGlobalBuffer(reinterpret_cast<__gm__ C_T*>(y + outputStartAddr * sizeof(C_T)));
+        mergedPath = conv3dApiTiling->foldTimeIntoM != 0;
+        if (mergedPath) [[unlikely]] {
+            // y is [batch][dout][c1][Ho][wo][c0]: the output-frame axis sits outside the channel axis,
+            // so one frame is worth c1Out channel planes.  The base carries batch and channel block
+            // only; CopyOutFolded adds the per-frame and per-row terms.
+            uint64_t foldC1Stride = static_cast<uint64_t>(conv3dApiTiling->mergedValidRows) *
+                                    conv3dRunInfo->wout * c0Out;
+            uint64_t foldStart = batchIdxStart * static_cast<uint64_t>(conv3dApiTiling->mergedFramesOut) *
+                                     c1Out * foldC1Stride +
+                                 (nIdxStart / c0Out) * foldC1Stride;
+            outputGm.SetGlobalBuffer(reinterpret_cast<__gm__ C_T*>(y + foldStart * sizeof(C_T)));
+        } else {
+            outputGm.SetGlobalBuffer(reinterpret_cast<__gm__ C_T*>(y + outputStartAddr * sizeof(C_T)));
+        }
         if (conv3dRunInfo->hasBias) {
             uint64_t biasStartAddr = nIdxStart;
             ASC_OP_LOGD("[InitBuffer] biasStartAddr %d.\n", biasStartAddr);
@@ -216,7 +244,7 @@ protected:
         ASC_OP_LOGD("[Conv3DV2KernelImpl] doIdxStart %d mIdxStart %d diIdxStart %d hiIdxStart %d.\n", doIdxStart,
                     mIdxStart, diIdxStart, hiIdxStart);
 
-        conv.SetFmapStartPosition(Max(diIdxStart, 0), mIdxStart, 0);
+        conv.SetFmapStartPosition(mergedPath ? 0 : Max(diIdxStart, 0), mIdxStart, 0);
         conv.SetWeight(filterGm);
         if (conv3dRunInfo->hasBias) {
             conv.SetBias(biasGm);
@@ -286,6 +314,7 @@ protected:
 
     uint64_t fmapOneBatchSize;
     uint64_t outputOneBatchSize;
+    bool mergedPath = false;
 
     uint64_t batchIdxStart;
     uint64_t doIdxStart;

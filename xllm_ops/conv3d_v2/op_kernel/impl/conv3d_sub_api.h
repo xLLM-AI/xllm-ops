@@ -269,14 +269,77 @@ public:
                     intriParams.quantPre, intriParams.reluEn);
     }
 
+    /*
+     * Time-into-M copy-out.  The merged (d, h) axis contains rows whose kernel window crossed into the
+     * next frame (h >= Ho), so an L0C tile is not one contiguous run of y addresses.  Inside one frame
+     * however the valid rows are contiguous both in L0C and in y, so the tile is emitted frame by frame.
+     * That costs one extra Fixpipe instruction per frame and removes the workspace staging buffer, its
+     * cross-core handoff and a full read-plus-write pass over the merged output.
+     */
+    __aicore__ inline void CopyOutFolded(const GlobalTensor<typename Intf::OutputT>& output,
+                                         const FixpipeParamsV220& intriParams)
+    {
+        const uint64_t wo = self_->ctx.orgWo;
+        const uint64_t period = self_->ctx.conv3dTiling->mergedFrameRows;
+        const uint64_t useful = self_->ctx.conv3dTiling->mergedValidRows;
+        const uint64_t cout0 = self_->ctx.cout0;
+        const uint64_t c1Out = AlignB(self_->ctx.orgCo, cout0) / cout0;
+        const uint64_t frameStride = c1Out * useful * wo * cout0;
+        const uint64_t m0 = self_->ctx.mStartPos + tilingMAL1_ * self_->ctx.mAL1Iter +
+                            self_->ctx.conv3dTiling->mL0 * self_->ctx.mAL0Iter;
+        // Channel block start of this iteration, in the same element units as CalcFixpipeOffset.
+        const uint64_t offsetCout = tilingNBL1_ * self_->ctx.nBL1Iter +
+                                    self_->ctx.conv3dTiling->nL0 * self_->ctx.nBL0Iter;
+        // The split is row aligned now, but stay defensive: never address past the last merged row.
+        const uint64_t rowsAll = static_cast<uint64_t>(self_->ctx.conv3dTiling->mergedFramesOut) * period;
+        const uint64_t mLimit = rowsAll * wo < m0 + intriParams.mSize ? rowsAll * wo : m0 + intriParams.mSize;
+        const uint64_t tileEnd = mLimit;
+        if (wo == 0 || period == 0 || useful == 0 || useful > period) [[unlikely]] {
+            return;
+        }
+        uint64_t m = m0;
+        while (m < tileEnd) {
+            const uint64_t row = m / wo;
+            const uint64_t frame = row / period;
+            const uint64_t inFrame = row - frame * period;
+            const uint64_t col = m - row * wo;
+            if (inFrame >= useful) {
+                m = (frame + 1) * period * wo;  // crossed rows: jump to the next frame
+                continue;
+            }
+            const uint64_t validEnd = (frame * period + useful) * wo;
+            const uint64_t run = (validEnd < tileEnd ? validEnd : tileEnd) - m;
+            if (run == 0) [[unlikely]] {
+                break;
+            }
+            FixpipeParamsV220 one = intriParams;
+            one.mSize = static_cast<uint16_t>(run);
+            /*
+             * dstStride is the jump between 16-channel blocks inside one Fixpipe call.  The tiling value is
+             * the merged plane (orgHo*wo = Do*H*wo) because the un-folded copy-out writes the merged layout;
+             * writing straight into y needs the real plane Ho*wo instead, otherwise every channel block after
+             * the first lands Do/H frames too early.
+             */
+            one.dstStride = static_cast<uint16_t>(useful * wo);
+            const uint64_t dst = frame * frameStride + offsetCout * useful * wo + (inFrame * wo + col) * cout0;
+            Fixpipe<typename Intf::OutputT, typename Intf::L0cT, CFG_NZ>(
+                output[dst], self_->ctx.cl0[(m - m0) * BLOCK_L0_N], one);
+            m += run;
+        }
+    }
+
     __aicore__ inline void CopyOut(const GlobalTensor<typename Intf::OutputT>& output)
     {
         FixpipeParamsV220 intriParams;
         SetFixpipeIntriParams(intriParams);
-        uint64_t offset = CalcFixpipeOffset();
-        ASC_OP_LOGD("[CopyOut] offset %d.\n", offset);
         if constexpr (!(AscendC::IsSameType<typename Intf::L0cT, int32_t>::value &&
                         AscendC::IsSameType<typename Intf::OutputT, bfloat16_t>::value)) {
+            if (self_->ctx.conv3dTiling->foldTimeIntoM != 0) [[unlikely]] {
+                CopyOutFolded(output, intriParams);
+                return;
+            }
+            uint64_t offset = CalcFixpipeOffset();
+            ASC_OP_LOGD("[CopyOut] offset %d.\n", offset);
             Fixpipe<typename Intf::OutputT, typename Intf::L0cT, CFG_NZ>(output[offset], self_->ctx.cl0, intriParams);
         }
     }

@@ -124,6 +124,16 @@ struct TConv3DTiling {
     uint8_t hf32TransMode = 0;
     uint8_t quantType = 0;
     uint8_t outputOrder = 0; // 0=M_Mode, 1=HW_Mode
+    // Time-into-M: the (d, h) axes are stacked into one row axis, which becomes the matmul M axis so that a thin
+    // spatial frame can still pick a large mAL1 tile.  Only meaningful for stride/dilation
+    // 1, no spatial padding and kd >= 2.  The kernel then reads the kd taps as a row shift
+    // of mergedFrameRows instead of a whole channel plane, and compacts the output.
+    uint8_t foldTimeIntoM = 0;
+    uint16_t mergedFrameRows = 0;  // H: merged rows contributed by one output frame
+    uint16_t mergedValidRows = 0;  // Ho: rows of one frame that are real outputs
+    uint32_t mergedFramesOut = 0;   // Do: output frames folded into the row axis
+    uint32_t mergedHeadPadRows = 0;  // padHead * H: zero rows in front of the merged axis
+    uint32_t mergedPlaneRows = 0;    // di * hi: physical rows of one input channel plane
 };
 
 struct Conv3DRunInfo {

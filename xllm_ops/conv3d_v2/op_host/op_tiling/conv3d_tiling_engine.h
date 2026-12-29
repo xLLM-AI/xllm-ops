@@ -149,6 +149,9 @@ public:
     bool InitOutputOrder();
     uint64_t CalcMinL1LoadSize(uint8_t outputOrder, std::string* diagnostic = nullptr);
     bool CheckInputLimitsHwMode();
+    // Folded thin-M geometry: gate check, rewrite, and the fields the kernel needs.
+    bool FoldTimeIntoMApplies() const;
+    void ApplyFoldTimeIntoM(Ops::NN::Conv3dV2::Conv3DV2TilingData& tilingData);
     bool CheckDims(const std::vector<int64_t>& shape) const;
     bool CheckValidFormatCombo(Conv3dApiTiling::ConvFormat expectFmap, Conv3dApiTiling::ConvFormat expectWeight,
                                Conv3dApiTiling::ConvFormat expectOut, const char* errMsg);
@@ -161,6 +164,20 @@ private:
     int64_t outputCOut_ = -1;
     std::vector<int64_t> biasShape_;
     std::vector<int64_t> scaleShape_;
+    // Snapshot of the pre-fold geometry, filled by the gate so ApplyFoldTimeIntoM can describe
+    // the merged axis to the kernel after shapeInfo_ has been rewritten.
+    bool foldTimeIntoM_ = false;
+    uint32_t mergedFrameRows_ = 0;
+    uint32_t mergedValidRows_ = 0;
+    uint32_t mergedFramesOut_ = 0;
+    uint32_t mergedHeadPadRows_ = 0;
+    uint32_t mergedPlaneRows_ = 0;
+    uint32_t svDi_ = 0;
+    uint64_t svHi_ = 0;
+    uint64_t svHo_ = 0;
+    uint32_t svDOut_ = 0;
+    int64_t svPadHead_ = 0;
+    int64_t svPadTail_ = 0;
 
     bool InitPlatformInfoFromAscendC();
     void UpdatePointWiseMode();

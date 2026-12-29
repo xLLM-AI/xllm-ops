@@ -167,9 +167,18 @@ struct Init {
         uint8_t L0ASet2dFlag = self->ctx.padHead != 0 || self->ctx.padTail != 0 ||
                                self->ctx.padTop >= self->ctx.kernelH || self->ctx.padBottom >= self->ctx.kernelH;
         bool kAL1TailCase = self->ctx.conv3dTiling->kAL1Tail != self->ctx.conv3dTiling->kAL1;
-        self->ctx.preloadAL1DbFlag = preloadAL1Flag == 1 && !self->ctx.kAL1fullload && !L0ASet2dFlag && !kAL1TailCase;
+        /*
+         * Time-into-M: the pseudo shape carries no padding at all, so L0ASet2dFlag stays clear even though the
+         * real temporal padding lives in the merged row axis.  Every kd tap shifts that axis, so hiLoadL1,
+         * padTopL1 and the AL1 tile geometry change from one kAL1 block to the next, while the preload
+         * pipelines prefetch the next AL1 block under the assumption that one geometry covers the whole K
+         * walk.  Keep those two pipelines off on this path (the plain ReduceK reload path stays in use).
+         */
+        bool mergedRowShift = self->ctx.conv3dTiling->foldTimeIntoM != 0;
+        self->ctx.preloadAL1DbFlag = preloadAL1Flag == 1 && !self->ctx.kAL1fullload && !L0ASet2dFlag &&
+                                     !mergedRowShift && !kAL1TailCase;
         self->ctx.preloadABL1DbFlag = preloadAL1Flag == 3 && !self->ctx.kAL1fullload && !self->ctx.kBL1fullload &&
-                                      !L0ASet2dFlag && !kAL1TailCase;
+                                      !L0ASet2dFlag && !mergedRowShift && !kAL1TailCase;
 
         self->ctx.totalBlockCount = self->ctx.conv3dTiling->nUB / BLOCK_L0_N;
         self->ctx.totalBlockLen = self->ctx.conv3dTiling->mUB * BLOCK_L0_N * sizeof(typename Intf::L0cT) / 32;
