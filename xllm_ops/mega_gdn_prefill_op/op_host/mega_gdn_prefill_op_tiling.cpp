@@ -413,6 +413,13 @@ static ge::graphStatus TilingFunc(gert::TilingContext* context) {
   } else {
     return ge::GRAPH_FAILED;
   }
+  // Keep each channel stripe within a complete set of heads. Select
+  // the taller time tile until it would overload a subset of vector cores.
+  if (state_tiling_key == 100 && arch_policy.target == GdnTargetArch::A2A3 &&
+      checkpoint_stride64 == 1 && key_heads % 4 == 0 && heads % 4 == 0 &&
+      conv_dim / 512 <= vector_task_count) {
+    state_tiling_key = conv_dim / 256 <= vector_task_count * 2 / 3 ? 103 : 104;
+  }
   context->SetTilingKey(state_tiling_key);
   context->SetBlockDim(block_dim);
   if (context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {

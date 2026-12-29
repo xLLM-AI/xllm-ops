@@ -38,6 +38,7 @@
 struct GdnPrefillFrontendTilingData {
     uint32_t num_heads;
     uint32_t num_key_heads;
+    uint32_t workers;
     uint32_t token_block_size;
     uint32_t token_block_count;
     uint32_t base_dim;
@@ -96,6 +97,11 @@ public:
         convStateOutRaw_ = reinterpret_cast<__gm__ T *>(convStateOut);
         this->packedQkvYGm.SetGlobalBuffer(
             reinterpret_cast<__gm__ NsCausalConv1d::PackedQkvT *>(packedQkv));
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+        if (TILING_KEY_IS(103) || TILING_KEY_IS(104)) {
+            return;
+        }
+#endif
         this->InitSharedBuffersAndEvents();
     }
 
@@ -174,6 +180,200 @@ public:
                 this->stateShiftMte3ToMte2Event_);
         }
     }
+
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+    // Each AIV holds one channel stripe across its whole token interval.
+    // This runs after the existing cache snapshot, before the chunk kernel.
+    template <int32_t W>
+    __aicore__ inline void ProcessTimeStripes(
+        __gm__ int32_t *readIndices, __gm__ int32_t *writeIndices,
+        __gm__ int32_t *cu, int32_t batch, bool compact, int32_t workers)
+    {
+        using namespace AscendC;
+        constexpr int32_t N = 4096;
+        constexpr int32_t R = N / W;
+        const auto &td = *this->tilingData_;
+        const int32_t tokens = td.cuSeqlen;
+        const int32_t dim = td.dim;
+        const int32_t q = td.packedQDim;
+        const int32_t v = td.packedVDim;
+        const bool localHistory = compact && batch == 1;
+        if (compact && !localHistory) {
+            this->ReleaseEvents();
+            this->pipe.Destroy();
+        }
+
+        const int32_t id = GetBlockIdx();
+        const int32_t stripes = dim / W;
+        const int32_t stripe = id % stripes;
+        const int32_t lane = id / stripes;
+        const int32_t lanes = (workers - stripe + stripes - 1) / stripes;
+        const int32_t col = stripe * W;
+        const bool isQk = col < 2 * q;
+        const int32_t width = isQk ? q : v;
+        const int32_t base = col < q ? 0 : (isQk ? q : 2 * q);
+        const int64_t dst = static_cast<int64_t>(base) * tokens + col - base;
+        int32_t pos = static_cast<int64_t>(tokens) * lane / lanes;
+        const int32_t stop = static_cast<int64_t>(tokens) * (lane + 1) / lanes;
+
+        TPipe tilePipe;
+        TBuf<TPosition::VECCALC> buf;
+        tilePipe.InitBuffer(buf, 163840);
+        auto inputs = buf.GetWithOffset<T>(2 * (R + 3) * W, 0);
+        auto outputs = buf.GetWithOffset<T>(2 * N, 22528);
+        auto x = buf.GetWithOffset<float>((R + 3) * W, 38912);
+        auto wb = buf.GetWithOffset<T>(4 * W, 61440);
+        auto wf = buf.GetWithOffset<float>(4 * N, 65536);
+        auto acc = buf.GetWithOffset<float>(N, 131328);
+        auto tmp = buf.GetWithOffset<float>(N / 2, 147968);
+        auto sum = buf.GetWithOffset<float>(64, 156416);
+        auto norm = buf.GetWithOffset<float>(256, 156928);
+        const uint16_t srcGap = static_cast<uint16_t>((dim - W) / 16);
+        const uint16_t dstGap = static_cast<uint16_t>((width - W) / 16);
+        // With a single in-place sequence, keep its prefix in UB instead
+        // of copying it through workspace. Empty lanes still join the fence.
+        if (localHistory && pos < 3 && pos < stop) {
+            const int64_t row = static_cast<int64_t>(readIndices[0]) * 3 + pos;
+            DataCopy(inputs, this->convStatesGm[row * dim + col],
+                     DataCopyParams{static_cast<uint16_t>(3 - pos), W / 16, srcGap, 0});
+        }
+        DataCopy(wb, this->weightGm[col], DataCopyParams{4, W / 16, srcGap, 0});
+        PipeBarrier<PIPE_ALL>();
+        for (int k = 0; k < 4; ++k) {
+            Cast(wf[k * N], wb[k * W], RoundMode::CAST_NONE, W);
+        }
+        PipeBarrier<PIPE_V>();
+        const CopyRepeatParams replicate{1, 1, W / 8, 0};
+        for (int k = 0; k < 4; ++k) {
+            for (int j = 0; j < W; j += 64) {
+                Copy(wf[k * N + W + j], wf[k * N + j], 64, R - 1, replicate);
+            }
+        }
+        PipeBarrier<PIPE_V>();
+
+        if (localHistory) {
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            SyncAll();
+        }
+        int32_t seq = 0;
+        while (pos < stop && seq < batch) {
+            const int32_t start = batch == 1 ? 0 : cu[seq];
+            const int32_t end = batch == 1 ? tokens : cu[seq + 1];
+            if (pos >= end) {
+                ++seq;
+                continue;
+            }
+            const int32_t read = readIndices[seq];
+            const int32_t write = writeIndices[seq];
+            const int32_t until = end < stop ? end : stop;
+            if (read >= static_cast<int32_t>(td.numCacheLines) || write < 0 ||
+                write >= static_cast<int32_t>(td.numCacheLines)) {
+                pos = until;
+                ++seq;
+                continue;
+            }
+            const int32_t hist = pos < start + 3 ? start + 3 - pos : 0;
+            if (hist && !localHistory) {
+                if (read >= 0) {
+                    const int64_t slot = compact ? seq : read;
+                    DataCopy(inputs, this->convStatesGm[(slot * 3 + 3 - hist) * dim + col],
+                             DataCopyParams{static_cast<uint16_t>(hist), W / 16, srcGap, 0});
+                } else {
+                    Duplicate(inputs.template ReinterpretCast<float>(), 0.0f, hist * W / 2);
+                    PipeBarrier<PIPE_V>();
+                }
+            }
+            const int32_t firstRows = until - pos < R ? until - pos : R;
+            DataCopy(inputs[hist * W],
+                     this->xGm[static_cast<int64_t>(pos + hist - 3) * dim + col],
+                     DataCopyParams{static_cast<uint16_t>(firstRows + 3 - hist), W / 16, srcGap, 0});
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            int slot = 0;
+            bool pending[2] = {false, false};
+            while (pos < until) {
+                const int32_t rows = until - pos < R ? until - pos : R;
+                const int32_t n = rows * W;
+                const int next = 1 - slot;
+                auto raw = inputs[slot * (R + 3) * W];
+                auto y = outputs[slot * N];
+                WaitFlag<HardEvent::MTE2_V>(slot);
+                if (pos + rows < until) {
+                    if (pending[next]) {
+                        WaitFlag<HardEvent::MTE3_MTE2>(next);
+                        pending[next] = false;
+                    }
+                    const int32_t left = until - pos - R;
+                    const int32_t count = left < R ? left : R;
+                    DataCopy(inputs[next * (R + 3) * W],
+                             this->xGm[static_cast<int64_t>(pos + R - 3) * dim + col],
+                             DataCopyParams{static_cast<uint16_t>(count + 3), W / 16, srcGap, 0});
+                    SetFlag<HardEvent::MTE2_V>(next);
+                }
+                Cast(x, raw, RoundMode::CAST_NONE, n + 3 * W);
+                PipeBarrier<PIPE_V>();
+                Mul(acc, x, wf, n);
+                for (int k = 1; k < 4; ++k) {
+                    PipeBarrier<PIPE_V>();
+                    MulAddDst(acc, x[k * W], wf[k * N], n);
+                }
+                PipeBarrier<PIPE_V>();
+                Silu(x, acc, n);
+                PipeBarrier<PIPE_V>();
+                Cast(y, x, RoundMode::CAST_RINT, n);
+                PipeBarrier<PIPE_V>();
+                if (isQk) {
+                    const uint8_t heads = static_cast<uint8_t>(n / 128);
+                    Cast(x, y, RoundMode::CAST_NONE, n);
+                    PipeBarrier<PIPE_V>();
+                    BinaryRepeatParams reduction{1, 1, 1, 8, 16, 16};
+                    Mul(tmp, x, x, 64, heads, reduction);
+                    PipeBarrier<PIPE_V>();
+                    MulAddDst(tmp, x[64], x[64], 64, heads, reduction);
+                    PipeBarrier<PIPE_V>();
+                    WholeReduceSum(sum, tmp, 64, heads, 1, 1, 8);
+                    PipeBarrier<PIPE_V>();
+                    Adds(sum, sum, 1.0e-6f, heads);
+                    PipeBarrier<PIPE_V>();
+                    Sqrt(sum, sum, heads);
+                    PipeBarrier<PIPE_V>();
+                    Brcb(norm, sum, (heads + 7) / 8, {1, 8});
+                    PipeBarrier<PIPE_V>();
+                    Div(x, x, norm, 64, heads, {1, 1, 0, 16, 16, 1});
+                    Div(x[64], x[64], norm, 64, heads, {1, 1, 0, 16, 16, 1});
+                    PipeBarrier<PIPE_V>();
+                    Cast(y, x, RoundMode::CAST_RINT, n);
+                    PipeBarrier<PIPE_V>();
+                }
+                Cast(x, y, RoundMode::CAST_NONE, n);
+                PipeBarrier<PIPE_V>();
+                auto packed = y.template ReinterpretCast<half>();
+                Cast(packed, x, RoundMode::CAST_RINT, n);
+                SetFlag<HardEvent::V_MTE3>(slot);
+                WaitFlag<HardEvent::V_MTE3>(slot);
+                DataCopy(this->packedQkvYGm[dst + static_cast<int64_t>(pos) * width], packed,
+                         DataCopyParams{static_cast<uint16_t>(rows), W / 16, 0, dstGap});
+                if (pos + rows == end) {
+                    DataCopy(this->convStatesOutGm[static_cast<int64_t>(write) * 3 * dim + col],
+                             raw[rows * W], DataCopyParams{3, W / 16, 0, srcGap});
+                }
+                SetFlag<HardEvent::MTE3_MTE2>(slot);
+                pending[slot] = true;
+                pos += rows;
+                slot = next;
+            }
+            if (pending[0]) {
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
+            if (pending[1]) {
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+            }
+            PipeBarrier<PIPE_ALL>();
+            ++seq;
+        }
+        tilePipe.Destroy();
+    }
+#endif
 
     __aicore__ inline void ProcessSingle(int32_t readCacheIndex,
                                          int32_t writeCacheIndex,
@@ -344,6 +544,11 @@ public:
         __gm__ int32_t *readStateIndices,
         int32_t batch)
     {
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+        if (TILING_KEY_IS(103) || TILING_KEY_IS(104)) {
+            this->InitSharedBuffersAndEvents();
+        }
+#endif
         const int32_t blockIdx = static_cast<int32_t>(AscendC::GetBlockIdx());
         const int32_t tokenCount = static_cast<int32_t>(this->tilingData_->cuSeqlen);
         const auto task = NsCausalConv1d::ResolveFnPackedQkvBlockTask(
@@ -452,6 +657,19 @@ __aicore__ inline void RunConv(GM_ADDR mixedQkv, GM_ADDR convWeight,
             readCacheIndex < static_cast<int32_t>(
                                  frontendTiling.conv_state_slots) &&
             readCacheIndex == writeCacheIndex;
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+        if (TILING_KEY_IS(103)) {
+            op.ProcessTimeStripes<256>(readIndices, writeIndices,
+                                       reinterpret_cast<__gm__ int32_t *>(cuSeqlens),
+                                       batchSize, useCompactSnapshot, frontendTiling.workers);
+            return;
+        } else if (TILING_KEY_IS(104)) {
+            op.ProcessTimeStripes<512>(readIndices, writeIndices,
+                                       reinterpret_cast<__gm__ int32_t *>(cuSeqlens),
+                                       batchSize, useCompactSnapshot, frontendTiling.workers);
+            return;
+        }
+#endif
         if (useCompactSnapshot) {
             op.SnapshotInitialStates(compactConvStateSnapshot, readIndices, 1);
             // No token tile may read or overwrite the aliased cache slot until
@@ -488,6 +706,19 @@ __aicore__ inline void RunConv(GM_ADDR mixedQkv, GM_ADDR convWeight,
 #endif
             op.UseCompactSnapshot(compactConvStateSnapshot);
         }
+#if defined(__DAV_C220_VEC__) && !defined(GDN_PREFILL_ARCH_A5)
+        if (TILING_KEY_IS(103)) {
+            op.ProcessTimeStripes<256>(readIndices, writeIndices,
+                                       reinterpret_cast<__gm__ int32_t *>(cuSeqlens),
+                                       batchSize, useCompactSnapshot, frontendTiling.workers);
+            return;
+        } else if (TILING_KEY_IS(104)) {
+            op.ProcessTimeStripes<512>(readIndices, writeIndices,
+                                       reinterpret_cast<__gm__ int32_t *>(cuSeqlens),
+                                       batchSize, useCompactSnapshot, frontendTiling.workers);
+            return;
+        }
+#endif
         op.Process(readIndices, writeIndices,
                    reinterpret_cast<__gm__ int32_t *>(cuSeqlens),
                    static_cast<int32_t>(batchSize), useCompactSnapshot);
