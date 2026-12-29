@@ -457,15 +457,15 @@ ge::graphStatus AlltoallGateMatmulRmsnormGateAddTilingA3::DoMMTiling()
     return res;
 }
 
-// xllm-ops routeB 开关（与 op_api 侧 XllmWindowCommEnabled 同一判定）：XLLM_A2AMM_WINCOMM=1 启用窗口直写通信，
-// XLLM_A2AMM_AIVPLAN=0 仅供调试退回。
+// xllm-ops 通信路径开关（与 op_api 侧 XllmWindowCommEnabled 同一判定）：本算子默认走窗口直写通信，
+// XLLM_A2AMM_WINCOMM=0 退回 MC2/AICPU 协议，XLLM_A2AMM_AIVPLAN=0 仅供调试退回。
 static bool XllmWindowCommOn()
 {
     const char* winCommEnv = getenv("XLLM_A2AMM_WINCOMM");
     const char* aivPlanEnv = getenv("XLLM_A2AMM_AIVPLAN");
-    const bool on = (winCommEnv != nullptr && winCommEnv[0] != '0' && winCommEnv[0] != '\0');
+    const bool off = (winCommEnv != nullptr && winCommEnv[0] == '0');
     const bool planOff = (aivPlanEnv != nullptr && aivPlanEnv[0] == '0');
-    return on && !planOff;
+    return !off && !planOff;
 }
 
 /**

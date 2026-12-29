@@ -2,10 +2,12 @@
 #include "qkv_projection_rmsnorm_rope_gate_alltoall_tiling.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 
 #include "../../../qkv_projection_rmsnorm_rope_gate/op_host/qkv_projection_rmsnorm_rope_gate_contract.h"
+#include "../op_kernel/qkv_projection_rmsnorm_rope_gate_stream.h"
 #include "kernel_tiling/kernel_tiling.h"
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
@@ -27,8 +29,14 @@ bool SetCommTiling(const char* group,
                    QkvProjectionRmsnormRopeGateAlltoallTilingData& data) {
   constexpr uint32_t kOpTypeAlltoAll = 8U;
   static_assert(sizeof(::Mc2InitTiling) == 64 && sizeof(::Mc2CcTiling) == 512);
-  ::Mc2InitTiling init{};
-  ::Mc2CcTiling cc{};
+  // GetTiling records the offset of cc relative to init. Match the two
+  // consecutive fields in the serialized payload regardless of stack layout.
+  struct CommTiling {
+    ::Mc2InitTiling init;
+    ::Mc2CcTiling cc;
+  };
+  static_assert(offsetof(CommTiling, cc) == sizeof(::Mc2InitTiling));
+  CommTiling comm{};
   AscendC::Mc2CcTilingConfig config(
       group, kOpTypeAlltoAll, "AlltoAll=level0:fullmesh;level1:pairwise");
   // Ascend 950 requires the AIV engine for direct UB-memory window stores.
@@ -36,11 +44,11 @@ bool SetCommTiling(const char* group,
   if (isA5 && config.SetCommEngine(kAivEngine) != 0) {
     return false;
   }
-  if (config.GetTiling(init) != 0 || config.GetTiling(cc) != 0) {
+  if (config.GetTiling(comm.init) != 0 || config.GetTiling(comm.cc) != 0) {
     return false;
   }
-  data.set_mc2InitTiling(reinterpret_cast<uint8_t*>(&init));
-  data.set_mc2CcTiling(reinterpret_cast<uint8_t*>(&cc));
+  data.set_mc2InitTiling(reinterpret_cast<uint8_t*>(&comm.init));
+  data.set_mc2CcTiling(reinterpret_cast<uint8_t*>(&comm.cc));
   return true;
 }
 
@@ -94,9 +102,26 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     const auto* qGamma = context->GetInputShape(2);
     const auto* kGamma = context->GetInputShape(3);
     const auto* rope = context->GetInputShape(4);
+    if (weight == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    // The weight is row-major or fractal NZ (as the built-in matmul takes it). In both, its origin
+    // shape is the logical [columns, hidden]: an NZ weight is handed over with that shape and its
+    // padded storage shape [hidden / 16, ceil(columns / 16), 16, 16] on the side, as torch_npu
+    // hands it to the built-in matmul. A caller that announces the storage shape alone is
+    // understood as well, as long as the column count is a multiple of 16.
+    const auto* weightDesc = context->GetInputDesc(1);
+    const auto weightFormat = weightDesc == nullptr
+                                  ? ge::FORMAT_RESERVED
+                                  : static_cast<ge::Format>(ge::GetPrimaryFormat(weightDesc->GetStorageFormat()));
+    gert::Shape weightShape = weight->GetOriginShape();
+    if (weightFormat == ge::FORMAT_FRACTAL_NZ && weightShape.GetDimNum() == 4) {
+        weightShape = gert::Shape{weightShape.GetDim(1) * 16, weightShape.GetDim(0) * 16};
+    }
     HeadGeometry heads{};
-    if (x == nullptr || weight == nullptr || qGamma == nullptr || kGamma == nullptr || rope == nullptr
-        || !CheckShapes(x->GetStorageShape(), weight->GetStorageShape(), qGamma->GetStorageShape(),
+    if (x == nullptr || qGamma == nullptr || kGamma == nullptr || rope == nullptr
+        || (weightFormat != ge::FORMAT_ND && weightFormat != ge::FORMAT_FRACTAL_NZ)
+        || !CheckShapes(x->GetStorageShape(), weightShape, qGamma->GetStorageShape(),
                         kGamma->GetStorageShape(), rope->GetStorageShape(), false, heads)) {
         return ge::GRAPH_FAILED;
     }
@@ -128,6 +153,10 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     const bool isA5 =
         platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950;
+    // The A5 projection kernel reads row-major weights only.
+    if (isA5 && weightFormat != ge::FORMAT_ND) {
+        return ge::GRAPH_FAILED;
+    }
     const uint32_t blocks =
         isA5 ? std::min<uint32_t>(platform.GetCoreNumAic(), kMaxA5Blocks)
              : kBlocks;
@@ -146,7 +175,7 @@ ge::graphStatus Tiling(gert::TilingContext* context)
       return ge::GRAPH_FAILED;
     }
     data.set_rows(static_cast<int32_t>(rows));
-    const auto columns = static_cast<int32_t>(weight->GetStorageShape().GetDim(0));
+    const auto columns = static_cast<int32_t>(weightShape.GetDim(0));
     data.set_kShift(columns == kReferenceColumns ? static_cast<int32_t>(kShift) : 0);
     data.set_qHeads(heads.qHeads);
     data.set_kvHeads(heads.kvHeads);
@@ -155,13 +184,16 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     data.set_call_tag(static_cast<int32_t>(*callTag));
     const char* debug = getenv("XLLM_QKV_A2A_DBG");
     data.set_dbgFlags(debug != nullptr ? atoi(debug) : 0);
+    data.set_weightNz(weightFormat == ge::FORMAT_FRACTAL_NZ ? 1 : 0);
     if (data.GetDataSize() > raw->GetCapacity()) {
         return ge::GRAPH_FAILED;
     }
     data.SaveToBuffer(raw->GetData(), raw->GetCapacity());
     raw->SetDataSize(data.GetDataSize());
-    workspace[0] =
-        platform.GetLibApiWorkSpaceSize() + blocks * WorkspacePerBlock(isA5);
+    // The A3 stream writes two adjacent 128-column accumulators per slot.
+    const uint64_t workspacePerBlock =
+        isA5 ? WorkspacePerBlock(true) : 2ULL * kA3TileM * kStreamN * sizeof(uint16_t);
+    workspace[0] = platform.GetLibApiWorkSpaceSize() + blocks * workspacePerBlock;
     context->SetBlockDim(blocks);
     context->SetTilingKey(0);
     return ge::GRAPH_SUCCESS;
