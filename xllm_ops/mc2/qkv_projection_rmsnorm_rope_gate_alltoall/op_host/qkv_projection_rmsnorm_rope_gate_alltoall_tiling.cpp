@@ -1,14 +1,15 @@
 /* Copyright 2026 The xLLM Authors. SPDX-License-Identifier: Apache-2.0 */
+#include "qkv_projection_rmsnorm_rope_gate_alltoall_tiling.h"
+
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 
+#include "../../../qkv_projection_rmsnorm_rope_gate/op_host/qkv_projection_rmsnorm_rope_gate_contract.h"
 #include "kernel_tiling/kernel_tiling.h"
 #include "register/op_impl_registry.h"
 #include "tiling/platform/platform_ascendc.h"
 #include "tiling/tiling_api.h"
-
-#include "../../../qkv_projection_rmsnorm_rope_gate/op_host/qkv_projection_rmsnorm_rope_gate_contract.h"
-#include "qkv_projection_rmsnorm_rope_gate_alltoall_tiling.h"
 
 namespace optiling {
 namespace {
@@ -21,19 +22,26 @@ constexpr int32_t ATTR_K_SHIFT_INDEX = 2;
 constexpr int32_t ATTR_CALL_TAG_INDEX = 3;
 
 // Fill the communication task description from the group (same as mc2/dispatch_ffn_combine).
-bool SetCommTiling(const char* group, QkvProjectionRmsnormRopeGateAlltoallTilingData& data)
-{
-    constexpr uint32_t kOpTypeAlltoAll = 8U;
-    static_assert(sizeof(::Mc2InitTiling) == 64 && sizeof(::Mc2CcTiling) == 512);
-    ::Mc2InitTiling init{};
-    ::Mc2CcTiling cc{};
-    AscendC::Mc2CcTilingConfig config(group, kOpTypeAlltoAll,
-                                      "AlltoAll=level0:fullmesh;level1:pairwise");
-    config.GetTiling(init);
-    config.GetTiling(cc);
-    data.set_mc2InitTiling(reinterpret_cast<uint8_t*>(&init));
-    data.set_mc2CcTiling(reinterpret_cast<uint8_t*>(&cc));
-    return true;
+bool SetCommTiling(const char* group,
+                   bool isA5,
+                   QkvProjectionRmsnormRopeGateAlltoallTilingData& data) {
+  constexpr uint32_t kOpTypeAlltoAll = 8U;
+  static_assert(sizeof(::Mc2InitTiling) == 64 && sizeof(::Mc2CcTiling) == 512);
+  ::Mc2InitTiling init{};
+  ::Mc2CcTiling cc{};
+  AscendC::Mc2CcTilingConfig config(
+      group, kOpTypeAlltoAll, "AlltoAll=level0:fullmesh;level1:pairwise");
+  // Ascend 950 requires the AIV engine for direct UB-memory window stores.
+  constexpr uint8_t kAivEngine = 3;
+  if (isA5 && config.SetCommEngine(kAivEngine) != 0) {
+    return false;
+  }
+  if (config.GetTiling(init) != 0 || config.GetTiling(cc) != 0) {
+    return false;
+  }
+  data.set_mc2InitTiling(reinterpret_cast<uint8_t*>(&init));
+  data.set_mc2CcTiling(reinterpret_cast<uint8_t*>(&cc));
+  return true;
 }
 
 // Row count of the post-all-to-all outputs, for one head count that may still be dynamic (-1).
@@ -118,8 +126,14 @@ ge::graphStatus Tiling(gert::TilingContext* context)
         return ge::GRAPH_FAILED;
     }
     auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-    if (platform.GetCoreNumAic() < kBlocks || platform.GetCoreNumAiv() < 2 * kBlocks) {
-        return ge::GRAPH_FAILED;
+    const bool isA5 =
+        platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950;
+    const uint32_t blocks =
+        isA5 ? std::min<uint32_t>(platform.GetCoreNumAic(), kMaxA5Blocks)
+             : kBlocks;
+    if (blocks == 0 || platform.GetCoreNumAic() < blocks ||
+        platform.GetCoreNumAiv() < 2 * blocks) {
+      return ge::GRAPH_FAILED;
     }
 
     auto* workspace = context->GetWorkspaceSizes(1);
@@ -128,8 +142,8 @@ ge::graphStatus Tiling(gert::TilingContext* context)
         return ge::GRAPH_FAILED;
     }
     QkvProjectionRmsnormRopeGateAlltoallTilingData data;
-    if (!SetCommTiling(group, data)) {
-        return ge::GRAPH_FAILED;
+    if (!SetCommTiling(group, isA5, data)) {
+      return ge::GRAPH_FAILED;
     }
     data.set_rows(static_cast<int32_t>(rows));
     const auto columns = static_cast<int32_t>(weight->GetStorageShape().GetDim(0));
@@ -146,8 +160,9 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     }
     data.SaveToBuffer(raw->GetData(), raw->GetCapacity());
     raw->SetDataSize(data.GetDataSize());
-    workspace[0] = platform.GetLibApiWorkSpaceSize() + kUserWorkspaceBytes;
-    context->SetBlockDim(kBlocks);
+    workspace[0] =
+        platform.GetLibApiWorkSpaceSize() + blocks * WorkspacePerBlock(isA5);
+    context->SetBlockDim(blocks);
     context->SetTilingKey(0);
     return ge::GRAPH_SUCCESS;
 }

@@ -10,10 +10,18 @@ endif ()
 # The kernel starts from qkv_projection_rmsnorm_rope_gate's. Kernel sources are staged into the build
 # directory and compiled there, so the constants header and the private Catlass block header it uses
 # are kept as unchanged copies under op_kernel/ (same layout as that operator).
+string(TOLOWER "${SOC_VERSION};${ASCEND_COMPUTE_UNIT}" _qkv_target)
+if(_qkv_target MATCHES "ascend950|ascend310p5")
+    set(_qkv_options -DCATLASS_ARCH=3510 -I${OPS_XLLM_COMMON_INC}/kernel
+        -mllvm -cce-aicore-dcci-before-kernel-end=false)
+else()
+    set(_qkv_options -DCATLASS_ARCH=2201)
+endif()
+
 add_ops_compile_options(
     OP_NAME QkvProjectionRmsnormRopeGateAlltoall
     OPTIONS
-        -DCATLASS_ARCH=2201
+        ${_qkv_options}
         -DHCCL_COMM
         -I${CMAKE_CURRENT_LIST_DIR}/../op_kernel/private_include
         -I${CANN_3RD_LIB_PATH}/catlass/include

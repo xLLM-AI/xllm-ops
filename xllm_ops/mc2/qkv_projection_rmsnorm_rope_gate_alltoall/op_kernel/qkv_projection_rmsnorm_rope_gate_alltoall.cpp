@@ -4,6 +4,15 @@
 #endif
 #include <cstdint>
 
+#ifndef CATLASS_ARCH
+#if (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510) || \
+    (defined(__CCE_AICORE__) && __CCE_AICORE__ == 310)
+#define CATLASS_ARCH 3510
+#else
+#define CATLASS_ARCH 2201
+#endif
+#endif
+
 #include "kernel_operator.h"
 #include "qkv_projection_rmsnorm_rope_gate_common.h"
 #include "qkv_a2a_window.h"
@@ -14,6 +23,9 @@
 #include "catlass/gemm/dispatch_policy.hpp"
 #include "catlass/gemm/gemm_type.hpp"
 #include "catlass/layout/layout.hpp"
+#if CATLASS_ARCH == 3510
+#include "kernel_utils/block/qkv_projection_a5.hpp"
+#endif
 
 namespace {
 struct QkvLaunchParams {
@@ -60,9 +72,17 @@ constexpr int32_t kMaxPlanes = 6;
 // head is written to the rank that owns it after the Ulysses head-scatter all-to-all: into that
 // rank's output tensor directly when it is this rank, otherwise into its HCCL window, from where
 // the owner copies it out. The window holds one chunk of rows at a time.
+#if CATLASS_ARCH == 3510
+constexpr int32_t kTileM = qkvrg::kA5TileM;
+#else
+constexpr int32_t kTileM = qkvrg::kA3TileM;
+#endif
 template <int32_t TileM, int32_t TileN, int32_t TileK, bool ReferenceHeads>
 class QkvgCv final {
  public:
+#if CATLASS_ARCH == 3510
+  using ArchTag = Catlass::Arch::Ascend950;
+#else
   using ArchTag = Catlass::Arch::AtlasA2;
   using A = Catlass::Gemm::GemmType<bfloat16_t, Catlass::layout::RowMajor>;
   using B = Catlass::Gemm::GemmType<bfloat16_t, Catlass::layout::ColumnMajor>;
@@ -71,6 +91,7 @@ class QkvgCv final {
   using L0 = Catlass::GemmShape<TileM, TileN, 64>;
   using Policy = Catlass::Gemm::MmadAtlasA2Pingpong<true>;
   using Block = Catlass::Gemm::Block::BlockMmad<Policy, L1, L0, A, B, C>;
+#endif
   struct Params {
     GM_ADDR x;
     GM_ADDR w;
@@ -141,20 +162,28 @@ class QkvgCv final {
   }
 
   CATLASS_DEVICE void cube(const Params& p) {
+#if CATLASS_ARCH == 3510
+    cube_tiles<TileN>(p);
+#else
     if (p.k_shift != 0 && p.rows <= 48) {
       cube_tiles<64>(p);
     } else {
       cube_tiles<128>(p);
     }
+#endif
   }
 
   template <int32_t ComputeN>
   CATLASS_DEVICE void cube_tiles(const Params& p) {
+#if CATLASS_ARCH == 3510
+    qkvrg::QkvProjectionA5<TileM, TileN, TileK> block(resource_);
+#else
     using NativeL1 = Catlass::GemmShape<TileM, ComputeN, TileK>;
     using NativeL0 = Catlass::GemmShape<TileM, ComputeN, 64>;
     using NativeBlock =
         Catlass::Gemm::Block::BlockMmad<Policy, NativeL1, NativeL0, A, B, C>;
     NativeBlock block(resource_);
+#endif
     AscendC::GlobalTensor<bfloat16_t> x, w, workspace;
     x.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(p.x));
     w.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(p.w));
@@ -164,15 +193,24 @@ class QkvgCv final {
     const int32_t core_count = AscendC::GetBlockNum();
     const int64_t row_tiles = RowTiles(p);
     const int32_t column_tiles = (p.projection_columns + TileN - 1) / TileN;
+#if CATLASS_ARCH != 3510
     const Catlass::layout::RowMajor layout_a(p.rows, 6144);
     const Catlass::layout::ColumnMajor layout_b(6144, p.projection_columns);
     const Catlass::layout::RowMajor layout_c(TileM, TileN);
+#endif
     int32_t iteration = 0;
     for (int64_t task = core; task < row_tiles * column_tiles;
          task += core_count, ++iteration) {
-      const int32_t row = static_cast<int32_t>((task / column_tiles) * TileM);
+#if CATLASS_ARCH == 3510
+      const int64_t tile_index =
+          qkvrg::projection_task(task, row_tiles, column_tiles);
+#else
+      const int64_t tile_index = task;
+#endif
+      const int32_t row =
+          static_cast<int32_t>((tile_index / column_tiles) * TileM);
       const int32_t column =
-          static_cast<int32_t>((task % column_tiles) * TileN);
+          static_cast<int32_t>((tile_index % column_tiles) * TileN);
       const int32_t valid_rows = (p.rows - row < TileM ? p.rows - row : TileM);
       const int32_t slot = iteration % 2;
       AscendC::CrossCoreWaitFlag(2 + slot);
@@ -184,6 +222,13 @@ class QkvgCv final {
         const int32_t valid_cols = (p.projection_columns - start_column < ComputeN
                                         ? p.projection_columns - start_column
                                         : ComputeN);
+#if CATLASS_ARCH == 3510
+        block(x[static_cast<int64_t>(row) * qkvrg::kHiddenSize],
+              w[static_cast<int64_t>(start_column) * qkvrg::kHiddenSize],
+              workspace[(core * 2 + slot) * TileM * TileN + inner],
+              valid_rows,
+              valid_cols);
+#else
         block(x[static_cast<int64_t>(row) * 6144],
               layout_a,
               w[static_cast<int64_t>(start_column) * 6144],
@@ -192,6 +237,7 @@ class QkvgCv final {
               layout_c,
               Catlass::GemmCoord(valid_rows, valid_cols, 6144),
               native_k_order(p, row, start_column));
+#endif
       }
       AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(slot);
     }
@@ -215,12 +261,24 @@ class QkvgCv final {
     return static_cast<int64_t>(QueryLocal(p) + 2 * KvLocal(p)) * 128 * sizeof(bfloat16_t);
   }
 
-  // Fewest chunks whose per-peer slots all fit the window at once. Chunks are whole row tiles.
-  // A peer's slot is indexed by its rank (see StoreHead), so the range covers world-size slots
-  // although this rank's own slot stays unused. Returns 0 when even kMaxChunks chunks do not
-  // fit: the window is too small for this shape and the caller drops the all-to-all instead of
-  // writing past the window.
-  CATLASS_DEVICE int32_t PlanChunks(const Params& p) const {
+  // Chunks contain whole row tiles. A5 swizzles tasks within each row group,
+  // so only the last chunk may end with a partial group.
+  // A peer's slot is indexed by its rank (see StoreHead), so the range covers
+  // world-size slots although this rank's own slot stays unused. Returns 0 when
+  // even kMaxChunks chunks do not fit. The caller checks for this before
+  // writing any data.
+  CATLASS_DEVICE int32_t PlanChunks(const Params& p) {
+#if CATLASS_ARCH == 3510
+    const int64_t tiles = RowTiles(p);
+    const int64_t slot_bytes =
+        static_cast<int64_t>(p.world) * TileM * SlotRowBytes(p);
+    const int64_t limit = window_.capacity() / slot_bytes;
+    const int64_t per_chunk =
+        limit >= tiles ? tiles : limit / qkvrg::kRowGroup * qkvrg::kRowGroup;
+    if (per_chunk == 0 || tiles > kMaxChunks * per_chunk) return 0;
+    tiles_per_chunk_ = static_cast<int32_t>(per_chunk);
+    return static_cast<int32_t>((tiles + per_chunk - 1) / per_chunk);
+#else
     const int64_t tiles = RowTiles(p);
     const int64_t capacity = static_cast<int64_t>(window_.capacity());
     for (int32_t chunks = 1; chunks <= kMaxChunks; ++chunks) {
@@ -230,6 +288,7 @@ class QkvgCv final {
       }
     }
     return 0;
+#endif
   }
 
   CATLASS_DEVICE int32_t ChunkRow0(int32_t chunk) const {
@@ -420,8 +479,7 @@ class QkvgCv final {
     const int64_t row_tiles = RowTiles(p);
     const int64_t tasks = row_tiles * column_tiles;
 
-    // All-to-all setup. Without a usable window the kernel still produces everything this rank
-    // owns and drops the rest, so a broken context shows up as missing data, not as a hang.
+    // Window capacity and peer addresses are only available at runtime.
     comm_ = window_.Init(p.call_tag);
     window_.set_bounded((p.dbg_flags & kDbgBoundedWait) != 0);
     if ((p.dbg_flags & kDbgProgress) != 0) {
@@ -434,16 +492,19 @@ class QkvgCv final {
     rank_ = comm_ ? window_.rank() : 0;
     chunk_count_ = comm_ ? PlanChunks(p) : 0;
     if (chunk_count_ == 0) {
-      // No usable window, or no chunk plan fits it (the window is too small for this shape): as
-      // above, only the heads of the first rank are written and the outputs stay incomplete. The
-      // window is created outside this operator, so its size cannot be checked before the launch;
-      // the caller has to provide a window large enough for the shape.
+#if CATLASS_ARCH == 3510
+      // Invalid A5 windows must not leave a partially populated output.
+      AscendC::Trap();
+      return;
+#else
+      // Keep the existing A3 local-only behavior for an unusable window.
       comm_ = false;
       rank_ = 0;
       chunk_count_ = 1;
       tiles_per_chunk_ = static_cast<int32_t>(row_tiles);
     } else {
       tiles_per_chunk_ = static_cast<int32_t>((row_tiles + chunk_count_ - 1) / chunk_count_);
+#endif
     }
     if ((p.dbg_flags & kDbgDumpContext) != 0 && AscendC::GetBlockIdx() == 0) {
       window_.DumpContext(p.gate);
@@ -460,10 +521,17 @@ class QkvgCv final {
         FinishChunk(p);
         ++chunk_;
       }
-      const int32_t row = static_cast<int32_t>((task / column_tiles) * TileM) +
-                          subcore * half_rows;
+#if CATLASS_ARCH == 3510
+      const int64_t tile_index =
+          qkvrg::projection_task(task, row_tiles, column_tiles);
+#else
+      const int64_t tile_index = task;
+#endif
+      const int32_t row =
+          static_cast<int32_t>((tile_index / column_tiles) * TileM) +
+          subcore * half_rows;
       const int32_t column =
-          static_cast<int32_t>((task % column_tiles) * TileN);
+          static_cast<int32_t>((tile_index % column_tiles) * TileN);
       const bool is_gate = column >= gate_start;
       const int32_t valid_rows =
           (p.rows <= row
@@ -562,6 +630,19 @@ class QkvgCv final {
                                    int32_t row,
                                    int32_t rows,
                                    int32_t column) {
+#if CATLASS_ARCH == 3510
+    const bool is_query = column < p.q_heads * 128;
+    const int32_t head =
+        is_query ? column / 128 : (column / 128 - p.q_heads) / 2;
+    auto output = qkvrg::prepare_a5<TileM / 2>(
+        resource_, tile, p.freqs, is_query ? p.qw : p.kw, row, rows);
+    StoreHead(p,
+              is_query ? HeadKind::kQuery : HeadKind::kKey,
+              head,
+              output,
+              row,
+              rows);
+#else
     constexpr int32_t batch = 32;
     constexpr int32_t count = batch * 128;
     constexpr int32_t plane = batch * 64;
@@ -732,6 +813,7 @@ class QkvgCv final {
                 row + local_row,
                 active);
     }
+#endif
     AscendC::PipeBarrier<PIPE_ALL>();
   }
   Catlass::Arch::Resource<ArchTag> resource_;

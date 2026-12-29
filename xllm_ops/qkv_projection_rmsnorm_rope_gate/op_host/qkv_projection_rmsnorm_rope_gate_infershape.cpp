@@ -23,14 +23,16 @@ ge::graphStatus InferShape(gert::InferShapeContext* context)
     auto* k = context->GetOutputShape(1);
     auto* v = context->GetOutputShape(2);
     auto* gate = context->GetOutputShape(3);
-    if (q == nullptr || k == nullptr || v == nullptr || gate == nullptr) {
+    if (q == nullptr || k == nullptr || v == nullptr) {
         return ge::GRAPH_FAILED;
     }
     const auto rows = x->GetDim(1);
     *q = gert::Shape{rows, heads.qHeads, kHeadDim};
     *k = gert::Shape{rows, heads.kvHeads, kHeadDim};
     *v = *k;
-    *gate = gert::Shape{1, rows, heads.qHeads};
+    if (gate != nullptr) {
+        *gate = gert::Shape{1, rows, heads.qHeads};
+    }
     return ge::GRAPH_SUCCESS;
 }
 

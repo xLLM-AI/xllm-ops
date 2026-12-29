@@ -4,6 +4,9 @@
 #include <cstdint>
 
 #include "kernel_operator.h"
+#if CATLASS_ARCH == 3510
+#include "adv_api/hccl/hccl.h"
+#endif
 
 // Shared-memory window access for the all-to-all fused into QkvProjectionRmsnormRopeGateAlltoall.
 // Every rank writes the heads it produces for a peer straight into that peer's HCCL window; the
@@ -26,10 +29,12 @@
 // The context layout is that of mc2's window_communicator.h (route B).
 namespace qkva2a {
 
-// HCCL context layout of CANN 9.0 on SoCs other than 910B (V2 layout; read from the 9.0.0 toolkit,
-// later releases were not checked): the local window is localWindowsIn; the window of
-// remote rank r is remoteRes[r].nextDevicePtr->windowsIn, with remoteRes at rWinStart bytes
-// past the context.
+#if CATLASS_ARCH == 3510
+using HcclOpResParam = AscendC::HcclCombineOpParam;
+#else
+// A3 V2 context: the local window is localWindowsIn; the window of
+// remote rank r is remoteRes[r].nextDevicePtr->windowsIn, with remoteRes at
+// rWinStart bytes past the context.
 struct RankRelation {
   uint32_t remoteUsrRankId;
   uint32_t remoteWorldRank;
@@ -54,9 +59,14 @@ struct HcclOpResParam {
   uint64_t localWindowsExp;
   uint32_t rWinStart;
 };
+#endif
 
 constexpr int32_t kMaxRanks = 16;      // the tiling accepts 2, 4, 8 or 16 ranks
-constexpr int32_t kVectorBlocks = 48;  // MIX_AIC_1_2 over 24 cubes
+#if CATLASS_ARCH == 3510
+constexpr int32_t kVectorBlocks = 2 * qkvrg::kMaxA5Blocks;
+#else
+constexpr int32_t kVectorBlocks = 2 * qkvrg::kBlocks;
+#endif
 // Tokens: one block per Vector block of every rank, in two areas of every window. A rank's
 // blocks announce, into every peer's window, "my data of the chunk is in your window" (data) and
 // "I have copied your data of the chunk out" (consumed).
@@ -96,10 +106,7 @@ constexpr uint32_t kLongWaitSpins = 400000;
 
 class Window {
  public:
-  // Reads the HCCL context. Every vector block calls it. False when the context cannot be used,
-  // in which case all communication is skipped. `tag` labels this call's tokens: the host passes
-  // the same value on every rank, a per-process number that differs from call to call, so that
-  // tokens left behind by a previous process or by the previous call are never taken for new ones.
+  // Every vector block resolves its peer windows before publishing any data.
   __aicore__ inline bool Init(int32_t tag) {
     index_ = AscendC::GetBlockIdx();
     count_ = AscendC::GetBlockNum() * 2;  // MIX_AIC_1_2: both vector sub-blocks of every cube
@@ -111,11 +118,22 @@ class Window {
     auto* param = reinterpret_cast<__gm__ HcclOpResParam*>(context);
     rank_ = static_cast<int32_t>(param->rankId);
     ranks_ = static_cast<int32_t>(param->rankNum);
-    if (rank_ < 0 || ranks_ <= 1 || ranks_ > kMaxRanks || count_ <= 0 || count_ > kVectorBlocks) {
+    if (rank_ < 0 || rank_ >= ranks_ || ranks_ <= 1 || ranks_ > kMaxRanks ||
+        count_ <= 0 || count_ > kVectorBlocks) {
       return false;
     }
     window_size_ = param->winSize;
     flag_base_ = window_size_ > kFlagAreaBytes ? window_size_ - kFlagAreaBytes : 0;
+#if CATLASS_ARCH == 3510
+    // A5 AIV full mesh exposes the local and peer windows in rank order.
+    for (int32_t r = 0; r < ranks_; ++r) {
+      if (param->windowsIn[r] == 0) {
+        return false;
+      }
+      remote_[r] = reinterpret_cast<__gm__ bfloat16_t*>(param->windowsIn[r]);
+    }
+    own_ = remote_[rank_];
+#else
     own_ = reinterpret_cast<__gm__ bfloat16_t*>(param->localWindowsIn);
     auto* remote_res = reinterpret_cast<__gm__ RemoteResPtr*>(
         reinterpret_cast<uintptr_t>(param) + param->rWinStart);
@@ -130,6 +148,7 @@ class Window {
           relation != nullptr && (reinterpret_cast<uintptr_t>(relation) >> 40) == 0x12ULL;
       remote_[r] = plausible ? reinterpret_cast<__gm__ bfloat16_t*>(relation->windowsIn) : nullptr;
     }
+#endif
     if (own_ == nullptr || flag_base_ <= 2 * kTokenAreaBytes) {
       return false;
     }
@@ -189,7 +208,7 @@ class Window {
       uint32_t spins = 0;
       while (true) {
         bool complete = true;
-        for (int32_t b = 0; b < kVectorBlocks && complete; ++b) {
+        for (int32_t b = 0; b < count_ && complete; ++b) {
           // The last 32 bytes of the token block: its terminal marker.
           AscendC::DataCopy(tokens, own[first + b * kTokenWords + kTokenWords - kTokenTailWords],
                             kTokenTailWords);
@@ -296,6 +315,7 @@ class Window {
     for (int32_t i = 0; i < 48; ++i) {
       Store(&words[64 + i], raw[i]);
     }
+#if CATLASS_ARCH != 3510
     const uint32_t remote_start =
         reinterpret_cast<__gm__ HcclOpResParam*>(context_)->rWinStart;
     if (remote_start < (1U << 20)) {
@@ -305,6 +325,7 @@ class Window {
         Store(&words[128 + i], remote_res[i]);
       }
     }
+#endif
   }
 
   // Token block of Vector block `block` of rank `source`, as written into the `kind` area of

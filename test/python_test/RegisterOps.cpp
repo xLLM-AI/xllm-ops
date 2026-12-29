@@ -3283,8 +3283,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> qkv_projection_rmsnor
     at::Tensor& q,
     at::Tensor& k,
     at::Tensor& v,
-    at::Tensor& gate) {
+    const c10::optional<at::Tensor>& gate_output) {
   int64_t shift = k_shift;
+  auto gate = gate_output.value_or(at::Tensor{});
   EXEC_NPU_CMD(aclnnQkvProjectionRmsnormRopeGate, x, weight, q_gamma, k_gamma, rope, shift, q, k, v, gate);
   return std::make_tuple(q, k, v, gate);
 }

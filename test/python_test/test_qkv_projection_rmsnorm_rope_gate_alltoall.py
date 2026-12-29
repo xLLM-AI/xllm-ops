@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-pytest test for qkv_projection_rmsnorm_rope_gate_alltoall (xllm-ops mc2, Ascend 910_93): the fused
+pytest test for qkv_projection_rmsnorm_rope_gate_alltoall (xllm-ops mc2, Ascend 910_93 / 950): the fused
 QKV projection + RMSNorm + RoPE + gate of joyo v2 followed by the Ulysses head all-to-all, so that q, k, v
 come out already in the resharded layout [rows * rankSize, heads / rankSize, headDim].
 
@@ -51,6 +51,23 @@ class QkvProjectionRmsnormRopeGateAlltoallRunner(Mc2AlltoallTestBase):
         rope = (torch.rand(ROWS, HEAD_DIM, generator=torch.Generator().manual_seed(5)) * 2 - 1).npu()
         return x, w, q_gamma, k_gamma, rope
 
+    @staticmethod
+    def _check_a5_projection(x: torch.Tensor, weight: torch.Tensor, q_gamma: torch.Tensor,
+                             k_gamma: torch.Tensor, rope: torch.Tensor, q: torch.Tensor,
+                             k: torch.Tensor, v: torch.Tensor, gate: torch.Tensor) -> None:
+        """Check against the separate A5 projection before testing the fused exchange."""
+        import custom_ops_lib
+
+        projected = torch.nn.functional.linear(x, weight[:-Q_HEADS])
+        cos, sin = (part.bfloat16().contiguous().unsqueeze(0) for part in rope.chunk(2, -1))
+        expected = custom_ops_lib.split_qkv_norm_rope(
+            projected, q_gamma, k_gamma, cos, sin, Q_HEADS, KV_HEADS, 1e-6, False, False, True, 0)
+        gate_ref = torch.sigmoid(torch.nn.functional.linear(x, weight[-Q_HEADS:]))
+        # Separate matmuls can use a different K reduction order. Allow a BF16
+        # rounding step plus a small absolute tolerance near zero.
+        for result, ref in zip((q, k, v, gate), (*expected, gate_ref)):
+            torch.testing.assert_close(result, ref.view_as(result), rtol=2**-7, atol=1e-5)
+
     def reference(self, x, w, q_gamma, k_gamma, rope):
         """The unfused projection followed by the model's reshard; the reshard is collective over all ranks."""
         q = torch.empty((ROWS, Q_HEADS, HEAD_DIM), dtype=DTYPE, device=self.device)
@@ -60,6 +77,15 @@ class QkvProjectionRmsnormRopeGateAlltoallRunner(Mc2AlltoallTestBase):
         import custom_ops_lib
         custom_ops_lib.qkv_projection_rmsnorm_rope_gate(x, w, q_gamma, k_gamma, rope, K_SHIFT, q, k, v, gate_ref)
         torch.npu.synchronize()
+        if ROWS == 2048 and "950" in torch.npu.get_device_name(self.rank):
+            self._check_a5_projection(x, w, q_gamma, k_gamma, rope, q, k, v, gate_ref)
+            # Omitting the optional gate must preserve every Q/K/V element.
+            qkv_only = tuple(torch.full_like(t, float("nan")) for t in (q, k, v))
+            custom_ops_lib.qkv_projection_rmsnorm_rope_gate(
+                x, w, q_gamma, k_gamma, rope, K_SHIFT, *qkv_only, None
+            )
+            for actual, expected in zip(qkv_only, (q, k, v)):
+                assert torch.equal(actual, expected)
         q_ref, k_ref, v_ref = self.reshard(q, k, v, Q_HEADS // KV_HEADS, KV_HEADS // self.world_size)
         return q_ref, k_ref, v_ref, gate_ref
 

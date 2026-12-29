@@ -45,6 +45,7 @@ public:
             .ExtendCfgInfo("aclnnSupport.value", "support_aclnn")
             .ExtendCfgInfo("opFile.value", "qkv_projection_rmsnorm_rope_gate_alltoall");
         this->AICore().AddConfig("ascend910_93", config);
+        this->AICore().AddConfig("ascend950", config);
         // The kernel reads the HCCL shared-memory windows of this group from GetHcclContext.
         this->MC2().HcclGroup("group");
     }

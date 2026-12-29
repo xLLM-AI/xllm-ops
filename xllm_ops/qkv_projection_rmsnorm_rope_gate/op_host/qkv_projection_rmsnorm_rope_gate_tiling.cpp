@@ -1,9 +1,11 @@
 /* Copyright 2026 The xLLM Authors. SPDX-License-Identifier: Apache-2.0 */
-#include "register/op_impl_registry.h"
-#include "tiling/platform/platform_ascendc.h"
+#include "qkv_projection_rmsnorm_rope_gate_tiling.h"
+
+#include <algorithm>
 
 #include "qkv_projection_rmsnorm_rope_gate_contract.h"
-#include "qkv_projection_rmsnorm_rope_gate_tiling.h"
+#include "register/op_impl_registry.h"
+#include "tiling/platform/platform_ascendc.h"
 
 namespace optiling {
 namespace {
@@ -30,8 +32,14 @@ ge::graphStatus Tiling(gert::TilingContext* context)
         return ge::GRAPH_FAILED;
     }
     auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
-    if (platform.GetCoreNumAic() < kBlocks || platform.GetCoreNumAiv() < 2 * kBlocks) {
-        return ge::GRAPH_FAILED;
+    const bool isA5 =
+        platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950;
+    const uint32_t blocks =
+        isA5 ? std::min<uint32_t>(platform.GetCoreNumAic(), kMaxA5Blocks)
+             : kBlocks;
+    if (blocks == 0 || platform.GetCoreNumAic() < blocks ||
+        platform.GetCoreNumAiv() < 2 * blocks) {
+      return ge::GRAPH_FAILED;
     }
 
     auto* workspace = context->GetWorkspaceSizes(1);
@@ -45,14 +53,21 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     data.set_kShift(columns == kReferenceColumns ? static_cast<int32_t>(kShift) : 0);
     data.set_qHeads(heads.qHeads);
     data.set_kvHeads(heads.kvHeads);
-    data.set_columns(columns);
+    // A missing gate output requests only full Q/K/V heads. Both Cube and
+    // Vector derive their task counts from this same projection width.
+    const bool withGate = context->GetOutputShape(3) != nullptr;
+    if (!isA5 && !withGate) {
+        return ge::GRAPH_FAILED;
+    }
+    data.set_columns(withGate ? columns : columns - heads.qHeads);
     if (data.GetDataSize() > raw->GetCapacity()) {
         return ge::GRAPH_FAILED;
     }
     data.SaveToBuffer(raw->GetData(), raw->GetCapacity());
     raw->SetDataSize(data.GetDataSize());
-    workspace[0] = platform.GetLibApiWorkSpaceSize() + kUserWorkspaceBytes;
-    context->SetBlockDim(kBlocks);
+    workspace[0] =
+        platform.GetLibApiWorkSpaceSize() + blocks * WorkspacePerBlock(isA5);
+    context->SetBlockDim(blocks);
     context->SetTilingKey(0);
     return ge::GRAPH_SUCCESS;
 }

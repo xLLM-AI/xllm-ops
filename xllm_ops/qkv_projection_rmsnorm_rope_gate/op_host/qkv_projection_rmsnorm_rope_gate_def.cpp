@@ -21,13 +21,18 @@ public:
             .Format({ge::FORMAT_ND})
             .UnknownShapeFormat({ge::FORMAT_ND})
             .AutoContiguous();
-        for (auto output : {"q", "k", "v", "gate"}) {
+        for (auto output : {"q", "k", "v"}) {
             this->Output(output)
                 .ParamType(REQUIRED)
                 .DataType({ge::DT_BF16})
                 .Format({ge::FORMAT_ND})
                 .UnknownShapeFormat({ge::FORMAT_ND});
         }
+        this->Output("gate")
+            .ParamType(OPTIONAL)
+            .DataType({ge::DT_BF16})
+            .Format({ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND});
         this->Attr("k_shift").AttrType(OPTIONAL).Int(1);
 
         OpAICoreConfig config;
@@ -35,6 +40,7 @@ public:
             .DynamicShapeSupportFlag(true)
             .ExtendCfgInfo("opFile.value", "qkv_projection_rmsnorm_rope_gate");
         this->AICore().AddConfig("ascend910_93", config);
+        this->AICore().AddConfig("ascend950", config);
     }
 };
 OP_ADD(QkvProjectionRmsnormRopeGate);
