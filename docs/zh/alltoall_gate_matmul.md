@@ -261,10 +261,10 @@ HCCL 为每个通信域的每个 rank 准备一块共享内存窗口，通信域
 
 | 环境变量 | 取值 | 作用 |
 | --- | --- | --- |
-| `XLLM_A2AMM_WINCOMM` | `1` | 启用窗口直写路径；不设置或为 `0` 时走 MC2 协议 |
+| `XLLM_A2AMM_WINCOMM` | `1` | 启用窗口直写路径；不设置或为 `0` 时走 MC2 协议。`AlltoallGateMatmulRmsnormGateAdd` 相反：默认走窗口直写路径，设为 `0` 时走 MC2 协议 |
 | `XLLM_A2AMM_AIVPLAN` | `0` | 窗口直写路径下退回 AICPU server 类型（仅用于对照） |
 | `XLLM_A2AMM_TILECNT` | 任务数 | 覆盖窗口直写路径的任务数 |
-| `XLLM_WINCOMM_DBG` | 位掩码 | bit 0 跳过发送；bit 1 跳过暂存；bit 3 在 `x1` 头部写调试标记（破坏数值）；bit 4–5 选择搬运缓冲总量 128K / 32K / 8K / 160K；bit 6 跳过全部屏障；bit 7 通信阶段整体旁路 |
+| `XLLM_WINCOMM_DBG` | 位掩码，按十进制解析（`65` = bit 0 + bit 6，写成 `0x41` 会被读成 0） | bit 0 跳过发送；bit 1 跳过暂存；bit 3 在 `x1` 头部写调试标记（破坏数值）；bit 4–5 选择搬运缓冲总量 128K / 32K / 8K / 160K；bit 6 跳过全部屏障；bit 7 通信阶段整体旁路 |
 | `HCCL_BUFFSIZE` | MiB | 窗口大小，默认 200；tiling 用它计算任务行数的上限 |
 
 ## 精度

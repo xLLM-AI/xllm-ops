@@ -42,7 +42,7 @@ struct AlltoallGateMatmulRmsnormGateAddTilingInfoA3 {
     // gate 形状为 [ceil(rankM / rankDim), rankDim * headsPerRank]（rankM 是 x1 的 M），每个系数沿 headDim 重复（repeat_interleave）。
     uint32_t headsPerRank; // 本 rank 负责的 head 数 H_local；rankK = headsPerRank * headDim
     uint32_t headDim;      // 每个 head 的维度 D
-    // xllm-ops routeB（HcclShmem 窗口直写通信，env XLLM_A2AMM_WINCOMM=1 开启）：
+    // xllm-ops routeB（HcclShmem 窗口直写通信，本算子默认开启，env XLLM_A2AMM_WINCOMM=0 关闭）：
     uint8_t useWindowComm; // 1 = kernel 侧 WindowCommunicator 直写远端窗口；0 = MC2/AICPU 协议
     uint8_t winDbgFlags;   // 调试位（XLLM_WINCOMM_DBG）：bit0 跳过发送，bit1 跳过 staging，bit3 标记/转储，
                            // bit4-5 搬运缓冲总量 128K/32K/8K/160K，bit6 跳过屏障，bit7 整体旁路

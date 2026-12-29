@@ -174,7 +174,7 @@ class Window {
   // only when that row is the marker of this call, this chunk and this kind. The marker is read
   // on its own; nothing is read from the start of the block, which lands before its end and
   // could already be the new token while the end is still the previous one.
-  // The blocks split the peers; `tokens` is 32 bytes of UB.
+  // The blocks split the peers; `tokens` is 48 markers of 32 bytes of UB.
   __aicore__ inline void WaitTokens(TokenKind kind, int32_t chunk,
                                     const AscendC::LocalTensor<int32_t>& tokens) {
     AscendC::SyncAll<true>();
@@ -186,27 +186,31 @@ class Window {
       const int32_t source = peer >= rank_ ? peer + 1 : peer;
       const uint64_t first =
           (static_cast<uint64_t>(kind) * kTokenAreaBlocks + source * kVectorBlocks) * kTokenWords;
+      // The last 32 bytes of every token block, its terminal marker: one strided copy reads the
+      // markers of all 48 blocks of the source at once.
+      const AscendC::DataCopyParams markers{
+          static_cast<uint16_t>(kVectorBlocks), 1,
+          static_cast<uint16_t>((kTokenWords - kTokenTailWords) * sizeof(int32_t) / 32), 0};
       uint32_t spins = 0;
       while (true) {
+        AscendC::DataCopy(tokens, own[first + kTokenWords - kTokenTailWords], markers);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
         bool complete = true;
         for (int32_t b = 0; b < kVectorBlocks && complete; ++b) {
-          // The last 32 bytes of the token block: its terminal marker.
-          AscendC::DataCopy(tokens, own[first + b * kTokenWords + kTokenWords - kTokenTailWords],
-                            kTokenTailWords);
-          AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
-          AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
           for (int32_t i = 0; i < static_cast<int32_t>(kTokenCodeWords); ++i) {
-            complete = complete && tokens.GetValue(i) == code;
+            complete = complete && tokens.GetValue(b * kTokenTailWords + i) == code;
           }
           for (int32_t i = 0; i < static_cast<int32_t>(kTokenTagWords); ++i) {
-            complete = complete && tokens.GetValue(kTokenCodeWords + i) == tag_;
+            complete = complete &&
+                       tokens.GetValue(b * kTokenTailWords + kTokenCodeWords + i) == tag_;
           }
           if (!complete) {
-            seen_value_ = tokens.GetValue(kTokenCodeWords);
+            seen_value_ = tokens.GetValue(b * kTokenTailWords + kTokenCodeWords);
           }
-          AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
-          AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
         }
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
         if (complete) {
           break;
         }
@@ -227,6 +231,41 @@ class Window {
       long_waits_ += spins > kLongWaitSpins ? 1 : 0;
     }
     AscendC::SyncAll<true>();
+  }
+
+  // Whether the tokens of kind `kind` of chunk `chunk` of one source are in this rank's window:
+  // the check that WaitTokens repeats, done once, without any synchronization. `peer` counts the
+  // sources without this rank; `tokens` is 48 markers of 32 bytes of UB.
+  // Without the per-chunk handshake a block goes on announcing later chunks into the same token
+  // block, so a token of a later chunk of the same kind also counts: the source is then at least
+  // as far as chunk `chunk`.
+  __aicore__ inline bool TokensIn(TokenKind kind, int32_t chunk, int32_t peer,
+                                  const AscendC::LocalTensor<int32_t>& tokens) {
+    const int32_t code = TokenCode(kind, chunk);
+    const int32_t source = peer >= rank_ ? peer + 1 : peer;
+    const uint64_t first =
+        (static_cast<uint64_t>(kind) * kTokenAreaBlocks + source * kVectorBlocks) * kTokenWords;
+    const AscendC::DataCopyParams markers{
+        static_cast<uint16_t>(kVectorBlocks), 1,
+        static_cast<uint16_t>((kTokenWords - kTokenTailWords) * sizeof(int32_t) / 32), 0};
+    AscendC::GlobalTensor<int32_t> own;
+    own.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(own_));
+    AscendC::DataCopy(tokens, own[first + kTokenWords - kTokenTailWords], markers);
+    AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
+    bool complete = true;
+    for (int32_t b = 0; b < kVectorBlocks && complete; ++b) {
+      for (int32_t i = 0; i < static_cast<int32_t>(kTokenCodeWords); ++i) {
+        const int32_t word = tokens.GetValue(b * kTokenTailWords + i);
+        complete = complete && (word & 1) == (code & 1) && word >= code;
+      }
+      for (int32_t i = 0; i < static_cast<int32_t>(kTokenTagWords); ++i) {
+        complete = complete && tokens.GetValue(b * kTokenTailWords + kTokenCodeWords + i) == tag_;
+      }
+    }
+    AscendC::SetFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+    AscendC::WaitFlag<AscendC::HardEvent::S_MTE2>(EVENT_ID6);
+    return complete;
   }
 
   // Diagnostics of this block's waits: how many were long, the largest spin count, and for a

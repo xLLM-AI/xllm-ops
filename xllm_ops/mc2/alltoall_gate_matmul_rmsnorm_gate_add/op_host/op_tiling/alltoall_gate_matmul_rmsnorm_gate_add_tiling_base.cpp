@@ -171,9 +171,10 @@ ge::graphStatus AlltoallGateMatmulRmsnormGateAddTilingBase::TileCommAndCompute()
     // 2) kernel 每个任务把所有源 rank 的一个分块放进同一个 Hccl 窗口槽（按任务复用），所以
     //    rankDim * tileM * K * elemSize 必须放得下窗口（HCCL_BUFFSIZE MiB，默认 200，留 1 MiB 给标志区），
     //    超出时继续切小。
+    // 本算子默认走窗口直写，XLLM_A2AMM_WINCOMM=0 退回 MC2/AICPU 协议（与 op_api 侧 XllmWindowCommEnabled 同一判定）
     const char* winCommEnv = getenv("XLLM_A2AMM_WINCOMM");
     const char* aivPlanEnv = getenv("XLLM_A2AMM_AIVPLAN");
-    const bool winCommOn = (winCommEnv != nullptr && winCommEnv[0] != '0' && winCommEnv[0] != '\0') &&
+    const bool winCommOn = !(winCommEnv != nullptr && winCommEnv[0] == '0') &&
                            !(aivPlanEnv != nullptr && aivPlanEnv[0] == '0');
     if (winCommOn) {
         const uint64_t totalRows = static_cast<uint64_t>(inferredInfo_.tileM) * inferredInfo_.tileCnt +
@@ -262,13 +263,15 @@ void AlltoallGateMatmulRmsnormGateAddTilingBase::ParseGradedTasks(uint64_t total
         }
     }
     if (rows.empty()) {
-        // 默认任务表：第一个任务 1280 行（大形状 1536 行，但不超过总行数的 1/4），之后按 1920 行（大形状先 2560 再
-        // 3072 行）逐个添加，直到剩余的行数不够再添一个整任务（剩余不足 256 行时不再添加，避免出现极小的末任务）
+        // 默认任务表：第一个任务 1280 行（大形状 1536 行，但不超过总行数的一半），之后按 1920 行（大形状先 2560 再
+        // 3072 行）逐个添加，直到剩余的行数不够再添一个整任务（剩余不足 256 行时不再添加，避免出现极小的末任务）。
+        // 行数少时两个任务大致对半最好：16 rank、2606 行实测（2026-12-24）[1280, 1326] 1.34 ms、[1303, 1303] 1.35 ms、
+        // [1024, 1582] 1.38 ms、[640, 1966] 1.39 ms（旧规则把首个任务限制在 1/4 以内）、单个任务 1.56 ms。
         const bool large = totalRows > 12000ULL;
         uint32_t first = large ? 1536U : 1280U;
-        const uint64_t quarter = totalRows / 4ULL;
-        if (first > quarter) {
-            first = static_cast<uint32_t>(quarter / 128ULL * 128ULL);
+        const uint64_t half = totalRows / 2ULL;
+        if (first > half) {
+            first = static_cast<uint32_t>(half / 128ULL * 128ULL);
         }
         first = first < 128U ? 128U : first;
         if (static_cast<uint64_t>(first) + 256ULL >= totalRows) {

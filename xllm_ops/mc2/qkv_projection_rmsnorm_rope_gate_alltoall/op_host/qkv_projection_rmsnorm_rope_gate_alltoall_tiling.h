@@ -23,6 +23,9 @@ BEGIN_TILING_DATA_DEF(QkvProjectionRmsnormRopeGateAlltoallTilingData)
     // the first 64 gate rows (which are then not written), bit 6 bounds the token waits, bit 8 keeps
     // phase markers of the Vector blocks in the gate head.
     TILING_DATA_FIELD_DEF(int32_t, dbgFlags);
+    // 1 when the weight arrived in the fractal NZ storage (see the operator definition), 0 when
+    // it is row-major: the Cube then takes the matching way of loading it.
+    TILING_DATA_FIELD_DEF(int32_t, weightNz);
 END_TILING_DATA_DEF;
 REGISTER_TILING_DATA_CLASS(QkvProjectionRmsnormRopeGateAlltoall, QkvProjectionRmsnormRopeGateAlltoallTilingData)
 }  // namespace optiling
