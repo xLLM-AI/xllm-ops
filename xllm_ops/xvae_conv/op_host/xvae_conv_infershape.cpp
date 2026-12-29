@@ -13,12 +13,14 @@ static graphStatus InferShape(gert::InferShapeContext* ctx) {
   if (x->GetDimNum() != 5) {
     return GRAPH_FAILED;
   }
-  const auto t = x->GetDim(0);
-  if (t != -1 && t != 26 && t != 10 && t != 3) {
+  // Dense NCDHW tiles have batch 1. Packed tiles start with T >= 3.
+  const bool dense = x->GetDim(0) == 1;
+  const auto t = x->GetDim(dense ? 2 : 0);
+  if (!dense && t != -1 && t != 26 && t != 10 && t != 3) {
     return GRAPH_FAILED;
   }
   auto shape = *x;
-  for (int i : {0, 2, 3}) {
+  for (int i : {2, 3, dense ? 4 : 0}) {
     if (shape.GetDim(i) != -1) {
       if (shape.GetDim(i) < 3) return GRAPH_FAILED;
       shape.SetDim(i, shape.GetDim(i) - 2);

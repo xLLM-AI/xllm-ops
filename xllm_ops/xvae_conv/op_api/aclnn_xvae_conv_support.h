@@ -11,7 +11,7 @@ extern "C" {
 #endif
 
 // Check the dispatch contract before packing weights or issuing an ACLNN call.
-__attribute__((visibility("default"))) bool aclnnXvaeConvNdSupports(
+__attribute__((visibility("default"))) bool aclnnXvaeConvSupportsDense(
     int64_t channels,
     int64_t depth,
     int64_t height,

@@ -1,19 +1,17 @@
 // Copyright 2026 The xLLM Authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-#include "xvae_conv_nd_tiling.h"
-
+#pragma once
 #include <algorithm>
-#include <cstring>
 
 #include "conv3d_v2_tiling_data.h"
-#include "register/op_def_registry.h"
-#include "xvae_conv_nd_shape.h"
-namespace {
+#include "xvae_conv_shape.h"
+
+namespace xvae_a5 {
 using Tile = Ops::NN::Conv3dV2::Conv3DV2TilingDataV2;
 static_assert(sizeof(Tile) == 528);
 // 950PR, valid 3x3x3, stride and dilation 1, no padding, activation NCDHW.
-Tile make_tile(unsigned c, unsigned d, unsigned h, unsigned w) {
+inline Tile make_tile(unsigned c, unsigned d, unsigned h, unsigned w) {
   Tile p{};
   const unsigned m = 256, n = 160, k = 48, a = 32;
   p.batch = p.batchDim = p.singleCoreBatch = 1;
@@ -60,40 +58,4 @@ Tile make_tile(unsigned c, unsigned d, unsigned h, unsigned w) {
   return p;
 }
 
-}  // namespace
-
-namespace optiling {
-static ge::graphStatus TilingFunc(gert::TilingContext* ctx) {
-  for (size_t i = 0; i < 3; ++i) {
-    if (!ctx->GetInputShape(i)) return ge::GRAPH_FAILED;
-  }
-  if (!ctx->GetOutputShape(0)) return ge::GRAPH_FAILED;
-  const auto& x = ctx->GetInputShape(0)->GetStorageShape();
-  const auto& y = ctx->GetOutputShape(0)->GetStorageShape();
-  if (x.GetDimNum() != 5 || x.GetDim(0) != 1) return ge::GRAPH_FAILED;
-  const int64_t c = x.GetDim(1), t = x.GetDim(2), h = x.GetDim(3),
-                w = x.GetDim(4);
-  if (!xvae_a5::supports_conv(c, t, h, w, t == xvae_a5::kHeadDepth) ||
-      ctx->GetInputShape(1)->GetStorageShape() !=
-          gert::Shape({3, c / 16, 3, 3, c / 16, 16, 16}) ||
-      ctx->GetInputShape(2)->GetStorageShape() != gert::Shape({c}) ||
-      y != gert::Shape({1, c, t - 2, h - 2, w - 2}))
-    return ge::GRAPH_FAILED;
-  XvaeConvNdTilingData data;
-  const auto tile = make_tile(c, t, h, w);
-  uint32_t raw[132];
-  std::memcpy(raw, &tile, sizeof(tile));
-  data.set_descriptor(raw);
-  ctx->SetBlockDim(tile.doDim * tile.nDim * tile.hoDim);
-  ctx->SetTilingKey(0);
-  auto* buffer = ctx->GetRawTilingData();
-  auto* workspace = ctx->GetWorkspaceSizes(1);
-  if (!buffer || buffer->GetCapacity() < data.GetDataSize() || !workspace)
-    return ge::GRAPH_FAILED;
-  data.SaveToBuffer(buffer->GetData(), buffer->GetCapacity());
-  buffer->SetDataSize(data.GetDataSize());
-  workspace[0] = 0;
-  return ge::GRAPH_SUCCESS;
-}
-IMPL_OP_OPTILING(XvaeConvNd).Tiling(TilingFunc);
-}  // namespace optiling
+}  // namespace xvae_a5

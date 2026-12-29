@@ -1,6 +1,9 @@
 // Copyright 2026 The xLLM Authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+#include "xvae_conv_arch35.h"
+#else
 #include "adv_api/kernel_tiling.h"
 #include "kernel_operator.h"
 using Tile = AscendC::tiling::TConv3DApiTiling;
@@ -34,6 +37,7 @@ struct ConvTiling {
   Tile tile;
   uint64_t stripes;
 };
+#endif
 extern "C" __global__ __aicore__ void xvae_conv(GM_ADDR input,
                                                 GM_ADDR weight,
                                                 GM_ADDR bias,
@@ -41,6 +45,11 @@ extern "C" __global__ __aicore__ void xvae_conv(GM_ADDR input,
                                                 GM_ADDR workspace,
                                                 GM_ADDR tiling) {
   KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+  if (TILING_KEY_IS(3510)) {
+    ConvArch35(input, weight, bias, output, tiling);
+  }
+#else
   GET_TILING_DATA_WITH_STRUCT(ConvTiling, data, tiling);
 
 #if defined(__NPU_ARCH__) && __NPU_ARCH__ == 2201
@@ -77,5 +86,6 @@ extern "C" __global__ __aicore__ void xvae_conv(GM_ADDR input,
     op.IterateAll(y);
     op.End();
   }
+#endif
 #endif
 }

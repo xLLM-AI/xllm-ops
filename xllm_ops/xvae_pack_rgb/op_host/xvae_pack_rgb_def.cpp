@@ -23,6 +23,7 @@ class XvaePackRgb : public OpDef {
         .Format({ge::FORMAT_ND})
         .UnknownShapeFormat({ge::FORMAT_ND});
     this->AICore().AddConfig("ascend910_93");
+    this->AICore().AddConfig("ascend950");
   }
 };
 

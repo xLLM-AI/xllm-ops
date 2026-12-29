@@ -1,25 +1,21 @@
 // Copyright 2026 The xLLM Authors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#pragma once
 #include "conv3d_v2_tiling_data.h"
 #include "kernel_operator.h"
 using Tile = Ops::NN::Conv3dV2::Conv3DV2TilingDataV2;
 static_assert(sizeof(Tile) == 528);
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
 #include "arch35/conv3d_v2.h"
 using X = ConvType<TPosition::GM, ConvFormat::NCDHW, bfloat16_t>;
 using W = ConvType<TPosition::GM, ConvFormat::FRACTAL_Z_3D, bfloat16_t>;
 using B = ConvType<TPosition::GM, ConvFormat::ND, bfloat16_t>;
 using Scale = ConvType<TPosition::GM, ConvFormat::ND, uint64_t>;
-#endif
-extern "C" __global__ __aicore__ void xvae_conv_nd(GM_ADDR x,
-                                                   GM_ADDR w,
-                                                   GM_ADDR b,
-                                                   GM_ADDR y,
-                                                   GM_ADDR workspace,
-                                                   GM_ADDR tiling) {
-  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIC_ONLY);
-#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+__aicore__ inline void ConvArch35(GM_ADDR x,
+                                  GM_ADDR w,
+                                  GM_ADDR b,
+                                  GM_ADDR y,
+                                  GM_ADDR tiling) {
   if ASCEND_IS_AIC {
     GET_TILING_DATA_WITH_STRUCT(Tile, p, tiling);
     const unsigned id = GetBlockIdx();
@@ -47,5 +43,4 @@ extern "C" __global__ __aicore__ void xvae_conv_nd(GM_ADDR x,
     op.IterateAll(out);
     op.End();
   }
-#endif
 }

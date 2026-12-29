@@ -30,13 +30,13 @@ def sample():
     (320, 10, 140, 124), (320, 3, 138, 122),
     (160, 10, 274, 242), (160, 3, 276, 244),
 ])
-def test_conv_nd(sample, c, t, h, w):
+def test_conv(sample, c, t, h, w):
     x = sample(1, c, t, h, w)
     weight = sample(c, c, 3, 3, 3) / (27 * c) ** 0.5
     bias = sample(c) * 0.01
     packed = weight.view(c // 16, 16, c // 16, 16, 3, 3, 3).permute(4, 2, 5, 6, 0, 1, 3).contiguous()
     y = x.new_empty((1, c, t - 2, h - 2, w - 2))
-    ops.xvae_conv_nd(x, packed, bias, y)
+    ops.xvae_conv(x, packed, bias, y)
     torch.testing.assert_close(y, F.conv3d(x, weight, bias), atol=0.015625, rtol=0.015625)
 
 
@@ -59,12 +59,13 @@ def test_norm_and_history(sample, c, t, h, w, halo):
     assert torch.equal(joined, torch.cat((past, current), 2))
 
 
-def test_pack_rgb_nd(sample):
-    t, h, w = 16, 272, 240
+@pytest.mark.parametrize("t", [1, 16, 48])
+def test_pack_rgb(sample, t):
+    h, w = 272, 240
     x = sample(1, 12, t, h, w)
     offset = torch.arange(12 * w, dtype=torch.int32).view(2, 2, 3, w)
     indices = (offset.permute(0, 3, 1, 2).contiguous() * 2).npu()
     y = x.new_empty((t, 2 * h, 2 * w, 3), dtype=torch.uint8)
-    ops.xvae_pack_rgb_nd(x, indices, y)
+    ops.xvae_pack_rgb(x, indices, y)
     pixels = ((x.float() / 2 + 0.5).clamp(0, 1) * 255).byte()
     assert torch.equal(y, pixels.view(2, 2, 3, t, h, w).permute(3, 4, 0, 5, 1, 2).reshape_as(y))

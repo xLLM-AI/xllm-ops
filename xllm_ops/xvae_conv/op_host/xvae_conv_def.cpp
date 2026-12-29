@@ -28,6 +28,13 @@ class XvaeConv : public OpDef {
         .Format({ge::FORMAT_ND})
         .UnknownShapeFormat({ge::FORMAT_ND});
     this->AICore().AddConfig("ascend910_93");
+    OpAICoreConfig config;
+    config.Input("bias")
+        .ParamType(REQUIRED)
+        .DataType({ge::DT_BF16})
+        .Format({ge::FORMAT_ND})
+        .UnknownShapeFormat({ge::FORMAT_ND});
+    this->AICore().AddConfig("ascend950", config);
   }
 };
 

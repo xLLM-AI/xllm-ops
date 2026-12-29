@@ -13,8 +13,12 @@ static graphStatus InferShape(gert::InferShapeContext* ctx) {
   if (x->GetDimNum() != 5) {
     return GRAPH_FAILED;
   }
-  *ctx->GetOutputShape(0) =
-      gert::Shape({x->GetDim(0), 2 * x->GetDim(2), 2 * x->GetDim(3), 3});
+  // Twelve dense planes on 950, one C0 block on 910_93.
+  const bool dense = x->GetDim(1) == 12;
+  const auto t = x->GetDim(dense ? 2 : 0);
+  const auto h = x->GetDim(dense ? 3 : 2);
+  const auto w = x->GetDim(dense ? 4 : 3);
+  *ctx->GetOutputShape(0) = gert::Shape({t, 2 * h, 2 * w, 3});
   return GRAPH_SUCCESS;
 }
 

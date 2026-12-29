@@ -14,6 +14,20 @@ add_ops_compile_options(
 )
 
 if (NOT BUILD_OPS_RTY_KERNEL)
-    add_modules_sources(OPTYPE xvae_conv ACLNNTYPE aclnn)
+    if ("ascend950" IN_LIST ASCEND_COMPUTE_UNIT)
+        set(CONV3D_DIR "${ASCEND_CANN_PACKAGE_PATH}/opp/built-in/op_impl/ai_core/tbe/impl/ops_nn/ascendc/conv3d_v2")
+        add_ops_compile_options(OP_NAME XvaeConv COMPUTE_UNIT ascend950 OPTIONS -I${CONV3D_DIR})
+        # arch35 uses a larger descriptor than the default packed kernel.
+        if (ADD_OPS_COMPILE_OPTION_V2)
+            add_ops_compile_options(OP_NAME XvaeConv COMPUTE_UNIT ascend950 OPTIONS --tiling_key=3510)
+        else()
+            add_ops_tiling_keys(OP_NAME XvaeConv COMPUTE_UNIT ascend950 TILING_KEYS 3510)
+        endif()
+        add_modules_sources(OPTYPE xvae_conv ACLNNTYPE aclnn
+            OP_API_INDEPENDENT ON OP_API_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../op_api")
+        target_include_directories(ophost_xllm_tiling_obj PRIVATE "${CONV3D_DIR}")
+    else()
+        add_modules_sources(OPTYPE xvae_conv ACLNNTYPE aclnn)
+    endif()
     target_include_directories(ophost_xllm_tiling_obj PRIVATE "${XVAE_ASC_INCLUDE}")
 endif()
