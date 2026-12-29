@@ -418,6 +418,12 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "fused_matmul_add_rms_norm_bias"
         "segment_aware_ragged_attention"
     )
+    # The arch35 Conv3DV2 descriptor is specific to the 9.1 toolkit.
+    if [[ "$(get_cann_toolkit_version)" =~ ^9\.1([.-]|$) ]]; then
+        CUSTOM_OPS_ARRAY+=(
+            "xvae_conv_nd" "xvae_join_history" "xvae_pack_rgb_nd" "xvae_rms_norm_silu"
+        )
+    fi
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend950"
 else

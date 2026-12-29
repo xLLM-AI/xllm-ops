@@ -47,6 +47,29 @@ aclTensor* ConvertType(const Tile& view) {
 }  // namespace
 
 void register_xvae_ops(pybind11::module_& m) {
+  m.def("xvae_conv_nd",
+        [](const Tensor& x,
+           const Tensor& weight,
+           const Tensor& bias,
+           const Tensor& y) {
+          EXEC_NPU_CMD(aclnnXvaeConvNd, x, weight, bias, y);
+        });
+  m.def("xvae_join_history",
+        [](const Tensor& x,
+           const Tensor& top,
+           const Tensor& bottom,
+           const Tensor& past,
+           const Tensor& y) {
+          EXEC_NPU_CMD(aclnnXvaeJoinHistory, x, top, bottom, past, y);
+        });
+  m.def("xvae_pack_rgb_nd",
+        [](const Tensor& x, const Tensor& indices, const Tensor& y) {
+          EXEC_NPU_CMD(aclnnXvaePackRgbNd, x, indices, y);
+        });
+  m.def("xvae_rms_norm_silu",
+        [](const Tensor& x, const Tensor& gamma, const Tensor& y) {
+          EXEC_NPU_CMD(aclnnXvaeRmsNormSilu, x, gamma, y);
+        });
   m.def("xvae_conv",
         [](const Tensor& x,
            const Tensor& weight,
