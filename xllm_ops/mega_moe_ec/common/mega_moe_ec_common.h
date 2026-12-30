@@ -6,7 +6,15 @@
 #endif
 #include <cstdint>
 
-#include "mega_moe_ec_profile.h"
+#ifndef CATLASS_ARCH
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+#define CATLASS_ARCH 3510
+#else
+#define CATLASS_ARCH 2201
+#endif
+#endif
+
+#include "mega_moe_ec_dims.h"
 // clang-format off
 // The CANN-generated OPP wrapper calls matmul::clearWorkspace on A3.
 #include "lib/matmul_intf.h"
@@ -32,8 +40,8 @@ CATLASS_HOST_DEVICE layout::zN weightLayout(uint32_t k, uint32_t n) {
   return layout::zN::MakeLayout<bfloat16_t>(k, n);
 }
 
-constexpr uint32_t modelDim = mega_moe_ec::kHidden;
+constexpr uint32_t modelDim = ec_dims::kHidden;
 constexpr uint64_t w2Bytes =
-    uint64_t(mega_moe_ec::kIntermediate) * mega_moe_ec::kRowBytes;
+    uint64_t(ec_dims::kIntermediate) * ec_dims::kRowBytes;
 
 }  // namespace

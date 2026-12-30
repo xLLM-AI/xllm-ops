@@ -4,7 +4,13 @@
 namespace {
 // Independent D and A cursors. The four transfer slots use MTE3<->MTE2
 // only. The two activation slots use V<->MTE2 and V<->MTE3 only.
-constexpr uint32_t kDispatchLanes = 36;
+CATLASS_DEVICE uint32_t dispatchLanes(const EcArgs& p) {
+#if CATLASS_ARCH == 3510
+  return p.workers * 3 / 4;
+#else
+  return 36;
+#endif
+}
 CATLASS_DEVICE void overlapDispatchActivate(const EcArgs& p,
                                             const ExpertStripe& dispatch,
                                             GM_ADDR packed, GM_ADDR input,
@@ -23,7 +29,7 @@ CATLASS_DEVICE void overlapDispatchActivate(const EcArgs& p,
   for (uint32_t i = 0; i < depth; ++i) SetFlag<HardEvent::MTE3_MTE2>(i);
   // Keep one MTE read outstanding during overlap.
   constexpr uint32_t slot = 0;
-  constexpr uint32_t tileWidth = ::mega_moe_ec::kIntermediate,
+  constexpr uint32_t tileWidth = ec_dims::kIntermediate,
                      bytes = tileWidth * 2;
   GlobalTensor<bfloat16_t> src, dst;
   src.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(input));
@@ -31,9 +37,11 @@ CATLASS_DEVICE void overlapDispatchActivate(const EcArgs& p,
   LocalTensor<bfloat16_t> inputs(TPosition::VECIN, base, 4 * tileWidth);
   LocalTensor<bfloat16_t> outputs(TPosition::VECOUT, base + 4 * bytes,
                                   2 * tileWidth);
+#if CATLASS_ARCH != 3510
   LocalTensor<float> gate(TPosition::VECCALC, base + 6 * bytes, tileWidth);
   LocalTensor<float> up(TPosition::VECCALC, base + 8 * bytes, tileWidth);
   LocalTensor<float> denom(TPosition::VECCALC, base + 10 * bytes, tileWidth);
+#endif
 
   for (uint32_t j = 0; j < 2; ++j) {
     SetFlag<HardEvent::V_MTE2>(j);
@@ -41,7 +49,8 @@ CATLASS_DEVICE void overlapDispatchActivate(const EcArgs& p,
   }
   uint32_t j = 0;
   uint32_t d = GetBlockIdx(), i = GetBlockIdx();
-  if (d >= kDispatchLanes) d = dispatch.count;
+  const uint32_t lanes = dispatchLanes(p);
+  if (d >= lanes) d = dispatch.count;
   while (d < dispatch.count || i < rows) {
     if (d < dispatch.count) {
       const uint32_t token = ids.GetValue(dispatch.offset + d);
@@ -52,7 +61,7 @@ CATLASS_DEVICE void overlapDispatchActivate(const EcArgs& p,
                  modelDim, buf, slot, worldPeer);
         SetFlag<HardEvent::MTE3_MTE2>(slot);
       }
-      d += kDispatchLanes;
+      d += lanes;
     }
     if (i >= rows) continue;
     auto a = inputs[j * 2 * tileWidth];
@@ -64,6 +73,11 @@ CATLASS_DEVICE void overlapDispatchActivate(const EcArgs& p,
     DataCopy(b, src[offset + tileWidth], tileWidth);
     SetFlag<HardEvent::MTE2_V>(j);
     WaitFlag<HardEvent::MTE2_V>(j);
+#if CATLASS_ARCH == 3510
+    WaitFlag<HardEvent::MTE3_V>(j);
+    ec950::swigluRow<tileWidth>(a, b, out);
+    SetFlag<HardEvent::V_MTE2>(j);
+#else
     Cast(gate, a, RoundMode::CAST_NONE, tileWidth);
     Cast(up, b, RoundMode::CAST_NONE, tileWidth);
     SetFlag<HardEvent::V_MTE2>(j);
@@ -80,6 +94,7 @@ CATLASS_DEVICE void overlapDispatchActivate(const EcArgs& p,
     PipeBarrier<PIPE_V>();
     WaitFlag<HardEvent::MTE3_V>(j);
     Cast(out, gate, RoundMode::CAST_RINT, tileWidth);
+#endif
     SetFlag<HardEvent::V_MTE3>(j);
     WaitFlag<HardEvent::V_MTE3>(j);
     DataCopy(dst[uint64_t(i) * tileWidth], out, tileWidth);

@@ -1,11 +1,16 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
 // One team owns all experts. The first four outputs are symmetric window views.
+#include "mega_moe_ec_common.h"
+#if CATLASS_ARCH == 3510
+#include "arch35/gemm.h"
+#else
 #include "mega_moe_ec_project.h"
+#endif
 #include "mega_moe_ec_columns.h"
 #include "expert_io.h"
 #include "expert_schedule.h"
 
-extern "C" __global__ __aicore__ void mega_moe_ec_overlap(
+extern "C" __global__ __aicore__ void mega_moe_ec(
     GM_ADDR x, GM_ADDR router, GM_ADDR offsets, GM_ADDR columns, GM_ADDR w1,
     GM_ADDR w2, GM_ADDR sw1, GM_ADDR sw2, GM_ADDR gate, GM_ADDR peerTable,
     GM_ADDR scores, GM_ADDR published, GM_ADDR positions, GM_ADDR window,
@@ -51,7 +56,9 @@ extern "C" __global__ __aicore__ void mega_moe_ec_overlap(
   p.shared = base + t.shared;
   p.logits = base + t.logits;
   p.scale = t.scale;
+#if CATLASS_ARCH != 3510
   AscendC::SetSyncBaseAddr(t.sync);
+#endif
   ProjectRouterAndPublishTokens(p.x, p.router, p.scores, p.published,
                                 p.workers, p.rows);
   AscendC::SyncAll<false>();

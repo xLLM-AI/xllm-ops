@@ -2,7 +2,7 @@
 // Infer logical outputs from the SP shard and expert weight shards.
 #include "register/op_def_registry.h"
 #include "register/op_impl_registry.h"
-#include "../../common/mega_moe_ec_window.h"
+#include "../common/mega_moe_ec_window.h"
 namespace ge {
 namespace {
 using namespace ::mega_moe_ec;
@@ -46,7 +46,7 @@ graphStatus InferDataType(gert::InferDataTypeContext* c) {
   return GRAPH_SUCCESS;
 }
 }  // namespace
-IMPL_OP_INFERSHAPE(MegaMoeEcOverlap)
+IMPL_OP_INFERSHAPE(MegaMoeEc)
     .InferShape(InferShape)
     .InferDataType(InferDataType);
 }  // namespace ge

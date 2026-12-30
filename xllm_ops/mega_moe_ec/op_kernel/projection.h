@@ -5,11 +5,14 @@
 
 // clang-format off
 #include "mega_moe_ec_common.h"
+#if CATLASS_ARCH == 3510
+#include "arch35/reg_flow.h"
+#endif
 // clang-format on
 
 namespace {
 constexpr uint32_t kExpertRowBytes = modelDim * sizeof(bfloat16_t);
-constexpr uint32_t kRoutedFc1Width = 2 * ::mega_moe_ec::kIntermediate;
+constexpr uint32_t kRoutedFc1Width = 2 * ec_dims::kIntermediate;
 
 // Shared and routed FFNs use different tile widths with the same event order.
 template <uint32_t tileWidth>
@@ -25,9 +28,11 @@ CATLASS_DEVICE void swigluTiles(GM_ADDR input,
   dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(output));
   LocalTensor<bfloat16_t> inputs(TPosition::VECIN, 0, 4 * tileWidth);
   LocalTensor<bfloat16_t> outputs(TPosition::VECOUT, 4 * bytes, 2 * tileWidth);
+#if CATLASS_ARCH != 3510
   LocalTensor<float> gate(TPosition::VECCALC, 6 * bytes, tileWidth);
   LocalTensor<float> up(TPosition::VECCALC, 8 * bytes, tileWidth);
   LocalTensor<float> denom(TPosition::VECCALC, 10 * bytes, tileWidth);
+#endif
   const uint32_t cols = width / tileWidth;
   for (uint32_t j = 0; j < 2; ++j) {
     SetFlag<HardEvent::V_MTE2>(j);
@@ -45,6 +50,11 @@ CATLASS_DEVICE void swigluTiles(GM_ADDR input,
     DataCopy(b, src[offset + width], tileWidth);
     SetFlag<HardEvent::MTE2_V>(j);
     WaitFlag<HardEvent::MTE2_V>(j);
+#if CATLASS_ARCH == 3510
+    WaitFlag<HardEvent::MTE3_V>(j);
+    ec950::swigluRow<tileWidth>(a, b, out);
+    SetFlag<HardEvent::V_MTE2>(j);
+#else
     Cast(gate, a, RoundMode::CAST_NONE, tileWidth);
     Cast(up, b, RoundMode::CAST_NONE, tileWidth);
     SetFlag<HardEvent::V_MTE2>(j);
@@ -61,6 +71,7 @@ CATLASS_DEVICE void swigluTiles(GM_ADDR input,
     PipeBarrier<PIPE_V>();
     WaitFlag<HardEvent::MTE3_V>(j);
     Cast(out, gate, RoundMode::CAST_RINT, tileWidth);
+#endif
     SetFlag<HardEvent::V_MTE3>(j);
     WaitFlag<HardEvent::V_MTE3>(j);
     DataCopy(dst[uint64_t(i) * tileWidth], out, tileWidth);
@@ -75,12 +86,12 @@ CATLASS_DEVICE void swigluTiles(GM_ADDR input,
   PipeBarrier<PIPE_ALL>();
 }
 
-using TileResource = Arch::Resource<Arch::AtlasA2>;
-
 struct ExpertStripe {
   uint32_t expert, offset, count;
 };
 
+#if CATLASS_ARCH != 3510
+using TileResource = Arch::Resource<Arch::AtlasA2>;
 // Keep the original non-shuffled accumulation order for the shared gate.
 CATLASS_DEVICE void projectGate(TileResource& res,
                                 GM_ADDR x,
@@ -98,7 +109,7 @@ CATLASS_DEVICE void projectGate(TileResource& res,
   a.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(x));
   b.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(w));
   c.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(y));
-  constexpr uint32_t columns = ::mega_moe_ec::kGateWidth;
+  constexpr uint32_t columns = ec_dims::kGateWidth;
   auto la = layout::RowMajor(localRows, modelDim);
   auto lb = weightLayout(modelDim, columns);
   auto lc = layout::RowMajor(localRows, columns);
@@ -115,5 +126,6 @@ CATLASS_DEVICE void projectGate(TileResource& res,
   }
   AscendC::PipeBarrier<PIPE_ALL>();
 }
+#endif
 
 }

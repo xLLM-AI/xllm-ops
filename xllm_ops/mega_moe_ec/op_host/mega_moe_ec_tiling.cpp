@@ -1,7 +1,8 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
 // Validate the request before entering any collective and size local scratch.
-#include "mega_moe_ec_overlap_tiling.h"
-#include "../../common/mega_moe_ec_world_tiling.h"
+#include "mega_moe_ec_tiling.h"
+#include "platform/soc_spec.h"
+#include "../common/mega_moe_ec_world_tiling.h"
 namespace optiling {
 namespace {
 using namespace ec_world;
@@ -12,7 +13,7 @@ ge::graphStatus TilingFunc(gert::TilingContext* c) {
   const auto* nz = attrs->GetAttrPointer<int64_t>(1);
   const auto* rank = attrs->GetAttrPointer<int64_t>(2);
   const auto* scale = attrs->GetAttrPointer<float>(3);
-  if (!sync || *sync <= 0 || !nz || *nz != 1 || !rank || !scale)
+  if (!sync || !nz || *nz != 1 || !rank || !scale)
     return ge::GRAPH_FAILED;
   const int64_t rows = Dim(c, 0, 0);
   if (rows <= 0 || rows > kMaxRows) return ge::GRAPH_FAILED;
@@ -78,8 +79,14 @@ ge::graphStatus TilingFunc(gert::TilingContext* c) {
                {rows, kHidden}))
     return ge::GRAPH_FAILED;
   platform_ascendc::PlatformAscendC platform(c->GetPlatformInfo());
-  if (platform.GetCoreNumAic() != 24) return ge::GRAPH_FAILED;
-  MegaMoeEcOverlapTilingData data;
+  const bool is950 =
+      platform.GetCurNpuArch() == NpuArch::DAV_3510;
+  if (is950) {
+    if (ep != 8 || platform.GetCoreNumAic() < 4) return ge::GRAPH_FAILED;
+  } else if (*sync <= 0 || ep == 8 || platform.GetCoreNumAic() != 24) {
+    return ge::GRAPH_FAILED;
+  }
+  MegaMoeEcTilingData data;
   uint64_t bytes = 0;
   data.set_sync(*sync);
   data.set_rows(rows);
@@ -111,5 +118,5 @@ ge::graphStatus TilingFunc(gert::TilingContext* c) {
   return Finish(c, data, bytes, *nz);
 }
 }  // namespace
-IMPL_OP_OPTILING(MegaMoeEcOverlap).Tiling(TilingFunc);
+IMPL_OP_OPTILING(MegaMoeEc).Tiling(TilingFunc);
 }  // namespace optiling

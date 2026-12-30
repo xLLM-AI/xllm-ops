@@ -3,9 +3,15 @@
 #include "sort_scores.h"
 #include "merge_scores.h"
 #include "select_tokens.h"
+#if CATLASS_ARCH != 3510
 #include "expert_pipeline.h"
+#endif
 #include "expert_tiles.h"
 #include "symmetric_views.h"
+#if CATLASS_ARCH == 3510
+#include "arch35/stripe_plan.h"
+#include "arch35/ffn_cv.h"
+#endif
 
 namespace {
 // Expert choice fills exactly capacity slots per expert. EP48 splits the
@@ -22,8 +28,11 @@ struct ExpertStripePlan {
     } else {
       if (p.tile < p.capacity && p.capacity <= 8448) head = 3840;
       perExpert = 1 + (p.capacity - head + p.tile - 1) / p.tile;
+#if CATLASS_ARCH == 3510
+      head = ec950::alignedStripeHead(p, head, perExpert);
+#endif
     }
-    tasks = perExpert * (::mega_moe_ec::kExperts / p.ep);
+    tasks = perExpert * (ec_dims::kExperts / p.ep);
   }
 
   CATLASS_DEVICE ExpertStripe at(const EcArgs& p, uint32_t i) const {
@@ -45,13 +54,30 @@ CATLASS_DEVICE void runExpertPipeline(const EcArgs& p,
                                       const ExpertStripePlan& plan,
                                       TileResource* res) {
   using namespace AscendC;
-  constexpr uint32_t mid = ::mega_moe_ec::kIntermediate;
+  constexpr uint32_t mid = ec_dims::kIntermediate;
   const uint64_t packed = uint64_t(p.tile) * kExpertRowBytes;
   const uint64_t act = uint64_t(p.tile) * mid * sizeof(bfloat16_t);
   ExpertStripe prev{}, down{}, current = plan.at(p, 0);
+#if CATLASS_ARCH == 3510
+  const ExpertStripe last = plan.at(p, plan.tasks - 1);
+  const uint32_t tail = ec950::ffncv::reserveRows(p, last.count);
+  const uint32_t cut = last.count - tail;
+  const uint32_t slot = (plan.tasks - 1) & 1;
+  GM_ADDR tailAct = p.act + slot * act + uint64_t(cut) * mid * sizeof(bfloat16_t);
+#endif
   for (uint32_t b = 0; b < plan.tasks + 2; ++b) {
     const uint32_t now = b & 1, other = now ^ 1;
     const ExpertStripe next = plan.at(p, b + 1);
+#if CATLASS_ARCH == 3510
+    // Full dispatch, with the last M tile removed from the three GM stages.
+    if (b + 1 == plan.tasks) current.count = cut;
+    if constexpr (g_coreType == AscendC::AIC) {
+      // Consume the resident activation before ordinary FC2 can reuse L1.
+      if (tail && b == plan.tasks + 1)
+        ec950::ffncv::projectDown(tailAct, p.w2 + uint64_t(last.expert) * w2Bytes,
+            p.window + uint64_t(last.offset + cut) * kExpertRowBytes, tail);
+    }
+#endif
     if constexpr (g_coreType == AscendC::AIC) {
       if (down.count)
         overlapProjectSlice<false>(*res, p.act + now * act,
@@ -67,7 +93,11 @@ CATLASS_DEVICE void runExpertPipeline(const EcArgs& p,
             p.capacity, p.tile, kRoutedFc1Width, modelDim, p.ep == 48);
     } else {
       // Finish shared activation before dispatch reuses its UB and events.
+#if CATLASS_ARCH == 3510
+      const uint32_t sharedLanes = p.workers / 2;
+#else
       constexpr uint32_t sharedLanes = 24;
+#endif
       if (b == 0 && GetBlockIdx() < sharedLanes)
         swigluTiles<2048>(p.sharedUp, p.sharedAct, p.rows, p.width, sharedLanes);
       if (b == plan.tasks + 1) {
@@ -78,13 +108,24 @@ CATLASS_DEVICE void runExpertPipeline(const EcArgs& p,
                                 p.up + other * act * 2, p.act + other * act,
                                 prev.count);
       else if (next.count) {
-        if (GetBlockIdx() < kDispatchLanes) {
-          ec3Dispatch(p, next, p.packed + other * packed, kDispatchLanes);
+        const uint32_t lanes = dispatchLanes(p);
+        if (GetBlockIdx() < lanes) {
+          ec3Dispatch(p, next, p.packed + other * packed, lanes);
         }
       } else if (prev.count)
         swigluTiles<mid>(p.up + other * act * 2, p.act + other * act,
                          prev.count, mid, p.workers);
     }
+#if CATLASS_ARCH == 3510
+    if (tail && b == plan.tasks) {
+      if constexpr (g_coreType == AscendC::AIC) {
+        ec950::ffncv::projectUp(p.packed + slot * packed + uint64_t(cut) * kExpertRowBytes,
+                                p.w1 + uint64_t(last.expert) * w2Bytes * 2, tail);
+      } else {
+        ec950::ffncv::activate(tailAct, tail, p.workers / 2);
+      }
+    }
+#endif
     SyncAll<false>();
     down = prev;
     prev = current;
@@ -98,7 +139,7 @@ CATLASS_DEVICE void routeAndComputeExperts(const EcArgs& p) {
   if constexpr (g_coreType == AscendC::AIV) {
     overlapPack(p);
     SyncAll<true>();
-    const uint32_t local = ::mega_moe_ec::kExperts / p.ep;
+    const uint32_t local = ec_dims::kExperts / p.ep;
     const uint32_t tile = overlapSortWidth(p);
     const uint32_t padded =
         (p.ep * ec3Pitch(p.rows) + tile - 1) / tile * tile;

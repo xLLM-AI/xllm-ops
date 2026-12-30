@@ -17,7 +17,7 @@ CATLASS_DEVICE uint32_t ec3Pitch(uint32_t rows) {
 // The ND scores remain live for normalization. Sort reads the packed suffix.
 CATLASS_DEVICE GM_ADDR ec3Columns(const EcArgs& p) {
   return p.scores +
-         uint64_t(p.rows) * ::mega_moe_ec::kExperts * sizeof(bfloat16_t);
+         uint64_t(p.rows) * ec_dims::kExperts * sizeof(bfloat16_t);
 }
 
 }  // namespace

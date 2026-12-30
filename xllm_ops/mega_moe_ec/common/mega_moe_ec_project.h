@@ -12,9 +12,9 @@ namespace {
 constexpr uint32_t kRouterTileRows = 128;
 constexpr uint32_t kRouterTileK = 256;
 constexpr uint32_t kRouterChunkK = 2 * kRouterTileK;
-constexpr uint32_t kRouterChunks = ::mega_moe_ec::kHidden / kRouterChunkK;
+constexpr uint32_t kRouterChunks = ec_dims::kHidden / kRouterChunkK;
 constexpr uint32_t kRotatedStripes = 2 * (kRouterChunks - 1);
-static_assert(::mega_moe_ec::kHidden % kRouterChunkK == 0 && kRouterChunks > 0);
+static_assert(ec_dims::kHidden % kRouterChunkK == 0 && kRouterChunks > 0);
 
 using RouterBase =
     Gemm::Tile::TileCopy<Arch::AtlasA2, Row, Weight, Row, void>;
@@ -47,7 +47,7 @@ struct LoadTileRouterChunk {
 struct TileRouterCopies : RouterBase {
   using CopyGmToL1A = LoadTileRouterChunk<typename RouterBase::CopyGmToL1A>;
   using CopyGmToL1B = LoadTileRouterChunk<typename RouterBase::CopyGmToL1B,
-                                          ::mega_moe_ec::kBlock>;
+                                          ec_dims::kBlock>;
 };
 
 using TileRouterBlock =
@@ -72,7 +72,7 @@ struct TileRouter : TileRouterBlock {
 CATLASS_DEVICE void publishTokens(GM_ADDR x, GM_ADDR published, uint32_t rows,
                                   uint32_t workers) {
   using namespace AscendC;
-  constexpr uint32_t width = ::mega_moe_ec::kHidden, depth = 4;
+  constexpr uint32_t width = ec_dims::kHidden, depth = 4;
   GlobalTensor<bfloat16_t> src, dst;
   src.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(x));
   dst.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(published));
@@ -98,8 +98,8 @@ CATLASS_DEVICE void ProjectRouterAndPublishTokens(GM_ADDR x,
                                                   uint32_t workers,
                                                   uint32_t rows) {
   using namespace AscendC;
-  constexpr uint32_t k = ::mega_moe_ec::kHidden, n = ::mega_moe_ec::kExperts;
-  if (rows == 0 || rows > ::mega_moe_ec::kMaxRows || workers == 0) return;
+  constexpr uint32_t k = ec_dims::kHidden, n = ec_dims::kExperts;
+  if (rows == 0 || rows > ec_dims::kMaxRows || workers == 0) return;
   if constexpr (g_coreType == AscendC::AIC) {
     GlobalTensor<bfloat16_t> a, b, c;
     a.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(x));

@@ -2,23 +2,10 @@
 // 供框架与算子按同一规则校验请求、选择专家分块并计算 HCCL 窗口偏移。
 #pragma once
 
-#include <cstdint>
+#include "mega_moe_ec_dims.h"
 
 namespace mega_moe_ec {
-
-// Model dimensions define the compiled GEMMs. Token counts, expert ownership
-// and scratch offsets are derived from the live request.
-constexpr uint32_t kExperts = 48;
-constexpr uint32_t kHidden = 6144;
-constexpr uint32_t kIntermediate = 4096;
-constexpr uint32_t kBlock = 16;
-constexpr uint32_t kGateWidth = kBlock;
-constexpr uint32_t kSlotAlignment = 32 / sizeof(float);
-constexpr uint32_t kMaxRows =
-    (UINT32_MAX / kHidden / kSlotAlignment) * kSlotAlignment;
-constexpr uint32_t kNarrowSharedWidth = 8192;
-constexpr uint32_t kMaxSharedWidth = 16384;
-constexpr uint64_t kRowBytes = uint64_t(kHidden) * 2;
+using namespace ::ec_dims;
 
 struct Request {
   uint32_t epSize, experts, hidden, intermediate, width;
@@ -26,7 +13,8 @@ struct Request {
   float routedScale;
 };
 constexpr bool SupportsEp(uint32_t epSize) {
-  return epSize == 16 || epSize == 48;
+  // The host tiler checks this against the actual architecture.
+  return epSize == 8 || epSize == 16 || epSize == 48;
 }
 
 constexpr bool SupportsWidth(uint32_t width) {

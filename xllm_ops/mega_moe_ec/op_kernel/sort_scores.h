@@ -1,10 +1,13 @@
 /* Copyright 2026 The xLLM Authors. All Rights Reserved. */
 #pragma once
+#if CATLASS_ARCH == 3510
+#include "arch35/sort_vf.h"
+#endif
 
 namespace {
 CATLASS_DEVICE uint32_t overlapSortWidth(const EcArgs& p) {
   const uint32_t elements = p.ep * ec3Pitch(p.rows);
-  const uint32_t local = ::mega_moe_ec::kExperts / p.ep;
+  const uint32_t local = ec_dims::kExperts / p.ep;
   uint32_t width = 2048;
   while (width > 256 && local * ((elements + width - 1) / width) < p.workers)
     width /= 2;
@@ -16,7 +19,7 @@ CATLASS_DEVICE void overlapSortColumns(const EcArgs& p, uint32_t padded,
   using namespace AscendC;
   constexpr uint32_t bytes = 2048 * sizeof(float);
   const uint32_t pitch = ec3Pitch(p.rows);
-  const uint32_t local = ::mega_moe_ec::kExperts / p.ep;
+  const uint32_t local = ec_dims::kExperts / p.ep;
   const uint32_t first = p.rank * local;
   const uint32_t tiles = padded / tile;
   GlobalTensor<bfloat16_t> src;
@@ -66,6 +69,9 @@ CATLASS_DEVICE void overlapSortColumns(const EcArgs& p, uint32_t padded,
       }
       j += len;
     }
+#if CATLASS_ARCH == 3510
+    ec950::sortKeys(raw, bands, values, tile);
+#else
     Cast(values, raw, RoundMode::CAST_NONE, tile);
     PipeBarrier<PIPE_V>();
     Muls(values, values, -1.0f, tile);
@@ -78,6 +84,7 @@ CATLASS_DEVICE void overlapSortColumns(const EcArgs& p, uint32_t padded,
     Div(values, tmp, values, tile);
     PipeBarrier<PIPE_V>();
     Sub(values, values, bands, tile);
+#endif
     PipeBarrier<PIPE_V>();
     Sort<float, true>(pairs, values, index.ReinterpretCast<uint32_t>(), tmp,
                       tile / 32);
