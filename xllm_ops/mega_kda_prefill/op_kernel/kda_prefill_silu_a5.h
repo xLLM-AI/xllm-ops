@@ -59,9 +59,9 @@ __tf__ PTO_INTERNAL void SiluRowsA5(typename Matrix::TileDType __out__ output,
     auto* out = (__ubuf__ float*)__cce_get_tile_ptr(output);
     auto* low = (__ubuf__ float*)__cce_get_tile_ptr(low_input);
     __VEC_SCOPE__ {
-        RegTensor<float> x,z,p,c,half_x,approx,regular,absolute;
+        RegTensor<float> x,z,p,c,half_x,approx,regular,absolute,tail_u,tail_res;
         RegTensor<float> zerr,z2,y,sum,b,err,tmp,lo,derivative;
-        MaskReg mask=PSetWithType<float>(PAT_ALL),small;
+        MaskReg mask=PSetWithType<float>(PAT_ALL),small,neg_tail;
         constexpr auto dist=std::integral_constant<::DistVST,
             static_cast<::DistVST>(GetDistVst<float,pto::DistVST::DIST_NORM>())>();
         for(uint16_t block=0;block<rows*2;++block) {
@@ -115,6 +115,15 @@ __tf__ PTO_INTERNAL void SiluRowsA5(typename Matrix::TileDType __out__ output,
             vabs(absolute,x,mask,MODE_ZEROING);
             vcmps_lt(small,absolute,0.5f,mask);
             vsel(approx,p,regular,small);
+            vcmps_lt(neg_tail,x,-80.0f,mask);
+            vmuls(tail_u,x,0.5f,mask,MODE_ZEROING);
+            vmins(tail_u,tail_u,0.0f,mask,MODE_ZEROING);
+            vexp(tail_u,tail_u,mask,MODE_ZEROING);
+            vmins(tail_res,x,0.0f,mask,MODE_ZEROING);
+            vmaxs(tail_res,tail_res,-128.0f,mask,MODE_ZEROING);
+            vmul(tail_res,tail_res,tail_u,mask,MODE_ZEROING);
+            vmul(tail_res,tail_res,tail_u,mask,MODE_ZEROING);
+            vsel(approx,tail_res,approx,neg_tail);
             vsts(approx,out,block*64,dist,mask);
         }
     }

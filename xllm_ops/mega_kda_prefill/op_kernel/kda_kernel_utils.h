@@ -94,7 +94,7 @@ AICORE inline uint16_t GetffstMsg(uint16_t mode, uint16_t flagId) {
 }
 
 #if __CCE_AICORE__ == 310
-AICORE inline void SyncAllMixA5() {
+AICORE KDA_ARCH_INLINE void SyncAllMixA5() {
 #if __CCE_AICORE__ != 220
   pipe_barrier(PIPE_ALL);
 #if defined(__DAV_CUBE__)
@@ -108,7 +108,7 @@ AICORE inline void SyncAllMixA5() {
   // 3. Release both paired AIVs.
   set_intra_block(PIPE_S, SYNC_AIC_AIV_FLAG);
   set_intra_block(PIPE_S, SYNC_AIC_AIV_FLAG + SYNC_FLAG_ID_MAX);
-#elif defined(__DAV_VEC__)
+#elif defined(__DAV_C310_VEC__) || defined(__DAV_VEC__)
   // Set on MTE3 so prior stores drain; wait on PIPE_S.
   set_intra_block(PIPE_MTE3, SYNC_AIV_FLAG);
   wait_intra_block(PIPE_S, SYNC_AIC_AIV_FLAG);
@@ -117,7 +117,7 @@ AICORE inline void SyncAllMixA5() {
 }
 #endif
 
-// xLLM's chunk-local gate is stored in log2 units.
+// A2/A3 chunk-local gate uses log2 units (UseLog2Gate=true); A5 uses natural-log units (UseLog2Gate=false).
 constexpr float kGateLn2 = 0.6931471805599453f;
 constexpr float kGateInvLn2 = 1.4426950408889634f;
 

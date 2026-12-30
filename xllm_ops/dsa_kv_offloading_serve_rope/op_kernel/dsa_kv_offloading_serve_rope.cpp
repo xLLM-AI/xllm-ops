@@ -37,13 +37,13 @@ extern "C" __global__ __aicore__ void dsa_kv_offloading_serve_rope(
   if (g_coreType == AIC) return;
   GET_TILING_DATA(data, tiling);
   AscendC::TPipe pipe;
-  SparseKvServe<bfloat16_t, 64, true> op(&pipe,
-                                         data.workerCount,
-                                         data.rows,
-                                         data.heads,
-                                         data.topk,
-                                         data.mapStride,
-                                         data.tableStride);
+  SparseKvServe<bfloat16_t, 64, true, true> op(&pipe,
+                                               data.workerCount,
+                                               data.rows,
+                                               data.heads,
+                                               data.topk,
+                                               data.mapStride,
+                                               data.tableStride);
   op.init(out_host_latent,
           in_block_table,
           in_descriptor,

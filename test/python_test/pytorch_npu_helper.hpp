@@ -250,7 +250,8 @@ limitations under the License.
          for (auto &it : g_custom_lib_path) {
              auto cust_opapi_lib = real_path(it + "/" + GetCustOpApiLibName());
              if (cust_opapi_lib.empty()) {
-                 break;
+                 // A stale or non-vendor entry must not hide later OPPs.
+                 continue;
              }
              auto custOpApiHandler = GetOpApiLibHandler(cust_opapi_lib.c_str());
              if (custOpApiHandler != nullptr) {
@@ -269,7 +270,7 @@ limitations under the License.
          for (auto &it : g_default_custom_lib_path) {
              auto default_cust_opapi_lib = real_path(it + "/" + GetCustOpApiLibName());
              if (default_cust_opapi_lib.empty()) {
-                 break;
+                 continue;
              }
              auto custOpApiHandler = GetOpApiLibHandler(default_cust_opapi_lib.c_str());
              if (custOpApiHandler != nullptr) {
@@ -699,7 +700,8 @@ limitations under the License.
          ConvertToOpApiFunc(converted_params, getWorkspaceSizeFuncAddr);       \
      auto workspace_status = call(getWorkspaceSizeFunc, converted_params);     \
      TORCH_CHECK(workspace_status == 0,                                        \
-                 "call " #aclnn_api " failed, detail:", aclGetRecentErrMsg()); \
+                 "call " #aclnn_api "GetWorkspaceSize failed, detail:",        \
+                 aclGetRecentErrMsg());                                        \
      void *workspace_addr = nullptr;                                           \
      if (workspace_size != 0) {                                                \
        at::TensorOptions options =                                             \

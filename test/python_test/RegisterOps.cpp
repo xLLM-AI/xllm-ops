@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "acl/acl_rt.h"
 #include "mega_kda_ops.h"
+#include "xvae_ops.h"
 #include "pytorch_npu_helper.hpp"
 
 void select_unshared_kv_impl_npu(
@@ -183,7 +184,7 @@ beam_search_rec_final_select_impl_npu(const at::Tensor& log_probs,
       out_token_ids, out_token_index, out_log_probs, out_sequence);
 }
 
-std::tuple<at::Tensor, at::Tensor> laser_attention_impl_npu(
+std::tuple<c10::optional<at::Tensor>, at::Tensor> laser_attention_impl_npu(
     const at::Tensor& query,
     const at::Tensor& key,
     const at::Tensor& value,
@@ -196,20 +197,31 @@ std::tuple<at::Tensor, at::Tensor> laser_attention_impl_npu(
     double keep_prob,
     int64_t pre_tokens,
     int64_t next_tokens,
-    bool is_high_precision) {
-  // query layout BNSD: [B, N, S, D]
+    bool is_high_precision,
+    bool return_lse) {
+  TORCH_CHECK(query.dim() == 4, "LaserAttention expects a 4D query");
+  const bool raw_bsnd = input_layout == "BSND";
+  if (raw_bsnd) {
+    TORCH_CHECK(query.is_contiguous() && key.is_contiguous() && value.is_contiguous(),
+                "LaserAttention BSND expects contiguous Q, K and V");
+  }
   auto q_sizes = query.sizes().vec();
   int64_t B = q_sizes[0];
-  int64_t N = q_sizes[1];
-  int64_t S = q_sizes[2];
+  int64_t N = q_sizes[raw_bsnd ? 2 : 1];
+  int64_t S = q_sizes[raw_bsnd ? 1 : 2];
   const auto float_opts = query.options().dtype(at::kFloat);
   const bool mixed_inputs = query.scalar_type() == at::kBFloat16 &&
                             key.scalar_type() == at::kBFloat16 &&
                             value.scalar_type() == at::kHalf;
   const auto attention_opts =
-      query.options().dtype(mixed_inputs ? at::kBFloat16 : at::kFloat);
-  at::Tensor softmax_log_max_sum = at::zeros({B, N, S}, float_opts);
-  at::Tensor attention_out = at::zeros(q_sizes, attention_opts);
+      query.options().dtype((mixed_inputs || raw_bsnd) ? at::kBFloat16 : at::kFloat);
+  c10::optional<at::Tensor> softmax_log_max_sum;
+  if (return_lse) {
+    const int64_t rows = raw_bsnd ? (S + 255) / 256 * 256 : S;
+    softmax_log_max_sum = at::empty({B, N, rows}, float_opts);
+  }
+  at::Tensor attention_out = raw_bsnd ? at::empty(q_sizes, attention_opts)
+                                      : at::zeros(q_sizes, attention_opts);
   // aclnn expects inputLayout as char* (1 slot). Passing c10::string_view
   // (16 bytes = 2 slots) shifts all subsequent args and corrupts the output
   // tensor pointers -> SIGSEGV. Convert to char* like dequant_swiglu_quant.
@@ -219,7 +231,7 @@ std::tuple<at::Tensor, at::Tensor> laser_attention_impl_npu(
                key,
                value,
                atten_mask,
-            alibi_mask,
+               alibi_mask,
                drop_mask,
                scale_value,
                head_num,
@@ -230,7 +242,27 @@ std::tuple<at::Tensor, at::Tensor> laser_attention_impl_npu(
                is_high_precision,
                softmax_log_max_sum,
                attention_out);
+  if (raw_bsnd && return_lse) {
+    softmax_log_max_sum = softmax_log_max_sum->narrow(2, 0, S);
+  }
   return std::make_tuple(softmax_log_max_sum, attention_out);
+}
+
+// ring_attention_merge: one-shot merge of the partial attention outputs of ring
+// attention. partial_out [blocks, heads, padded_rows, cols] bf16, row_max and
+// row_sum [blocks, heads, padded_rows] fp32; out [heads, padded_rows, cols] bf16.
+at::Tensor ring_attention_merge_impl_npu(
+    const at::Tensor& partial_out,
+    const at::Tensor& row_max,
+    const at::Tensor& row_sum) {
+  const auto sizes = partial_out.sizes().vec();
+  at::Tensor out = at::empty({sizes[1], sizes[2], sizes[3]}, partial_out.options());
+  EXEC_NPU_CMD(aclnnRingAttentionMerge,
+               partial_out,
+               row_max,
+               row_sum,
+               out);
+  return out;
 }
 
 at::Tensor x_flash_attention_infer_impl_npu(
@@ -924,6 +956,16 @@ std::tuple<at::Tensor, at::Tensor> ecr_token_routing_statistics_impl_npu(
   return std::make_tuple(sums, cnts);
 }
 
+std::tuple<at::Tensor, at::Tensor> mega_moe_ec_router_impl_npu(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    int64_t weight_nz) {
+  auto scores = at::empty({x.size(0), weight.size(0)}, x.options());
+  auto published = at::empty_like(x);
+  EXEC_NPU_CMD(aclnnMegaMoeEcRouter, x, weight, weight_nz, scores, published);
+  return std::make_tuple(scores, published);
+}
+
 std::tuple<at::Tensor, at::Tensor> moe_fused_add_topk_impl_npu(
     const at::Tensor& x,
     const at::Tensor& add_num,
@@ -973,6 +1015,24 @@ at::Tensor replace_token_impl_npu(const at::Tensor& forked_token_ids,
   at::Tensor output = at::empty(forked_token_ids.sizes(), forked_token_ids.options());
   EXEC_NPU_CMD(aclnnReplaceToken, forked_token_ids, last_step_output_token_ids, output);
   return output;
+}
+
+at::Tensor rejection_sample_impl_npu(
+    const at::Tensor& target_logits,
+    const at::Tensor& draft_ids,
+    const c10::optional<at::Tensor>& draft_logits,
+    const c10::optional<at::Tensor>& uniforms,
+    const c10::optional<at::Tensor>& do_sample) {
+  at::Tensor tokens = at::empty({target_logits.size(0), target_logits.size(1)},
+                                target_logits.options().dtype(at::kLong));
+  EXEC_NPU_CMD(aclnnRejectionSample,
+               target_logits,
+               draft_ids,
+               draft_logits,
+               uniforms,
+               do_sample,
+               tokens);
+  return tokens;
 }
 
 std::tuple<at::Tensor,
@@ -1229,6 +1289,41 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> add_rms_norm_bias_impl_npu(
   return std::make_tuple(y, rstd, x);
 }
 
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+fused_matmul_add_rms_norm_bias_impl_npu(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& residual,
+    const at::Tensor& gamma,
+    const c10::optional<at::Tensor>& beta,
+    double epsilon) {
+  // proj = bf16(x @ weight^T); x = proj + residual;
+  // rstd = 1/sqrt(mean(x^2, last dim) + eps); y = x*rstd*gamma+beta.
+  // x is [rows, hidden] or [batch, seq, hidden]; outputs are flattened.
+  TORCH_CHECK(x.dim() == 2 || x.dim() == 3,
+              "x must be rank-2 [rows,hidden] or rank-3 [batch,seq,hidden], got rank ",
+              x.dim());
+  const int64_t rows = x.dim() == 3 ? x.size(0) * x.size(1) : x.size(0);
+  const int64_t columns = weight.size(0);
+  at::Tensor y = at::empty({rows, columns}, x.options());
+  at::Tensor rstd =
+      at::empty({rows, 1}, x.options().dtype(at::ScalarType::Float));
+  at::Tensor xOut = at::empty({rows, columns}, x.options());
+  if (rows != 0) {
+    EXEC_NPU_CMD(aclnnFusedMatmulAddRmsNormBias,
+                 x,
+                 weight,
+                 residual,
+                 gamma,
+                 beta,
+                 epsilon,
+                 y,
+                 rstd,
+                 xOut);
+  }
+  return std::make_tuple(y, rstd, xOut);
+}
+
 std::tuple<at::Tensor, at::Tensor> rms_norm_cast_va_impl_npu(
     const at::Tensor& x,
     const at::Tensor& gamma,
@@ -1271,6 +1366,47 @@ gamma_add_rms_norm_impl_npu(const at::Tensor& x1,
                rstd,
                x);
   return std::make_tuple(y, rstd, x);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+add_gamma_add_rms_norm_impl_npu(const at::Tensor& x1,
+                                const at::Tensor& x2,
+                                const at::Tensor& x3,
+                                const at::Tensor& gamma,
+                                double epsilon,
+                                bool add_gamma_offset) {
+  // x = x1 + x2 + x3; rstd = 1/sqrt(mean(x^2, gamma dims) + eps);
+  // y = x*rstd*(gamma + add_gamma_offset).
+  auto sizes = x1.sizes().vec();
+  const int64_t dim_x = static_cast<int64_t>(sizes.size());
+  const int64_t dim_gamma = gamma.dim();
+  std::vector<int64_t> rstd_shape(sizes.begin(), sizes.end());
+  for (int64_t i = dim_x - dim_gamma; i < dim_x && i >= 0; ++i) {
+    rstd_shape[i] = 1;
+  }
+
+  at::Tensor y = at::empty(sizes, x1.options());
+  at::Tensor rstd =
+      at::empty(rstd_shape, x1.options().dtype(at::ScalarType::Float));
+  at::Tensor x = at::empty(sizes, x1.options());
+
+  EXEC_NPU_CMD(aclnnAddGammaAddRmsNorm,
+               x1,
+               x2,
+               x3,
+               gamma,
+               epsilon,
+               add_gamma_offset,
+               y,
+               rstd,
+               x);
+  return std::make_tuple(y, rstd, x);
+}
+
+at::Tensor sigmoid_mul_impl_npu(const at::Tensor& x, const at::Tensor& gate) {
+  at::Tensor out = at::empty_like(x);
+  EXEC_NPU_CMD(aclnnSigmoidMul, x, gate, out);
+  return out;
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor> split_qkv_norm_rope_impl_npu(
@@ -1325,6 +1461,71 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> split_qkv_norm_rope_impl_npu(
                k,
                v);
   return std::make_tuple(q, k, v);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> fused_qkv_rmsnorm_rope_pa_kv_cache_impl_npu(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& q_gamma,
+    const at::Tensor& k_gamma,
+    const at::Tensor& cos_sin_cache,
+    const at::Tensor& positions,
+    const c10::optional<at::Tensor>& q_bias,
+    const c10::optional<at::Tensor>& k_bias,
+    int64_t q_heads,
+    int64_t kv_heads,
+    int64_t rope_dim,
+    int64_t has_bias,
+    const c10::optional<at::Tensor>& slot_mapping,
+    const c10::optional<at::Tensor>& key_cache,
+    const c10::optional<at::Tensor>& value_cache) {
+  constexpr int64_t kHeadDim = 128;
+  TORCH_CHECK(x.dim() == 3, "x must be rank-3 [batch,seq,hidden], got rank ", x.dim());
+  const int64_t rows = x.size(0) * x.size(1);
+  at::Tensor q = at::empty({rows, q_heads * kHeadDim}, x.options());
+  at::Tensor k = at::empty({rows, kv_heads * kHeadDim}, x.options());
+  at::Tensor v = at::empty({rows, kv_heads * kHeadDim}, x.options());
+  if (rows != 0) {
+    EXEC_NPU_CMD(aclnnFusedQkvRmsnormRopePaKvCache,
+                 x,
+                 weight,
+                 q_gamma,
+                 k_gamma,
+                 cos_sin_cache,
+                 positions,
+                 q_bias,
+                 k_bias,
+                 slot_mapping,
+                 key_cache,
+                 value_cache,
+                 q_heads,
+                 kv_heads,
+                 rope_dim,
+                 has_bias,
+                 q,
+                 k,
+                 v,
+                 key_cache,
+                 value_cache);
+  }
+  return std::make_tuple(q, k, v);
+}
+
+// qkv_part_rmsnorm_rope: per-part split of the fused QKV projection.
+// part: 0=Q(rmsnorm+rope) 1=K(rmsnorm+rope) 2=V(pure projection) 3=gate(sigmoid)
+at::Tensor qkv_part_rmsnorm_rope_impl_npu(const at::Tensor& x,
+                                          const at::Tensor& weight,
+                                          const at::Tensor& gamma,
+                                          const at::Tensor& rope,
+                                          int64_t part) {
+  TORCH_CHECK(x.dim() == 3, "x must be rank-3 [1,rows,6144], got rank ", x.dim());
+  TORCH_CHECK(weight.dim() == 2, "weight must be rank-2 [nCols,6144], got rank ",
+              weight.dim());
+  const int64_t rows = x.size(1);
+  const int64_t n_cols = weight.size(0);
+  at::Tensor y = at::empty({1, rows, n_cols}, x.options());
+  EXEC_NPU_CMD(aclnnQkvPartRmsnormRope, x, weight, gamma, rope, part, y);
+  return y;
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
@@ -1828,6 +2029,42 @@ std::tuple<at::Tensor, at::Tensor> moe_grouped_matmul_swiglu_quant_impl_npu(
                y,
                y_scale);
   return std::make_tuple(y, y_scale);
+}
+
+// grouped_matmul_weight_nz_qwen: bf16 grouped matmul over a single FRACTAL_NZ
+// weight tensor, split_item=2 / group_type=0 semantics of
+// aclnnGroupedMatmulWeightNz.
+// x:(M,K) bf16 ND, weight:(E,K,N) bf16 logical view of the NZ pack
+// (E,N/16,K/16,16,16), group_list:(G,) int64 (cumsum when group_list_type=0,
+// per-group token count when 1), y:(M,N) bf16.
+at::Tensor grouped_matmul_weight_nz_qwen_impl_npu(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& group_list,
+    int64_t group_list_type) {
+  const int64_t M = x.sizes()[0];
+  int64_t N = 0;
+  if (weight.dim() == 3) {
+    N = weight.sizes()[2];
+  } else {
+    N = weight.sizes()[1] * weight.sizes()[4];
+  }
+  TORCH_CHECK(N > 0, "weight must be 3D (E,K,N) or 5D NZ");
+  at::Tensor bias = at::Tensor();
+  at::Tensor scale = at::Tensor();
+  at::Tensor offset = at::Tensor();
+  at::Tensor antiquant_scale = at::Tensor();
+  at::Tensor antiquant_offset = at::Tensor();
+  at::Tensor per_token_scale = at::Tensor();
+  at::Tensor y = at::empty({M, N}, x.options().dtype(at::ScalarType::BFloat16));
+  int64_t split_item = 2;
+  int64_t group_type = 0;
+  int64_t act_type = 0;
+  EXEC_NPU_CMD(aclnnGroupedMatmulWeightNzQwen,
+               x, weight, bias, scale, offset, antiquant_scale,
+               antiquant_offset, per_token_scale, group_list,
+               split_item, group_type, group_list_type, act_type, y);
+  return y;
 }
 
 // grouped_matmul_swiglu_quant_v2: same int8 pertoken chain as v1 but weight and
@@ -2950,10 +3187,198 @@ std::tuple<at::Tensor, at::Tensor> smla_va(
     return std::tuple<at::Tensor, at::Tensor>(attenOut, softmaxLse);
 }
 
+// alltoall_gate_matmul (xllm-ops mc2, Ascend 910_93; aclnnAlltoallGateMatmulWithGate):
+//   y = (alltoall(x1) * gate) @ x2. x1 is this rank's slice [rankSize * rows, headsPerRank * headDim], x2 is
+//   [headsPerRank * headDim * rankSize, N]; gate is [rows, rankSize * headsPerRank]. y is written in place.
+at::Tensor alltoall_gate_matmul_impl_npu(
+    const at::Tensor& x1,
+    const at::Tensor& x2,
+    const at::Tensor& gate,
+    std::string group,
+    bool transpose_x2,
+    int64_t heads_per_rank,
+    int64_t head_dim,
+    at::Tensor& out) {
+  // EXEC_NPU_CMD forwards every argument as a non-const lvalue reference, so the string needs owned
+  // storage and the scalars need named locals.
+  std::vector<char> group_buf(group.begin(), group.end());
+  group_buf.push_back('\0');
+  char* group_ptr = group_buf.data();
+  bool trans_x2 = transpose_x2;
+  int64_t hl = heads_per_rank;
+  int64_t hd = head_dim;
+  aclTensor* bias = nullptr;
+  aclIntArray* axes = nullptr;
+  aclTensor* all2all_out = nullptr;
+  EXEC_NPU_CMD(aclnnAlltoallGateMatmulWithGate, x1, x2, bias, gate, axes, group_ptr, trans_x2, hl, hd, out,
+               all2all_out);
+  return out;
+}
+
+// alltoall_gate_matmul_rmsnorm_gate_add (xllm-ops mc2, Ascend 910_93; aclnnAlltoallGateMatmulRmsnormGateAdd):
+//   the operator above followed by the post-attention normalisation of joyo v2, with
+//   h = residual + rmsnorm(y) * gate_table[ids] and ffn_in = rmsnorm(h) * (1 + scale[ids]) + shift[ids].
+//   y, h and ffn_in are written in place.
+std::tuple<at::Tensor, at::Tensor, at::Tensor> alltoall_gate_matmul_rmsnorm_gate_add_impl_npu(
+    const at::Tensor& x1,
+    const at::Tensor& x2,
+    const at::Tensor& gate,
+    const at::Tensor& residual,
+    const at::Tensor& norm_weight,
+    const at::Tensor& gate_table,
+    const at::Tensor& next_weight,
+    const at::Tensor& scale,
+    const at::Tensor& shift,
+    const at::Tensor& ids,
+    std::string group,
+    bool transpose_x2,
+    int64_t heads_per_rank,
+    int64_t head_dim,
+    double epsilon,
+    at::Tensor& y,
+    at::Tensor& h,
+    at::Tensor& ffn_in) {
+  std::vector<char> group_buf(group.begin(), group.end());
+  group_buf.push_back('\0');
+  char* group_ptr = group_buf.data();
+  bool trans_x2 = transpose_x2;
+  int64_t hl = heads_per_rank;
+  int64_t hd = head_dim;
+  float eps = static_cast<float>(epsilon);
+  aclIntArray* axes = nullptr;
+  EXEC_NPU_CMD(aclnnAlltoallGateMatmulRmsnormGateAdd, x1, x2, gate, residual, norm_weight, gate_table, next_weight,
+               scale, shift, ids, axes, group_ptr, trans_x2, hl, hd, eps, y, h, ffn_in);
+  return std::make_tuple(y, h, ffn_in);
+}
+
+// qkv_projection_rmsnorm_rope_gate (aclnnQkvProjectionRmsnormRopeGate): the unfused projection; the head counts
+// are decoded from the weight shape. q, k, v [rows, heads, headDim] and gate [1, rows, qHeads] are in-place.
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> qkv_projection_rmsnorm_rope_gate_impl_npu(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& q_gamma,
+    const at::Tensor& k_gamma,
+    const at::Tensor& rope,
+    int64_t k_shift,
+    at::Tensor& q,
+    at::Tensor& k,
+    at::Tensor& v,
+    at::Tensor& gate) {
+  int64_t shift = k_shift;
+  EXEC_NPU_CMD(aclnnQkvProjectionRmsnormRopeGate, x, weight, q_gamma, k_gamma, rope, shift, q, k, v, gate);
+  return std::make_tuple(q, k, v, gate);
+}
+
+// qkv_projection_rmsnorm_rope_gate_alltoall (xllm-ops mc2; aclnnQkvProjectionRmsnormRopeGateAlltoall): the
+// operator above fused with the Ulysses head all-to-all, so q, k, v come out already in the resharded layout
+// [rows * rankSize, heads / rankSize, headDim]; gate is unchanged [1, rows, qHeads]. call_tag must differ
+// from call to call (it tags the communicator's window slots).
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> qkv_projection_rmsnorm_rope_gate_alltoall_impl_npu(
+    const at::Tensor& x,
+    const at::Tensor& weight,
+    const at::Tensor& q_gamma,
+    const at::Tensor& k_gamma,
+    const at::Tensor& rope,
+    std::string group,
+    int64_t world_size,
+    int64_t k_shift,
+    int64_t call_tag,
+    at::Tensor& q,
+    at::Tensor& k,
+    at::Tensor& v,
+    at::Tensor& gate) {
+  std::vector<char> group_buf(group.begin(), group.end());
+  group_buf.push_back('\0');
+  char* group_ptr = group_buf.data();
+  int64_t ws = world_size;
+  int64_t shift = k_shift;
+  int64_t tag = call_tag;
+  EXEC_NPU_CMD(aclnnQkvProjectionRmsnormRopeGateAlltoall, x, weight, q_gamma, k_gamma, rope, group_ptr, ws, shift,
+               tag, q, k, v, gate);
+  return std::make_tuple(q, k, v, gate);
+}
+
 } // namespace xllm_ops
+
+std::tuple<at::Tensor, at::Tensor>
+fused_gated_inject_group_rms_norm_impl_npu(const at::Tensor& residual,
+                                           const at::Tensor& output,
+                                           const at::Tensor& gate,
+                                           const at::Tensor& weight,
+                                           double epsilon,
+                                           bool add_gamma_offset) {
+  at::Tensor normed = at::empty(residual.sizes(), residual.options());
+  at::Tensor residual_out = at::empty(residual.sizes(), residual.options());
+
+  EXEC_NPU_CMD(aclnnFusedGatedInjectGroupRmsNorm,
+               residual,
+               output,
+               gate,
+               weight,
+               epsilon,
+               add_gamma_offset,
+               normed,
+               residual_out);
+  return std::make_tuple(normed, residual_out);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
+fused_gdn_conv_qkv_gate_impl_npu(const at::Tensor& qkv,
+                                 const at::Tensor& conv_weight,
+                                 const at::Tensor& conv_cache,
+                                 const at::Tensor& cu_seqlens,
+                                 const at::Tensor& conv_read_indices,
+                                 const at::Tensor& conv_write_indices,
+                                 const at::Tensor& initial_state,
+                                 const at::Tensor& a,
+                                 const at::Tensor& b,
+                                 const at::Tensor& a_log,
+                                 const at::Tensor& dt_bias,
+                                 int64_t key_dim,
+                                 int64_t value_dim,
+                                 bool compute_gate,
+                                 int64_t cache_col_offset,
+                                 bool inplace_cache) {
+  TORCH_CHECK(qkv.dim() == 2, "qkv must be 2D [T, conv_dim]");
+  TORCH_CHECK(a.dim() == 2, "a must be 2D [T, num_value_heads]");
+  const int64_t T = qkv.size(0);
+  const int64_t Hv = a.size(1);
+  auto opts = qkv.options();
+  at::Tensor q_out = at::empty({T, key_dim}, opts);
+  at::Tensor k_out = at::empty({T, key_dim}, opts);
+  at::Tensor v_out = at::empty({T, value_dim}, opts);
+  at::Tensor g_out = at::empty({T, Hv}, opts);
+  at::Tensor beta_out = at::empty({T, Hv}, opts);
+  at::Tensor conv_cache_out = inplace_cache ? conv_cache : conv_cache.clone();
+
+  EXEC_NPU_CMD(aclnnFusedGdnConvQkvGate,
+               qkv,
+               conv_weight,
+               conv_cache,
+               cu_seqlens,
+               conv_read_indices,
+               conv_write_indices,
+               initial_state,
+               a,
+               b,
+               a_log,
+               dt_bias,
+               key_dim,
+               value_dim,
+               compute_gate,
+               cache_col_offset,
+               q_out,
+               k_out,
+               v_out,
+               g_out,
+               beta_out,
+               conv_cache_out);
+  return std::make_tuple(q_out, k_out, v_out, g_out, beta_out, conv_cache_out);
+}
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   register_mega_kda_ops(m);
+  register_xvae_ops(m);
   m.def("select_unshared_kv", &select_unshared_kv_impl_npu, "select_unshared_kv");
   m.def("cache_unshared_kv", &cache_unshared_kv_impl_npu, "cache_unshared_kv");
   m.def("x_attention", &x_attention_impl_npu, "x_attention");
@@ -3028,9 +3453,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ecr_token_routing_statistics",
         &ecr_token_routing_statistics_impl_npu,
         "ecr_token_routing_statistics");
+  m.def(
+      "mega_moe_ec_router", &mega_moe_ec_router_impl_npu, "mega_moe_ec_router");
   m.def("moe_fused_add_topk", &moe_fused_add_topk_impl_npu, "moe_fused_add_topk");
   m.def("moe_fused_reducesum_div", &moe_fused_reducesum_div_impl_npu, "moe_fused_reducesum_div");
   m.def("replace_token", &replace_token_impl_npu, "replace_token");
+  m.def("rejection_sample",
+        &rejection_sample_impl_npu,
+        "rejection_sample",
+        pybind11::arg("target_logits"),
+        pybind11::arg("draft_ids"),
+        pybind11::arg("draft_logits") = pybind11::none(),
+        pybind11::arg("uniforms") = pybind11::none(),
+        pybind11::arg("do_sample") = pybind11::none());
   m.def("mtp_prepare_next_draft",
         &mtp_prepare_next_draft_impl_npu,
         "mtp_prepare_next_draft");
@@ -3046,13 +3481,28 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("hc_post", &hc_post_impl_npu, "hc_post");
   m.def("hc_post_va", &hc_post_va_impl_npu, "hc_post_va");
   m.def("add_rms_norm_bias", &add_rms_norm_bias_impl_npu, "add_rms_norm_bias");
+  m.def("fused_matmul_add_rms_norm_bias",
+        &fused_matmul_add_rms_norm_bias_impl_npu,
+        "fused_matmul_add_rms_norm_bias");
   m.def("rms_norm_cast_va", &rms_norm_cast_va_impl_npu, "rms_norm_cast_va");
   m.def("gamma_add_rms_norm",
         &gamma_add_rms_norm_impl_npu,
         "gamma_add_rms_norm");
+  m.def("add_gamma_add_rms_norm",
+        &add_gamma_add_rms_norm_impl_npu,
+        "add_gamma_add_rms_norm");
+  m.def("sigmoid_mul",
+        &sigmoid_mul_impl_npu,
+        "sigmoid_mul");
   m.def("split_qkv_norm_rope",
         &split_qkv_norm_rope_impl_npu,
         "split_qkv_norm_rope");
+  m.def("fused_qkv_rmsnorm_rope_pa_kv_cache",
+        &fused_qkv_rmsnorm_rope_pa_kv_cache_impl_npu,
+        "fused_qkv_rmsnorm_rope_pa_kv_cache");
+  m.def("qkv_part_rmsnorm_rope",
+        &qkv_part_rmsnorm_rope_impl_npu,
+        "qkv_part_rmsnorm_rope");
   m.def("moe_init_routing_custom", &moe_init_routing_custom_impl_npu, "moe_init_routing_custom");
   m.def("moe_init_routing_v3", &moe_init_routing_v3_impl_npu, "moe_init_routing_v3");
   m.def("hc_pre_sinkhorn", &hc_pre_sinkhorn_impl_npu, "hc_pre_sinkhorn");
@@ -3063,10 +3513,19 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("dequant_swiglu_quant", &dequant_swiglu_quant_impl_npu, "dequant_swiglu_quant");
   m.def("moe_grouped_matmul_swiglu_quant", &moe_grouped_matmul_swiglu_quant_impl_npu, "moe_grouped_matmul_swiglu_quant");
   m.def("grouped_matmul_swiglu_quant_v2", &grouped_matmul_swiglu_quant_v2_impl_npu, "grouped_matmul_swiglu_quant_v2");
+  m.def("grouped_matmul_weight_nz_qwen", &grouped_matmul_weight_nz_qwen_impl_npu, "grouped_matmul_weight_nz_qwen");
   m.def("moe_gating_top_k", &moe_gating_top_k_impl_npu, "moe_gating_top_k");
   m.def("moe_gating_top_k_hash", &moe_gating_top_k_hash_impl_npu, "moe_gating_top_k_hash");
   m.def("hc_pre_inv_rms", &hc_pre_inv_rms_impl_npu, "hc_pre_inv_rms");
-  m.def("laser_attention", &laser_attention_impl_npu, "laser_attention");
+  m.def("laser_attention", &laser_attention_impl_npu, "laser_attention",
+        pybind11::arg("query"), pybind11::arg("key"), pybind11::arg("value"),
+        pybind11::arg("atten_mask"), pybind11::arg("alibi_mask"),
+        pybind11::arg("drop_mask"), pybind11::arg("scale_value"),
+        pybind11::arg("head_num"), pybind11::arg("input_layout"),
+        pybind11::arg("keep_prob"), pybind11::arg("pre_tokens"),
+        pybind11::arg("next_tokens"), pybind11::arg("is_high_precision"),
+        pybind11::arg("return_lse") = false);
+  m.def("ring_attention_merge", &ring_attention_merge_impl_npu, "ring_attention_merge");
   m.def("x_flash_attention_infer", &x_flash_attention_infer_impl_npu, "x_flash_attention_infer");
   m.def("multi_latent_attention", &multi_latent_attention_impl_npu, "multi_latent_attention");
   m.def("kv_quant_sparse_flash_attention_va",
@@ -3079,9 +3538,44 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("quant_lightning_indexer", &quant_lightning_indexer_impl_npu, "quant_lightning_indexer");
   m.def("dispatch_ffn_combine", &dispatch_ffn_combine_impl_npu, "dispatch_ffn_combine");
   m.def("dispatch_gmm_combine_decode", &dispatch_gmm_combine_decode_impl_npu, "dispatch_gmm_combine_decode");
+  m.def("alltoall_gate_matmul", &xllm_ops::alltoall_gate_matmul_impl_npu, "alltoall_gate_matmul");
+  m.def("alltoall_gate_matmul_rmsnorm_gate_add", &xllm_ops::alltoall_gate_matmul_rmsnorm_gate_add_impl_npu,
+        "alltoall_gate_matmul_rmsnorm_gate_add");
+  m.def("qkv_projection_rmsnorm_rope_gate", &xllm_ops::qkv_projection_rmsnorm_rope_gate_impl_npu,
+        "qkv_projection_rmsnorm_rope_gate");
+  m.def("qkv_projection_rmsnorm_rope_gate_alltoall", &xllm_ops::qkv_projection_rmsnorm_rope_gate_alltoall_impl_npu,
+        "qkv_projection_rmsnorm_rope_gate_alltoall");
   m.def("sparse_attn_sharedkv_metadata", &sparse_attn_sharedkv_metadata_impl_npu, "sparse_attn_sharedkv_metadata");
   m.def("quant_lightning_indexer_metadata", &quant_lightning_indexer_metadata_impl_npu, "quant_lightning_indexer_metadata");
   m.def("lightning_indexer_quant_metadata", &lightning_indexer_quant_metadata_impl_npu, "lightning_indexer_quant_metadata");
+  m.def("fused_gated_inject_group_rms_norm",
+        &fused_gated_inject_group_rms_norm_impl_npu,
+        "fused_gated_inject_group_rms_norm",
+        pybind11::arg("residual"),
+        pybind11::arg("output"),
+        pybind11::arg("gate"),
+        pybind11::arg("weight"),
+        pybind11::arg("epsilon") = 1e-6,
+        pybind11::arg("add_gamma_offset") = true);
+  m.def("fused_gdn_conv_qkv_gate",
+        &fused_gdn_conv_qkv_gate_impl_npu,
+        "fused_gdn_conv_qkv_gate",
+        pybind11::arg("qkv"),
+        pybind11::arg("conv_weight"),
+        pybind11::arg("conv_cache"),
+        pybind11::arg("cu_seqlens"),
+        pybind11::arg("conv_read_indices"),
+        pybind11::arg("conv_write_indices"),
+        pybind11::arg("initial_state"),
+        pybind11::arg("a"),
+        pybind11::arg("b"),
+        pybind11::arg("a_log"),
+        pybind11::arg("dt_bias"),
+        pybind11::arg("key_dim"),
+        pybind11::arg("value_dim"),
+        pybind11::arg("compute_gate") = true,
+        pybind11::arg("cache_col_offset") = 0,
+        pybind11::arg("inplace_cache") = true);
 }
 
 TORCH_LIBRARY_FRAGMENT(xllm_ops, ops) {

@@ -312,3 +312,33 @@ def test_ecr_token_routing_statistics_rejects_bad_lengths():
     with pytest.raises(RuntimeError):
         custom_ops.ecr_token_routing_statistics_npu(prob, tau_val, tau_idx,
                                                    [8, 4])
+
+
+def test_ecr_token_routing_statistics_rejects_int32_prob():
+    """prob must stay float32; an integer tensor must fail before the kernel."""
+    try:
+        torch_npu.npu.set_device(0)
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"NPU device not available: {exc}")
+
+    prob = torch.zeros(2, 8, dtype=torch.int32, device="npu:0")
+    tau_val = torch.zeros(2, 1, dtype=torch.float32, device="npu:0")
+    tau_idx = torch.zeros(2, 1, dtype=torch.int32, device="npu:0")
+    with pytest.raises(RuntimeError):
+        custom_ops.ecr_token_routing_statistics_npu(prob, tau_val, tau_idx,
+                                                    [8])
+
+
+def test_ecr_token_routing_statistics_rejects_tau_val_dtype():
+    """tau_val must be float32 like prob; int32 must fail before the kernel."""
+    try:
+        torch_npu.npu.set_device(0)
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"NPU device not available: {exc}")
+
+    prob = torch.zeros(2, 8, dtype=torch.float32, device="npu:0")
+    tau_val = torch.zeros(2, 1, dtype=torch.int32, device="npu:0")
+    tau_idx = torch.zeros(2, 1, dtype=torch.int32, device="npu:0")
+    with pytest.raises(RuntimeError):
+        custom_ops.ecr_token_routing_statistics_npu(prob, tau_val, tau_idx,
+                                                    [8])

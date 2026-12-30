@@ -27,6 +27,14 @@ static float bf2f(uint16_t v){uint32_t b=(uint32_t)v<<16;float f;memcpy(&f,&b,4)
 static aclTensor* mk(std::vector<int64_t> sh, void* p){std::vector<int64_t> st(sh.size(),1);for(int i=(int)sh.size()-2;i>=0;i--)st[i]=sh[i+1]*st[i+1];return aclCreateTensor(sh.data(),sh.size(),ACL_BF16,st.data(),0,ACL_FORMAT_ND,sh.data(),sh.size(),p);}
 struct D{aclTensor* t;void* p;uint64_t b;};
 static D alloc(std::vector<int64_t> sh){D r;int64_t n=1;for(auto d:sh)n*=d;r.b=n*2;aclrtMalloc(&r.p,r.b,ACL_MEM_MALLOC_NORMAL_ONLY);r.t=mk(sh,r.p);return r;}
+static D allocEx(std::vector<int64_t> sh, aclDataType dt, uint64_t elemB){
+  D r; int64_t n=1; for(auto d:sh) n*=d; r.b=(uint64_t)n*elemB;
+  uint64_t ab=r.b?r.b:32; aclrtMalloc(&r.p,ab,ACL_MEM_MALLOC_NORMAL_ONLY);
+  std::vector<int64_t> st(sh.size(),1);
+  for(int i=(int)sh.size()-2;i>=0;i--) st[i]=sh[i+1]*st[i+1];
+  r.t=aclCreateTensor(sh.data(),sh.size(),dt,st.data(),0,ACL_FORMAT_ND,sh.data(),sh.size(),r.p);
+  return r;
+}
 static int g_err=0;
 #define STCHK(st,what) do{ if((st)!=ACL_SUCCESS){printf("[ERR] %s -> %d\n",what,(int)(st)); g_err=1;} }while(0)
 static void sigmul(aclTensor*x,aclTensor*g,aclTensor*out,aclrtStream s,void*wb){uint64_t w=0;aclOpExecutor*e=nullptr;STCHK(aclnnSigmoidMulGetWorkspaceSize(x,g,out,&w,&e),"aclnnSigmoidMulGetWorkspaceSize");STCHK(aclnnSigmoidMul(wb,w,e,s),"aclnnSigmoidMul");}
@@ -82,6 +90,87 @@ int main(){
       auto st=aclnnSigmoidMulGetWorkspaceSize(x.t,g.t,o.t,&w,&e);
       printf("%-24s -> %s (%d)\n", r.n, st==ACL_SUCCESS?"ACCEPTED(unexpected)":"rejected", (int)st);
       if(st==ACL_SUCCESS) g_err=1;
+    }
+  }
+  // boundary/negative cases: rank, gate layout, out shape, dtype, empty tensor
+  {
+    auto expectReject=[&](const char* name, aclTensor* x, aclTensor* g, aclTensor* o){
+      uint64_t w=0; aclOpExecutor* e=nullptr;
+      auto st=aclnnSigmoidMulGetWorkspaceSize(x,g,o,&w,&e);
+      if(st==ACL_SUCCESS){printf("%-34s -> ACCEPTED(unexpected)\n",name); g_err=1;}
+      else printf("%-34s -> rejected (%d)\n",name,(int)st);
+    };
+    auto expectEmptyAccept=[&](const char* name, aclTensor* x, aclTensor* g, aclTensor* o){
+      uint64_t w=1; aclOpExecutor* e=nullptr;
+      auto st=aclnnSigmoidMulGetWorkspaceSize(x,g,o,&w,&e);
+      if(st!=ACL_SUCCESS){printf("%-34s -> rejected(unexpected) (%d)\n",name,(int)st); g_err=1; return;}
+      auto run=aclnnSigmoidMul(nullptr,w,e,s);
+      aclrtSynchronizeStream(s);
+      if(run!=ACL_SUCCESS || w!=0){
+        printf("%-34s -> accepted but unexpected w=%llu run=%d\n",name,(unsigned long long)w,(int)run);
+        g_err=1; return;
+      }
+      printf("%-34s -> accepted empty (ws=0, no kernel)\n",name);
+    };
+    {
+      std::vector<int64_t> s3{1,4,128};
+      D x=alloc(s3),g=alloc(s3),o=alloc(s3);
+      expectReject("拒绝 3-D x/gate/out", x.t,g.t,o.t);
+    }
+    {
+      std::vector<int64_t> xs{4,256}, gs{4,256,1};
+      D x=alloc(xs),g=alloc(gs),o=alloc(xs);
+      expectReject("拒绝 3-D gate", x.t,g.t,o.t);
+    }
+    {
+      std::vector<int64_t> xs{4,256}, gs{3,256};
+      D x=alloc(xs),g=alloc(gs),o=alloc(xs);
+      expectReject("拒绝 gate M 不匹配 [3,256]", x.t,g.t,o.t);
+    }
+    {
+      std::vector<int64_t> xs{4,256}, gs{4,2};
+      D x=alloc(xs),g=alloc(gs),o=alloc(xs);
+      expectReject("拒绝 gate N 非法 [4,2]", x.t,g.t,o.t);
+    }
+    {
+      std::vector<int64_t> xs{4,256}, gs{3,1};
+      D x=alloc(xs),g=alloc(gs),o=alloc(xs);
+      expectReject("拒绝广播 gate M 不匹配 [3,1]", x.t,g.t,o.t);
+    }
+    {
+      std::vector<int64_t> xs{4,256}, os{4,128};
+      D x=alloc(xs),g=alloc(xs),o=alloc(os);
+      expectReject("拒绝 out shape 不匹配", x.t,g.t,o.t);
+    }
+    {
+      std::vector<int64_t> xs{4,256};
+      D x=allocEx(xs,ACL_FLOAT,4),g=allocEx(xs,ACL_FLOAT,4),o=allocEx(xs,ACL_FLOAT,4);
+      expectReject("拒绝 fp32 dtype", x.t,g.t,o.t);
+    }
+    {
+      std::vector<int64_t> xs{4,256};
+      D x=alloc(xs),g=allocEx(xs,ACL_FLOAT,4),o=alloc(xs);
+      expectReject("拒绝 x/gate dtype 不一致", x.t,g.t,o.t);
+    }
+    {
+      std::vector<int64_t> xs{4,256};
+      D x=alloc(xs),g=alloc(xs),o=allocEx(xs,ACL_FLOAT,4);
+      expectReject("拒绝 out dtype 不一致", x.t,g.t,o.t);
+    }
+    {
+      std::vector<int64_t> xs{4,0};
+      D x=allocEx(xs,ACL_BF16,2),g=allocEx(xs,ACL_BF16,2),o=allocEx(xs,ACL_BF16,2);
+      expectReject("拒绝 N=0", x.t,g.t,o.t);
+    }
+    {
+      std::vector<int64_t> xs{0,128};
+      D x=allocEx(xs,ACL_BF16,2),g=allocEx(xs,ACL_BF16,2),o=allocEx(xs,ACL_BF16,2);
+      expectEmptyAccept("接受空 tensor 逐元素 [0,128]", x.t,g.t,o.t);
+    }
+    {
+      std::vector<int64_t> xs{0,128}, gs{0,1};
+      D x=allocEx(xs,ACL_BF16,2),g=allocEx(gs,ACL_BF16,2),o=allocEx(xs,ACL_BF16,2);
+      expectEmptyAccept("接受空 tensor 广播 [0,128]+[0,1]", x.t,g.t,o.t);
     }
   }
   if(g_err){printf("\nBENCH FAILED\n");return 1;}

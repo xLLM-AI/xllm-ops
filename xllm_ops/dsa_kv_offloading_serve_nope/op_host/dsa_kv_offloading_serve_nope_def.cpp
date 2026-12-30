@@ -72,11 +72,6 @@ class DsaKvOffloadingServeNope final : public OpDef {
         .DataType({ge::DT_BF16})
         .Format({ge::FORMAT_ND})
         .UnknownShapeFormat({ge::FORMAT_ND});
-    this->Output("encoded_slots")
-        .ParamType(REQUIRED)
-        .DataType({ge::DT_INT32})
-        .Format({ge::FORMAT_ND})
-        .UnknownShapeFormat({ge::FORMAT_ND});
     OpAICoreConfig config;
     config.DynamicCompileStaticFlag(true)
         .DynamicFormatFlag(false)

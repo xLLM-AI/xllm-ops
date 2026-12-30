@@ -363,7 +363,9 @@ S4 需要「按谓词生成递增下标并写到数据相关的位置」，本�
 
 ## 8. 约束与错误处理
 
-Host 侧 `BuildContract` 是唯一的契约检查点，infershape、tiling、binding 共用同一份逻辑：
+Host 侧 `BuildContract` 是共享的契约检查点，infershape 与 tiling 共用同一份逻辑；tiling
+在此基础上还会逐输入/输出复核 dtype、format 与 shape，任一检查失败都用 `OP_LOGE`
+打印期望值与实际值，避免非法输入落到 kernel 才表现为精度异常或 AI Core 错误。
 
 | 条件 | 结果 |
 | --- | --- |
@@ -376,6 +378,7 @@ Host 侧 `BuildContract` 是唯一的契约检查点，infershape、tiling、bin
 | `tau_val` / `tau_idx` 不是 `[E,B]` | `GRAPH_FAILED`（S3/S4） |
 | S4 其余输入形状与 `[E,S]`/`[S]` 不符 | `GRAPH_FAILED` |
 | dtype / format 非预期 | `GRAPH_FAILED` |
+| 输出 shape 与推导值不符（`[E,B]` / `[S]` / `[E,C]`） | `GRAPH_FAILED`（tiling 复核） |
 
 绑定层另有更早的 `TORCH_CHECK`（rank、`E` 范围、`seq_lengths` 求和、`tau_*` 形状），
 错误信息直接指出期望值，便于 Python 侧定位。

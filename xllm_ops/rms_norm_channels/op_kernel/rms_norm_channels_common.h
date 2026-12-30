@@ -25,4 +25,4 @@ constexpr uint32_t RMS_NORM_CHANNELS_TK_SINGLE_CHANNEL = 4001U;
 // Very short N: one SIMT warp per output position.
 constexpr uint32_t RMS_NORM_CHANNELS_TK_SIMT_WARP = 5001U;
 
-#endif // RMS_NORM_CHANNELS_COMMON_H
+#endif  // RMS_NORM_CHANNELS_COMMON_H

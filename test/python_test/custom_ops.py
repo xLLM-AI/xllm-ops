@@ -205,6 +205,10 @@ def ecr_token_routing_statistics_npu(prob, tau_val, tau_idx, seq_lengths=()):
         prob, tau_val, tau_idx, seq_lengths)
 
 
+def mega_moe_ec_router_npu(x, weight, weight_nz):
+    return custom_ops_lib.mega_moe_ec_router(x, weight, weight_nz)
+
+
 # moe_fused_add_topk (MoE fused sigmoid + group topk routing)
 def moe_fused_add_topk_npu(x, add_num, group_num, group_topk, top_n, top_k,
                            mapping_num=None, mapping_table=None,
@@ -225,6 +229,12 @@ def moe_fused_reducesum_div_npu(input):
 def replace_token_npu(forked_token_ids, last_step_output_token_ids):
     return custom_ops_lib.replace_token(forked_token_ids,
                                         last_step_output_token_ids)
+
+# rejection_sample (greedy or random speculative verification)
+def rejection_sample_npu(target_logits, draft_ids, draft_logits=None,
+                         uniforms=None, do_sample=None):
+    return custom_ops_lib.rejection_sample(
+        target_logits, draft_ids, draft_logits, uniforms, do_sample)
 
 
 def mtp_prepare_next_draft_npu(accepted_tokens, accepted_embeddings,
@@ -293,6 +303,18 @@ def add_rms_norm_bias_npu(x1, x2, gamma, beta=None, eps=1e-6):
     return custom_ops_lib.add_rms_norm_bias(x1, x2, gamma, beta, eps)
 
 
+# fused_matmul_add_rms_norm_bias: fused MatMul + AddRmsNormBias (bf16).
+#   x:[rows,hidden] or [batch,seq,hidden], weight:[columns,hidden],
+#   residual matching x leading dims + [columns], gamma:[columns],
+#   optional beta:[columns].
+#   Returns (y, rstd, x_out): y/x_out [rows,columns] bf16, rstd [rows,1] fp32
+#   (flattened rows = batch*seq for 3D input).
+def fused_matmul_add_rms_norm_bias_npu(x, weight, residual, gamma,
+                                       beta=None, eps=1e-6):
+    return custom_ops_lib.fused_matmul_add_rms_norm_bias(
+        x, weight, residual, gamma, beta, eps)
+
+
 # rms_norm_cast_va: RMSNorm + fp32 cast (dual output).
 #   rstd = 1/sqrt(mean(x^2, -1) + eps); y = x*rstd*gamma (input dtype);
 #   y_fp32 = y widened to fp32 (already-rounded result for MoE routing).
@@ -307,6 +329,17 @@ def gamma_add_rms_norm_npu(x1, x2, gamma, eps=1e-6,
         x1, x2, gamma, eps, add_gamma_offset)
 
 
+def add_gamma_add_rms_norm_npu(x1, x2, x3, gamma, eps=1e-6,
+                               add_gamma_offset=False):
+    return custom_ops_lib.add_gamma_add_rms_norm(
+        x1, x2, x3, gamma, eps, add_gamma_offset)
+
+
+# sigmoid_mul: out = x * sigmoid(gate), bf16 2-D, gate [M,N] or [M,1].
+def sigmoid_mul_npu(x, gate):
+    return custom_ops_lib.sigmoid_mul(x, gate)
+
+
 # split_qkv_norm_rope: fused SplitQKV + QK-RMSNorm + RoPE (NeoX half-split).
 #   qkv:[B,S,(Nq+2*Nk)*D+tail], gamma:[D], cos/sin:[B,S,rope_stride].
 #   Returns (q, k, v): BSND [B,S,H*D] or BNSD [B,H,S,D] when layout_bnsd=True.
@@ -317,6 +350,29 @@ def split_qkv_norm_rope_npu(qkv, q_gamma, k_gamma, cos, sin, num_q_heads,
     return custom_ops_lib.split_qkv_norm_rope(
         qkv, q_gamma, k_gamma, cos, sin, num_q_heads, num_kv_heads, eps,
         gqa_expand, layout_bnsd, kv_interleaved, rope_dim)
+
+
+# fused_qkv_rmsnorm_rope_pa_kv_cache: fused QKV projection + QK-RMSNorm + RoPE.
+#   x:[batch,seq,hidden], weight:[(q_heads+2*kv_heads)*128,hidden],
+#   q_gamma/k_gamma:[128], cos_sin_cache:[max_pos,2*rope_dim] fp32,
+#   positions:[batch*seq] or [batch,seq] int64,
+#   optional q_bias:[q_heads*128], k_bias:[kv_heads*128].
+#   Returns (q, k, v) flattened [batch*seq, q_heads*128] / [batch*seq, kv_heads*128].
+def fused_qkv_rmsnorm_rope_pa_kv_cache_npu(
+        x, weight, q_gamma, k_gamma, cos_sin_cache, positions, q_bias=None,
+        k_bias=None, q_heads=32, kv_heads=8, rope_dim=128, has_bias=0,
+        slot_mapping=None, key_cache=None, value_cache=None):
+    return custom_ops_lib.fused_qkv_rmsnorm_rope_pa_kv_cache(
+        x, weight, q_gamma, k_gamma, cos_sin_cache, positions, q_bias,
+        k_bias, q_heads, kv_heads, rope_dim, has_bias, slot_mapping,
+        key_cache, value_cache)
+
+
+# qkv_part_rmsnorm_rope: per-part QKV projection + post-processing.
+# x [1,rows,6144] bf16, weight [nCols,6144] bf16, gamma [128] bf16,
+# rope [rows,128] fp32 (0:64=cos, 64:128=sin), part 0=Q 1=K 2=V 3=gate.
+def qkv_part_rmsnorm_rope_npu(x, weight, gamma, rope, part):
+    return custom_ops_lib.qkv_part_rmsnorm_rope(x, weight, gamma, rope, part)
 
 
 def hc_pre_va_npu(
@@ -412,18 +468,28 @@ def hc_pre_inv_rms_npu(x, epsilon=1e-6):
     return custom_ops_lib.hc_pre_inv_rms(x, epsilon)
 
 
-# laser_attention: standard flash attention (BNSD layout), used by wan2.2.
-# The softmax statistics are FP32. The attention output is BF16 for BF16 Q/K
-# with FP16 V on A3, and FP32 for the same-dtype FP16 and BF16 signatures.
+# BSND takes unscaled BF16 Q/K/V and the ordinary attention scale on A3.
+# BNSD keeps its original dtype rules (FP32 output unless Q/K and V are mixed).
 def laser_attention_npu(query, key, value, scale_value, head_num,
                         input_layout="BNSD", atten_mask=None, alibi_mask=None,
                         drop_mask=None, keep_prob=1.0, pre_tokens=2147483647,
-                        next_tokens=1, is_high_precision=True):
+                        next_tokens=1, is_high_precision=True, return_lse=False):
+    """Return (lse, output). Request FP32 LSE for merging Ring blocks, otherwise lse is None."""
     return custom_ops_lib.laser_attention(
         query, key, value, atten_mask, alibi_mask, drop_mask,
         scale_value, head_num, input_layout, keep_prob, pre_tokens,
-        next_tokens, is_high_precision,
+        next_tokens, is_high_precision, return_lse,
     )
+
+
+# ring_attention_merge: one-shot merge of the partial attention outputs of ring
+# attention. partial_out [blocks, heads, padded_rows, cols] bf16 holds one
+# exp-sum-normalised output per K/V block, row_max and row_sum
+# [blocks, heads, padded_rows] fp32 their softmax statistics. Returns the merged
+# output [heads, padded_rows, cols] bf16; rows whose blocks are all empty
+# (row_max=-inf, row_sum=0) come out as zeros.
+def ring_attention_merge_npu(partial_out, row_max, row_sum):
+    return custom_ops_lib.ring_attention_merge(partial_out, row_max, row_sum)
 
 
 # x_flash_attention_infer: paged-KV flash-decoding attention (TND layout, causal mask).
@@ -615,6 +681,16 @@ def moe_grouped_matmul_npu(x, weight, group_list, transpose_weight=False):
     return custom_ops_lib.moe_grouped_matmul(x, weight, group_list, transpose_weight)
 
 
+# grouped_matmul_weight_nz_qwen: bf16 grouped matmul over a single FRACTAL_NZ
+# weight tensor, split_item=2 / group_type=0.
+# x:(M,K) bf16 ND, weight:(E,K,N) bf16 logical view of the NZ pack
+# (E,N/16,K/16,16,16), group_list:(G,) int64 (cumsum when group_list_type=0,
+# per-group token count when 1), y:(M,N) bf16.
+def grouped_matmul_weight_nz_qwen_npu(x, weight, group_list, group_list_type=0):
+    return custom_ops_lib.grouped_matmul_weight_nz_qwen(
+        x, weight, group_list, group_list_type)
+
+
 # index_group_matmul: int8 grouped matmul + dequant.
 # a:(M,K) int8, b:(G,K,N) int8, scale:(G,N) bf16, per_token_scale:(M,) float,
 # group_list:(G,) int64 cumulative offset. Output c:(M,N) bf16.
@@ -787,6 +863,47 @@ def dispatch_gmm_combine_decode_npu(x, expert_ids, gmm1_permuted_weight,
         shared_expert_num, shared_expert_rank_num, quant_mode, global_bs)
 
 
+# ==================== mc2 all-to-all + matmul operators (Ascend 910_93) ====================
+# These operators talk over the HCCL window of `group` (the HCCL comm name string), so the process group must
+# have run one collective before the first call. The xllm-ops implementations select the window direct-write
+# communicator with XLLM_A2AMM_WINCOMM=1.
+
+# alltoall_gate_matmul: y = (alltoall(x1) * gate) @ x2.
+#   x1 [rankSize * rows, headsPerRank * headDim], x2 [headsPerRank * headDim * rankSize, N],
+#   gate [rows, rankSize * headsPerRank]. out is written in place.
+def alltoall_gate_matmul_npu(x1, x2, gate, group, transpose_x2, heads_per_rank, head_dim, out):
+    return custom_ops_lib.alltoall_gate_matmul(
+        x1, x2, gate, group, transpose_x2, heads_per_rank, head_dim, out)
+
+
+# alltoall_gate_matmul_rmsnorm_gate_add: the operator above followed by the post-attention normalisation,
+#   h = residual + rmsnorm(y) * gate_table[ids], ffn_in = rmsnorm(h) * (1 + scale[ids]) + shift[ids].
+#   y, h, ffn_in are written in place.
+def alltoall_gate_matmul_rmsnorm_gate_add_npu(x1, x2, gate, residual, norm_weight, gate_table, next_weight,
+                                              scale, shift, ids, group, transpose_x2, heads_per_rank, head_dim,
+                                              epsilon, y, h, ffn_in):
+    return custom_ops_lib.alltoall_gate_matmul_rmsnorm_gate_add(
+        x1, x2, gate, residual, norm_weight, gate_table, next_weight, scale, shift, ids,
+        group, transpose_x2, heads_per_rank, head_dim, epsilon, y, h, ffn_in)
+
+
+# qkv_projection_rmsnorm_rope_gate: the unfused projection. The head counts are decoded from the weight shape.
+#   x [1, rows, hidden], weight [(qHeads + 2 * kvHeads) * headDim + qHeads, hidden]; q, k, v [rows, heads, headDim]
+#   and gate [1, rows, qHeads] are written in place.
+def qkv_projection_rmsnorm_rope_gate_npu(x, weight, q_gamma, k_gamma, rope, k_shift, q, k, v, gate):
+    return custom_ops_lib.qkv_projection_rmsnorm_rope_gate(
+        x, weight, q_gamma, k_gamma, rope, k_shift, q, k, v, gate)
+
+
+# qkv_projection_rmsnorm_rope_gate_alltoall: the operator above fused with the Ulysses head all-to-all.
+#   q, k, v come out in the resharded layout [rows * rankSize, heads / rankSize, headDim], gate unchanged.
+#   call_tag must differ from call to call.
+def qkv_projection_rmsnorm_rope_gate_alltoall_npu(x, weight, q_gamma, k_gamma, rope, group, world_size, k_shift,
+                                                  call_tag, q, k, v, gate):
+    return custom_ops_lib.qkv_projection_rmsnorm_rope_gate_alltoall(
+        x, weight, q_gamma, k_gamma, rope, group, world_size, k_shift, call_tag, q, k, v, gate)
+
+
 # ==================== standalone metadata ops ====================
 
 # sparse_attn_sharedkv_metadata: AICPU metadata op for sparse_attn_sharedkv.
@@ -851,3 +968,59 @@ def lightning_indexer_quant_metadata_npu(aslq, aslk,
         batch_size, max_seq_q, max_seq_k,
         layout_query, layout_key,
         sparse_count, sparse_mode, is_fd, pre_token, next_token, cmp_ratio)
+
+# fused_gated_inject_group_rms_norm: Zero-workspace gated residual inject + GroupRMSNorm.
+def fused_gated_inject_group_rms_norm_npu(
+    residual,
+    output,
+    gate,
+    weight,
+    epsilon=1e-6,
+    add_gamma_offset=True,
+):
+    return custom_ops_lib.fused_gated_inject_group_rms_norm(
+        residual,
+        output,
+        gate,
+        weight,
+        epsilon,
+        add_gamma_offset,
+    )
+
+# fused_gdn_conv_qkv_gate: Fused GDN causal Conv1d + SiLU + Q/K/V split + (g, beta) gate.
+def fused_gdn_conv_qkv_gate_npu(
+    qkv,
+    conv_weight,
+    conv_cache,
+    cu_seqlens,
+    conv_read_indices,
+    conv_write_indices,
+    initial_state,
+    a,
+    b,
+    a_log,
+    dt_bias,
+    key_dim,
+    value_dim,
+    compute_gate=True,
+    cache_col_offset=0,
+    inplace_cache=True,
+):
+    return custom_ops_lib.fused_gdn_conv_qkv_gate(
+        qkv,
+        conv_weight,
+        conv_cache,
+        cu_seqlens,
+        conv_read_indices,
+        conv_write_indices,
+        initial_state,
+        a,
+        b,
+        a_log,
+        dt_bias,
+        key_dim,
+        value_dim,
+        compute_gate,
+        cache_col_offset,
+        inplace_cache,
+    )

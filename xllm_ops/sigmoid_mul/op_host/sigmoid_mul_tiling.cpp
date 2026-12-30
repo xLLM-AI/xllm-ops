@@ -7,6 +7,7 @@
 #include "op_common/log/log.h"
 #include "op_common/op_host/util/math_util.h"
 #include "op_common/op_host/util/platform_util.h"
+#include "tiling/platform/platform_ascendc.h"
 #include "../op_kernel/sigmoid_mul_tiling_data.h"
 #include "../op_kernel/sigmoid_mul_tiling_key.h"
 
@@ -22,13 +23,16 @@ constexpr size_t WORKSPACE_NUM = 1;
 constexpr int64_t PER_CORE_FLOOR = 4096;    // flat: each core owns at least this many elements
 constexpr int64_t UB_BYTES_PER_ELEM = 18;   // bf16 x/gate/out (6 B) + fp32 xf/gf/zf (12 B)
 
-static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t* ubSize, int64_t* coreNum)
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t* ubSize, int64_t* coreNum,
+                                       bool* isA5)
 {
     static uint64_t cachedUb = 0;
     static int64_t cachedCores = 0;
+    static bool cachedIsA5 = false;
     if (cachedUb != 0 && cachedCores != 0) {
         *ubSize = cachedUb;
         *coreNum = cachedCores;
+        *isA5 = cachedIsA5;
         return ge::GRAPH_SUCCESS;
     }
     fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
@@ -38,8 +42,10 @@ static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t* u
     OP_CHECK_IF(*coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
     ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, *ubSize);
     OP_CHECK_IF(*ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    cachedIsA5 = (ascendcPlatform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950);
     cachedUb = *ubSize;
     cachedCores = *coreNum;
+    *isA5 = cachedIsA5;
     return ge::GRAPH_SUCCESS;
 }
 
@@ -91,7 +97,8 @@ static ge::graphStatus SigmoidMulTilingFunc(gert::TilingContext* context)
 {
     uint64_t ubSize;
     int64_t coreNum;
-    OP_CHECK_IF(GetPlatformInfo(context, &ubSize, &coreNum) != ge::GRAPH_SUCCESS,
+    bool isA5 = false;
+    OP_CHECK_IF(GetPlatformInfo(context, &ubSize, &coreNum, &isA5) != ge::GRAPH_SUCCESS,
                 OP_LOGE(context, "GetPlatformInfo error"), return ge::GRAPH_FAILED);
 
     int64_t totalIdx;
@@ -124,7 +131,20 @@ static ge::graphStatus SigmoidMulTilingFunc(gert::TilingContext* context)
     // budget the UB capacity at 128-element alignment to avoid over-committing UB.
     const int64_t VEC_ALIGN = 128;
     const int64_t bufNum = 2;
-    int64_t ubCapacity = FloorAlign(FloorDiv(static_cast<int64_t>(ubSize) / UB_BYTES_PER_ELEM, bufNum), VEC_ALIGN);
+    int64_t ubCapacity = 0;
+    if (isA5) {
+        // arch35 VF keeps fp32 intermediates in vector registers, so only the
+        // bf16 x/gate/out tensors are double-buffered: 3 * 2 * 2B = 12 B/elem.
+        const int64_t A5_UB_BYTES_PER_ELEM = 12;
+        const int64_t A5_UB_RESERVE = 4096;
+        int64_t usable = static_cast<int64_t>(ubSize) - A5_UB_RESERVE;
+        if (usable < 0) {
+            usable = static_cast<int64_t>(ubSize);
+        }
+        ubCapacity = FloorAlign(FloorDiv(usable, A5_UB_BYTES_PER_ELEM), VEC_ALIGN);
+    } else {
+        ubCapacity = FloorAlign(FloorDiv(static_cast<int64_t>(ubSize) / UB_BYTES_PER_ELEM, bufNum), VEC_ALIGN);
+    }
     if (ubCapacity < VEC_ALIGN) {
         ubCapacity = VEC_ALIGN;
     }
@@ -139,8 +159,30 @@ static ge::graphStatus SigmoidMulTilingFunc(gert::TilingContext* context)
         const int64_t rowsPerCore = CeilDiv(rows, blockDim);
         tiling->blockFactor = rowsPerCore;
         usedCoreNum = CeilDiv(rows, rowsPerCore);
-        int64_t tile = (ubCapacity < rowWidth) ? ubCapacity : rowWidth;
-        tiling->ubFactor = (tile < ubBlock) ? ubBlock : tile;
+        int64_t cap = ubCapacity;
+        if (isA5) {
+            // Broadcast also allocates the per-core gate slice (bf16 input + fp32 sigmoid).
+            int64_t gateVecLen = CeilAlign(rowsPerCore, VEC_ALIGN);
+            if (gateVecLen < VEC_ALIGN) {
+                gateVecLen = VEC_ALIGN;
+            }
+            const int64_t gateBytes = gateVecLen * (2 + 4);
+            int64_t usableBroadcast = static_cast<int64_t>(ubSize) - gateBytes - 2048;
+            if (usableBroadcast < 0) {
+                usableBroadcast = 0;
+            }
+            cap = FloorAlign(FloorDiv(usableBroadcast, static_cast<int64_t>(12)), VEC_ALIGN);
+            if (cap < VEC_ALIGN) {
+                cap = VEC_ALIGN;
+            }
+        }
+        if (isA5) {
+            // A5 kernel batches multiple narrow rows into one UB tile when ubFactor >= rowWidth.
+            tiling->ubFactor = cap;
+        } else {
+            int64_t tile = (cap < rowWidth) ? cap : rowWidth;
+            tiling->ubFactor = (tile < ubBlock) ? ubBlock : tile;
+        }
     } else {
         int64_t blockDim = CeilDiv(totalIdx, PER_CORE_FLOOR);
         if (blockDim > coreNum) {

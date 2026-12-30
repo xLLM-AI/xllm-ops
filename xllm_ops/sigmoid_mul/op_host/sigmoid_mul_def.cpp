@@ -37,6 +37,7 @@ public:
             .PrecisionReduceFlag(true);
         this->AICore().AddConfig("ascend910b", cfg);
         this->AICore().AddConfig("ascend910_93", cfg);
+        this->AICore().AddConfig("ascend950", cfg);
     }
 };
 OP_ADD(SigmoidMul);

@@ -77,6 +77,11 @@ class DsaKvOffloadingPlanNope final : public OpDef {
         .DataType({ge::DT_INT32})
         .Format({ge::FORMAT_ND})
         .UnknownShapeFormat({ge::FORMAT_ND});
+    this->Output("plan_slots")
+        .ParamType(REQUIRED)
+        .DataType({ge::DT_INT32})
+        .Format({ge::FORMAT_ND})
+        .UnknownShapeFormat({ge::FORMAT_ND});
     OpAICoreConfig config;
     config.DynamicCompileStaticFlag(true)
         .DynamicFormatFlag(false)

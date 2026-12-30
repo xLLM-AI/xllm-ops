@@ -309,3 +309,65 @@ def test_ecr_routing_normalize_compact_rejects_bad_lengths():
     with pytest.raises(RuntimeError):
         custom_ops.ecr_routing_normalize_compact_npu(
             prob, tau_val, tau_idx, sums, cnts, [8, 4], 0.5, 1e-9)
+
+
+def _compact_inputs(prob=None, sums_len=16):
+    device = torch.device("npu:0")
+    if prob is None:
+        prob = torch.zeros(2, 16, dtype=torch.float32, device=device)
+    tau_val = torch.zeros(2, 1, dtype=torch.float32, device=device)
+    tau_idx = torch.zeros(2, 1, dtype=torch.int32, device=device)
+    sums = torch.zeros(sums_len, dtype=torch.float32, device=device)
+    cnts = torch.zeros(sums_len, dtype=torch.float32, device=device)
+    return prob, tau_val, tau_idx, sums, cnts
+
+
+@pytest.mark.parametrize("bad_top_p", [0.0, -0.5, 1.5, float("nan")])
+def test_ecr_routing_normalize_compact_rejects_bad_top_p(bad_top_p):
+    """top_p outside (0, 1] is rejected by the tiling contract."""
+    try:
+        torch_npu.npu.set_device(0)
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"NPU device not available: {exc}")
+
+    with pytest.raises(RuntimeError):
+        custom_ops.ecr_routing_normalize_compact_npu(
+            *_compact_inputs(), [], bad_top_p, 1e-9)
+
+
+@pytest.mark.parametrize("bad_eps", [0.0, -1e-6, float("nan")])
+def test_ecr_routing_normalize_compact_rejects_bad_eps(bad_eps):
+    """eps must be finite and positive; zero/negative/nan is rejected."""
+    try:
+        torch_npu.npu.set_device(0)
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"NPU device not available: {exc}")
+
+    with pytest.raises(RuntimeError):
+        custom_ops.ecr_routing_normalize_compact_npu(
+            *_compact_inputs(), [], 0.5, bad_eps)
+
+
+def test_ecr_routing_normalize_compact_rejects_sums_shape():
+    """sums/cnts must be [S]; a short vector is rejected at tiling."""
+    try:
+        torch_npu.npu.set_device(0)
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"NPU device not available: {exc}")
+
+    with pytest.raises(RuntimeError):
+        custom_ops.ecr_routing_normalize_compact_npu(
+            *_compact_inputs(sums_len=15), [], 0.5, 1e-9)
+
+
+def test_ecr_routing_normalize_compact_rejects_int32_prob():
+    """prob must stay float32; an integer tensor must fail before the kernel."""
+    try:
+        torch_npu.npu.set_device(0)
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"NPU device not available: {exc}")
+
+    prob = torch.zeros(2, 16, dtype=torch.int32, device="npu:0")
+    with pytest.raises(RuntimeError):
+        custom_ops.ecr_routing_normalize_compact_npu(
+            *_compact_inputs(prob=prob), [], 0.5, 1e-9)
