@@ -12,8 +12,8 @@ CATLASS_DEVICE void overlapCombineRows(const EcArgs& p, uint32_t begin,
                                        AscendC::LocalTensor<int32_t> slots,
                                        AscendC::LocalTensor<float> weights) {
   using namespace AscendC;
-  const uint32_t local = ::mega_moe_ec::kExperts / p.ep;
-  constexpr uint32_t experts = ::mega_moe_ec::kExperts;
+  const uint32_t local = ec_dims::kExperts / p.ep;
+  constexpr uint32_t experts = ec_dims::kExperts;
   constexpr uint32_t d = modelDim, depth = 4, bytes = kExpertRowBytes;
   const uint32_t maxPosition = local * p.capacity;
   GlobalTensor<bfloat16_t> dst;
@@ -101,7 +101,7 @@ CATLASS_DEVICE void overlapCombineRows(const EcArgs& p, uint32_t begin,
 
 CATLASS_DEVICE void overlapOwnerRows(const EcArgs& p, uint32_t valid) {
   using namespace AscendC;
-  constexpr uint32_t experts = ::mega_moe_ec::kExperts;
+  constexpr uint32_t experts = ec_dims::kExperts;
   const uint32_t rows = p.rows, stride = p.stride, workers = p.workers;
   const uint32_t tile = overlapRowBatch(p);
   constexpr uint32_t block = 32 / sizeof(float);
@@ -228,9 +228,9 @@ CATLASS_DEVICE void overlapMergeOutputs(GM_ADDR routed, GM_ADDR shared,
     SetFlag<HardEvent::V_MTE2>(j);
     SetFlag<HardEvent::MTE3_V>(j);
   }
-  const uint32_t lane = batch * ::mega_moe_ec::kGateWidth;
+  const uint32_t lane = batch * ec_dims::kGateWidth;
   constexpr uint32_t start = 10 * bytes;
-  static_assert(start + 32 * ::mega_moe_ec::kGateWidth * 10 <= 125 * 1024);
+  static_assert(start + 32 * ec_dims::kGateWidth * 10 <= 125 * 1024);
   GlobalTensor<bfloat16_t> logits;
   logits.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(gates));
   LocalTensor<bfloat16_t> raw(TPosition::VECIN, start, lane);
@@ -243,9 +243,9 @@ CATLASS_DEVICE void overlapMergeOutputs(GM_ADDR routed, GM_ADDR shared,
     if (i % batch == 0) {
       // Gate GEMM stores one logit per padded row.
       uint32_t n =
-          (rows - row < batch ? rows - row : batch) * ::mega_moe_ec::kGateWidth;
+          (rows - row < batch ? rows - row : batch) * ec_dims::kGateWidth;
       PipeBarrier<PIPE_ALL>();
-      DataCopy(raw, logits[row * ::mega_moe_ec::kGateWidth], n);
+      DataCopy(raw, logits[row * ec_dims::kGateWidth], n);
       SetFlag<HardEvent::MTE2_V>(0);
       WaitFlag<HardEvent::MTE2_V>(0);
       Cast(prob, raw, RoundMode::CAST_NONE, n);
@@ -265,7 +265,7 @@ CATLASS_DEVICE void overlapMergeOutputs(GM_ADDR routed, GM_ADDR shared,
       SetFlag<HardEvent::V_S>(0);
       WaitFlag<HardEvent::V_S>(0);
     }
-    const float gate = prob.GetValue(i % batch * ::mega_moe_ec::kGateWidth);
+    const float gate = prob.GetValue(i % batch * ec_dims::kGateWidth);
     auto left = input[2 * j * d];
     auto right = input[(2 * j + 1) * d];
     auto out = output[j * d];

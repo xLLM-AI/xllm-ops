@@ -2,9 +2,9 @@
 // HCCL descriptors must retain the original symmetric addresses.
 #include "register/op_def_registry.h"
 namespace ops {
-class MegaMoeEcOverlap : public OpDef {
+class MegaMoeEc : public OpDef {
  public:
-  explicit MegaMoeEcOverlap(const char* name) : OpDef(name) {
+  explicit MegaMoeEc(const char* name) : OpDef(name) {
     auto tensor = [](auto& port, ge::DataType dtype = ge::DT_BF16) {
       port.ParamType(REQUIRED)
           .DataType({dtype})
@@ -35,9 +35,10 @@ class MegaMoeEcOverlap : public OpDef {
     config.DynamicCompileStaticFlag(true)
         .DynamicShapeSupportFlag(true)
         .ExtendCfgInfo("coreType.value", "AiCore")
-        .ExtendCfgInfo("opFile.value", "mega_moe_ec_overlap");
+        .ExtendCfgInfo("opFile.value", "mega_moe_ec");
     this->AICore().AddConfig("ascend910_93", config);
+    this->AICore().AddConfig("ascend950", config);
   }
 };
-OP_ADD(MegaMoeEcOverlap);
+OP_ADD(MegaMoeEc);
 }  // namespace ops

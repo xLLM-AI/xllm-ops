@@ -3,7 +3,7 @@
 #pragma once
 #include "register/tilingdata_base.h"
 namespace optiling {
-BEGIN_TILING_DATA_DEF(MegaMoeEcOverlapTilingData)
+BEGIN_TILING_DATA_DEF(MegaMoeEcTilingData)
 TILING_DATA_FIELD_DEF(uint64_t, sync);
 TILING_DATA_FIELD_DEF(uint64_t, ids);
 TILING_DATA_FIELD_DEF(uint64_t, packed);
@@ -25,5 +25,5 @@ TILING_DATA_FIELD_DEF(uint32_t, stride);
 TILING_DATA_FIELD_DEF(uint32_t, width);
 TILING_DATA_FIELD_DEF(uint32_t, tile);
 END_TILING_DATA_DEF;
-REGISTER_TILING_DATA_CLASS(MegaMoeEcOverlap, MegaMoeEcOverlapTilingData)
+REGISTER_TILING_DATA_CLASS(MegaMoeEc, MegaMoeEcTilingData)
 }  // namespace optiling

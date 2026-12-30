@@ -262,7 +262,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "mega_gdn_prefill_op"
         "mega_kda_prefill"
         "mega_kda_decode"
-        "mega_moe_ec_overlap"
+        "mega_moe_ec"
         "convert_kv_cache_format"
         "beam_search"
         "grouped_matmul_weight_nz_qwen"
@@ -361,6 +361,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "rms_norm_dynamic_quant"
         "inplace_partial_rotary_mul"
        # "dispatch_ffn_combine"   # A5中使用moe_mega算子替换
+        "mega_moe_ec"
         "dequant_swiglu_quant"  ## 已在 CANN 中内置，删除后会有精度问题，CANN内置见 aarch64-linux/include/aclnnop/aclnn_dequant_swiglu_quant.h
         "scatter_nd_update_v2"
 

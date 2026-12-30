@@ -5,7 +5,7 @@
 namespace {
 CATLASS_DEVICE void overlapPack(const EcArgs& p) {
   using namespace AscendC;
-  constexpr uint32_t block = 16, experts = ::mega_moe_ec::kExperts;
+  constexpr uint32_t block = 16, experts = ec_dims::kExperts;
   uint32_t rows = 256;
   while (rows > 16 &&
          (experts / block) * ((p.rows + rows - 1) / rows) < p.workers)
@@ -56,7 +56,7 @@ CATLASS_DEVICE void overlapGatherHostSlots(const EcArgs& p) {
   // 16-word transfer alignment. Size the ring for this rank's work.
   const uint32_t tiles = (words + maxTile - 1) / maxTile;
   const uint32_t tile = ((words + tiles - 1) / tiles + 15) & ~15u;
-  const uint32_t units = tiles * ::mega_moe_ec::kExperts;
+  const uint32_t units = tiles * ec_dims::kExperts;
   const uint32_t depth = units > p.workers ? 2 : 1;
   GlobalTensor<bfloat16_t> src, dst;
   src.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(p.positions));
@@ -73,7 +73,7 @@ CATLASS_DEVICE void overlapGatherHostSlots(const EcArgs& p) {
     const uint32_t left = words - start;
     const uint32_t source = (e * p.ep + owner) * words + start;
     const uint32_t target =
-        (peer * (::mega_moe_ec::kExperts / p.ep) + e) * words + start;
+        (peer * (ec_dims::kExperts / p.ep) + e) * words + start;
     WaitFlag<HardEvent::MTE3_MTE2>(slot);
     get.copy(dst[target], src[source], left < tile ? left : tile, buf[slot * tile], slot,
         peer);

@@ -39,7 +39,7 @@ CATLASS_DEVICE void BuildPositions(GM_ADDR ids,
   PipeBarrier<PIPE_V>();
 
   const uint32_t tiles = (stride + tile - 1) / tile;
-  for (uint32_t task = GetBlockIdx(); task < ::mega_moe_ec::kExperts * tiles;
+  for (uint32_t task = GetBlockIdx(); task < ec_dims::kExperts * tiles;
        task += workers) {
     const uint32_t slice = task / tiles;
     const uint32_t start = task % tiles * tile;
