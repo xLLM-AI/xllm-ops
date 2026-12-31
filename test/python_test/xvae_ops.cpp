@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "xvae_ops.h"
 
+#include <torch_npu/csrc/aten/CustomFunctions.h>
+
 #include "pytorch_npu_helper.hpp"
 
 namespace {
@@ -47,12 +49,28 @@ aclTensor* ConvertType(const Tile& view) {
 }  // namespace
 
 void register_xvae_ops(pybind11::module_& m) {
+  m.def("xvae_join_history",
+        [](const Tensor& x,
+           const Tensor& top,
+           const Tensor& bottom,
+           const Tensor& past,
+           const Tensor& y) {
+          EXEC_NPU_CMD(aclnnXvaeJoinHistory, x, top, bottom, past, y);
+        });
+  m.def("xvae_rms_norm_silu",
+        [](const Tensor& x, const Tensor& gamma, const Tensor& y) {
+          EXEC_NPU_CMD(aclnnXvaeRmsNormSilu, x, gamma, y);
+        });
   m.def("xvae_conv",
         [](const Tensor& x,
            const Tensor& weight,
            const Tensor& bias,
            const Tensor& y) {
           TORCH_CHECK(x.dim() == 5);
+          if (weight.dim() == 7) {
+            EXEC_NPU_CMD(aclnnXvaeConv, x, weight, bias, y);
+            return;
+          }
           const auto frames = x.size(2) - 2;
           TORCH_CHECK(frames == 24 || frames == 8 || frames == 1,
                       "Invalid input length");
@@ -76,6 +94,11 @@ void register_xvae_ops(pybind11::module_& m) {
         });
   m.def("xvae_pack_rgb",
         [](const Tensor& x, const Tensor& index, const Tensor& out) {
+          if (at_npu::native::custom_ops::get_npu_format(x) !=
+              ACL_FORMAT_NDC1HWC0) {
+            EXEC_NPU_CMD(aclnnXvaePackRgb, x, index, out);
+            return;
+          }
           const Tile x_view{&x};
           EXEC_NPU_CMD(aclnnXvaePackRgb, x_view, index, out);
         });

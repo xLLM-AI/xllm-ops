@@ -32,7 +32,17 @@ __aicore__ inline void packed_rgb(GM_ADDR x,
   DataCopy(ix, table, L);
   PipeBarrier<PIPE_ALL>();
   for (int i = GetBlockIdx(); i < rows; i += GetBlockNum()) {
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510
+    // Read one row from each NCDHW plane into the common gather buffer.
+    DataCopyPad(
+        in,
+        src[i * stride],
+        DataCopyExtParams{
+            12, uint32_t(stride * 2), uint32_t((rows - 1) * stride * 2), 0, 0},
+        DataCopyPadExtParams<BF>{false, 0, 0, 0});
+#else
     DataCopy(in, src[i * stride * 16], stride * 16);
+#endif
     PipeBarrier<PIPE_ALL>();
     Gather(order.ReinterpretCast<uint16_t>(),
            in.ReinterpretCast<uint16_t>(),
