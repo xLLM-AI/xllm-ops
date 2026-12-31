@@ -55,16 +55,28 @@ extern "C" __global__ __aicore__ void xvae_conv(GM_ADDR input,
     const uint32_t stripes = data.stripes;
     const uint32_t frame = GetBlockIdx() / stripes;
     const uint32_t stripe = GetBlockIdx() % stripes;
-    const uint32_t begin = stripe * tile.orgHo / stripes;
-    const uint32_t end = (stripe + 1) * tile.orgHo / stripes;
-    // NDC1HWC0 keeps the full plane stride. Adjacent stripes share two
-    // input rows and write disjoint output rows.
+    // Split the linear output-M range on 16-row fractal boundaries so that
+    // short batches balance across cores even when orgWo is not a multiple
+    // of the L0 tile width.
+    const uint32_t totalM = tile.orgHoxWo;
+    const uint32_t totalFrac = (totalM + 15) / 16;
+    const uint32_t baseFrac = totalFrac / stripes;
+    const uint32_t extraFrac = totalFrac % stripes;
+    const uint32_t fracStart =
+        stripe * baseFrac + (stripe < extraFrac ? stripe : extraFrac);
+    const uint32_t fracLen = baseFrac + (stripe < extraFrac ? 1 : 0);
+    const uint32_t begin = fracStart * 16 < totalM ? fracStart * 16 : totalM;
+    const uint32_t end = (fracStart + fracLen) * 16 < totalM
+                             ? (fracStart + fracLen) * 16
+                             : totalM;
+    // NDC1HWC0 keeps the full plane stride. M-blocks may start mid-row, so
+    // the input base is rounded down to the containing input row.
     x.SetGlobalBuffer((__gm__ BF*)input + frame * tile.orgCi * tile.orgHixWi +
-                      begin * tile.orgWi * 16);
+                      (begin / tile.orgWo) * tile.orgWi * 16);
     w.SetGlobalBuffer((__gm__ BF*)weight);
     b.SetGlobalBuffer((__gm__ float*)bias);
     y.SetGlobalBuffer((__gm__ BF*)output + frame * tile.orgCo * tile.orgHoxWo +
-                      begin * tile.orgWo * 16);
+                      begin * 16);
     // Conv3D::Init reads the current pipe via GetTPipePtr(). Keep the
     // binding explicit on A3 when the tiling comes from the ACLNN kernel.
     if (GetTPipePtr() != &pipe) return;
@@ -72,8 +84,8 @@ extern "C" __global__ __aicore__ void xvae_conv(GM_ADDR input,
     op.SetInput(x);
     op.SetWeight(w);
     op.SetBias(b);
-    op.SetSingleOutputShape(tile.orgCo, 1, (end - begin) * tile.orgWo);
-    op.SetInputStartPosition(0, begin * tile.orgWo);
+    op.SetSingleOutputShape(tile.orgCo, 1, end - begin);
+    op.SetInputStartPosition(0, begin);
     op.IterateAll(y);
     op.End();
   }
