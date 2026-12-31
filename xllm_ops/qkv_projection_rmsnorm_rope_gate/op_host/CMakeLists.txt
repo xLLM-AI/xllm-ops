@@ -5,10 +5,19 @@ if (BUILD_OPEN_PROJECT)
     target_sources(op_host_aclnn PRIVATE qkv_projection_rmsnorm_rope_gate_def.cpp)
 endif ()
 
+string(TOLOWER "${SOC_VERSION};${ASCEND_COMPUTE_UNIT}" _qkv_target)
+if(_qkv_target MATCHES "ascend950|ascend310p5")
+    set(_qkv_options -DCATLASS_ARCH=3510
+        -mllvm -cce-aicore-dcci-before-kernel-end=false)
+else()
+    set(_qkv_options -DCATLASS_ARCH=2201)
+endif()
+
 add_ops_compile_options(
     OP_NAME QkvProjectionRmsnormRopeGate
     OPTIONS
-        -DCATLASS_ARCH=2201
+        ${_qkv_options}
+        -I${OPS_XLLM_COMMON_INC}/kernel
         -I${CMAKE_CURRENT_LIST_DIR}/../op_kernel/private_include
         -I${CANN_3RD_LIB_PATH}/catlass/include
         -Wno-deprecated-declarations

@@ -4,6 +4,9 @@
 #include <cstdint>
 
 #include "kernel_operator.h"
+#if CATLASS_ARCH == 3510
+#include "adv_api/hccl/hccl.h"
+#endif
 
 // Shared-memory window access for the all-to-all fused into QkvProjectionRmsnormRopeGateAlltoall.
 // Every rank writes the heads it produces for a peer straight into that peer's HCCL window; the
@@ -26,10 +29,12 @@
 // The context layout is that of mc2's window_communicator.h (route B).
 namespace qkva2a {
 
-// HCCL context layout of CANN 9.0 on SoCs other than 910B (V2 layout; read from the 9.0.0 toolkit,
-// later releases were not checked): the local window is localWindowsIn; the window of
-// remote rank r is remoteRes[r].nextDevicePtr->windowsIn, with remoteRes at rWinStart bytes
-// past the context.
+#if CATLASS_ARCH == 3510
+using HcclOpResParam = AscendC::HcclCombineOpParam;
+#else
+// A3 V2 context: the local window is localWindowsIn; the window of
+// remote rank r is remoteRes[r].nextDevicePtr->windowsIn, with remoteRes at
+// rWinStart bytes past the context.
 struct RankRelation {
   uint32_t remoteUsrRankId;
   uint32_t remoteWorldRank;
@@ -54,9 +59,10 @@ struct HcclOpResParam {
   uint64_t localWindowsExp;
   uint32_t rWinStart;
 };
+#endif
 
 constexpr int32_t kMaxRanks = 16;      // the tiling accepts 2, 4, 8 or 16 ranks
-constexpr int32_t kVectorBlocks = 48;  // MIX_AIC_1_2 over 24 cubes
+constexpr int32_t kVectorBlocks = 2 * qkvrg::kMaxCubeBlocks;
 // Tokens: one block per Vector block of every rank, in two areas of every window. A rank's
 // blocks announce, into every peer's window, "my data of the chunk is in your window" (data) and
 // "I have copied your data of the chunk out" (consumed).
@@ -96,10 +102,7 @@ constexpr uint32_t kLongWaitSpins = 400000;
 
 class Window {
  public:
-  // Reads the HCCL context. Every vector block calls it. False when the context cannot be used,
-  // in which case all communication is skipped. `tag` labels this call's tokens: the host passes
-  // the same value on every rank, a per-process number that differs from call to call, so that
-  // tokens left behind by a previous process or by the previous call are never taken for new ones.
+  // Every vector block resolves its peer windows before publishing any data.
   __aicore__ inline bool Init(int32_t tag) {
     index_ = AscendC::GetBlockIdx();
     count_ = AscendC::GetBlockNum() * 2;  // MIX_AIC_1_2: both vector sub-blocks of every cube
@@ -116,6 +119,19 @@ class Window {
     }
     window_size_ = param->winSize;
     flag_base_ = window_size_ > kFlagAreaBytes ? window_size_ - kFlagAreaBytes : 0;
+#if CATLASS_ARCH == 3510
+    if (rank_ >= ranks_) {
+      return false;
+    }
+    // A5 AIV full mesh exposes the local and peer windows in rank order.
+    for (int32_t r = 0; r < ranks_; ++r) {
+      if (param->windowsIn[r] == 0) {
+        return false;
+      }
+      remote_[r] = reinterpret_cast<__gm__ bfloat16_t*>(param->windowsIn[r]);
+    }
+    own_ = remote_[rank_];
+#else
     own_ = reinterpret_cast<__gm__ bfloat16_t*>(param->localWindowsIn);
     auto* remote_res = reinterpret_cast<__gm__ RemoteResPtr*>(
         reinterpret_cast<uintptr_t>(param) + param->rWinStart);
@@ -130,6 +146,7 @@ class Window {
           relation != nullptr && (reinterpret_cast<uintptr_t>(relation) >> 40) == 0x12ULL;
       remote_[r] = plausible ? reinterpret_cast<__gm__ bfloat16_t*>(relation->windowsIn) : nullptr;
     }
+#endif
     if (own_ == nullptr || flag_base_ <= 2 * kTokenAreaBytes) {
       return false;
     }
@@ -174,7 +191,7 @@ class Window {
   // only when that row is the marker of this call, this chunk and this kind. The marker is read
   // on its own; nothing is read from the start of the block, which lands before its end and
   // could already be the new token while the end is still the previous one.
-  // The blocks split the peers; `tokens` is 48 markers of 32 bytes of UB.
+  // The blocks split the peers; `tokens` is one 32-byte UB marker per active block.
   __aicore__ inline void WaitTokens(TokenKind kind, int32_t chunk,
                                     const AscendC::LocalTensor<int32_t>& tokens) {
     AscendC::SyncAll<true>();
@@ -187,9 +204,9 @@ class Window {
       const uint64_t first =
           (static_cast<uint64_t>(kind) * kTokenAreaBlocks + source * kVectorBlocks) * kTokenWords;
       // The last 32 bytes of every token block, its terminal marker: one strided copy reads the
-      // markers of all 48 blocks of the source at once.
+      // markers of all active blocks of the source at once.
       const AscendC::DataCopyParams markers{
-          static_cast<uint16_t>(kVectorBlocks), 1,
+          static_cast<uint16_t>(ActiveBlocks()), 1,
           static_cast<uint16_t>((kTokenWords - kTokenTailWords) * sizeof(int32_t) / 32), 0};
       uint32_t spins = 0;
       while (true) {
@@ -197,7 +214,7 @@ class Window {
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
         bool complete = true;
-        for (int32_t b = 0; b < kVectorBlocks && complete; ++b) {
+        for (int32_t b = 0; b < ActiveBlocks() && complete; ++b) {
           for (int32_t i = 0; i < static_cast<int32_t>(kTokenCodeWords); ++i) {
             complete = complete && tokens.GetValue(b * kTokenTailWords + i) == code;
           }
@@ -235,7 +252,7 @@ class Window {
 
   // Whether the tokens of kind `kind` of chunk `chunk` of one source are in this rank's window:
   // the check that WaitTokens repeats, done once, without any synchronization. `peer` counts the
-  // sources without this rank; `tokens` is 48 markers of 32 bytes of UB.
+  // sources without this rank; `tokens` is one 32-byte UB marker per active block.
   // Without the per-chunk handshake a block goes on announcing later chunks into the same token
   // block, so a token of a later chunk of the same kind also counts: the source is then at least
   // as far as chunk `chunk`.
@@ -246,7 +263,7 @@ class Window {
     const uint64_t first =
         (static_cast<uint64_t>(kind) * kTokenAreaBlocks + source * kVectorBlocks) * kTokenWords;
     const AscendC::DataCopyParams markers{
-        static_cast<uint16_t>(kVectorBlocks), 1,
+        static_cast<uint16_t>(ActiveBlocks()), 1,
         static_cast<uint16_t>((kTokenWords - kTokenTailWords) * sizeof(int32_t) / 32), 0};
     AscendC::GlobalTensor<int32_t> own;
     own.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(own_));
@@ -254,7 +271,7 @@ class Window {
     AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
     AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(EVENT_ID6);
     bool complete = true;
-    for (int32_t b = 0; b < kVectorBlocks && complete; ++b) {
+    for (int32_t b = 0; b < ActiveBlocks() && complete; ++b) {
       for (int32_t i = 0; i < static_cast<int32_t>(kTokenCodeWords); ++i) {
         const int32_t word = tokens.GetValue(b * kTokenTailWords + i);
         complete = complete && (word & 1) == (code & 1) && word >= code;
@@ -308,6 +325,15 @@ class Window {
   __aicore__ inline int32_t rank() const { return rank_; }
   __aicore__ inline int32_t ranks() const { return ranks_; }
   __aicore__ inline int32_t index() const { return index_; }
+  // Window offsets use the maximum block count. Only launched blocks post markers.
+  __aicore__ inline int32_t ActiveBlocks() const {
+#if CATLASS_ARCH == 3510
+    return count_;
+#else
+    return kVectorBlocks;
+#endif
+  }
+
   __aicore__ inline int32_t count() const { return count_; }
 
   // Writes the context fields into `debug` as int32 words (block 0 only, diagnostics only).
@@ -335,6 +361,7 @@ class Window {
     for (int32_t i = 0; i < 48; ++i) {
       Store(&words[64 + i], raw[i]);
     }
+#if CATLASS_ARCH != 3510
     const uint32_t remote_start =
         reinterpret_cast<__gm__ HcclOpResParam*>(context_)->rWinStart;
     if (remote_start < (1U << 20)) {
@@ -344,6 +371,7 @@ class Window {
         Store(&words[128 + i], remote_res[i]);
       }
     }
+#endif
   }
 
   // Token block of Vector block `block` of rank `source`, as written into the `kind` area of

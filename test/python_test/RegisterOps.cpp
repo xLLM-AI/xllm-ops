@@ -22,8 +22,9 @@ limitations under the License.
 
 #include "acl/acl_rt.h"
 #include "mega_kda_ops.h"
-#include "xvae_ops.h"
 #include "pytorch_npu_helper.hpp"
+#include "torch_npu/csrc/core/npu/NPUFormat.h"
+#include "xvae_ops.h"
 
 void select_unshared_kv_impl_npu(
     const at::Tensor& beam_index,
@@ -3261,6 +3262,34 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> alltoall_gate_matmul_rmsnorm_gate
   return std::make_tuple(y, h, ffn_in);
 }
 
+// The generic test adapter labels every 2-D tensor ND. Preserve the NZ
+// descriptor for QKV weights without changing conversion for other operators.
+struct QkvWeight {
+  const at::Tensor& tensor;
+};
+
+inline aclTensor* ConvertType(const QkvWeight& input) {
+  const auto& tensor = input.tensor;
+  if (at_npu::native::get_npu_format(tensor) != ACL_FORMAT_FRACTAL_NZ) {
+    return ::ConvertType(tensor);
+  }
+  TORCH_CHECK(tensor.dim() == 2 && tensor.scalar_type() == at::kBFloat16 &&
+                  tensor.storage_offset() == 0 && tensor.is_contiguous(),
+              "QKV requires a contiguous 2-D BF16 NZ weight");
+  static const auto create = GET_OP_API_FUNC(aclCreateTensor);
+  TORCH_CHECK(create != nullptr, "aclCreateTensor is unavailable");
+  const auto storage = at_npu::native::get_npu_storage_sizes(tensor);
+  return create(tensor.sizes().data(),
+                2,
+                ACL_BF16,
+                tensor.strides().data(),
+                0,
+                ACL_FORMAT_FRACTAL_NZ,
+                storage.data(),
+                storage.size(),
+                tensor.storage().mutable_data());
+}
+
 // qkv_projection_rmsnorm_rope_gate (aclnnQkvProjectionRmsnormRopeGate): the unfused projection; the head counts
 // are decoded from the weight shape. q, k, v [rows, heads, headDim] and gate [1, rows, qHeads] are in-place.
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> qkv_projection_rmsnorm_rope_gate_impl_npu(
@@ -3273,9 +3302,21 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> qkv_projection_rmsnor
     at::Tensor& q,
     at::Tensor& k,
     at::Tensor& v,
-    at::Tensor& gate) {
+    const c10::optional<at::Tensor>& gate_output) {
   int64_t shift = k_shift;
-  EXEC_NPU_CMD(aclnnQkvProjectionRmsnormRopeGate, x, weight, q_gamma, k_gamma, rope, shift, q, k, v, gate);
+  auto gate = gate_output.value_or(at::Tensor{});
+  QkvWeight packed{weight};
+  EXEC_NPU_CMD(aclnnQkvProjectionRmsnormRopeGate,
+               x,
+               packed,
+               q_gamma,
+               k_gamma,
+               rope,
+               shift,
+               q,
+               k,
+               v,
+               gate);
   return std::make_tuple(q, k, v, gate);
 }
 
@@ -3303,8 +3344,21 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> qkv_projection_rmsnor
   int64_t ws = world_size;
   int64_t shift = k_shift;
   int64_t tag = call_tag;
-  EXEC_NPU_CMD(aclnnQkvProjectionRmsnormRopeGateAlltoall, x, weight, q_gamma, k_gamma, rope, group_ptr, ws, shift,
-               tag, q, k, v, gate);
+  QkvWeight packed{weight};
+  EXEC_NPU_CMD(aclnnQkvProjectionRmsnormRopeGateAlltoall,
+               x,
+               packed,
+               q_gamma,
+               k_gamma,
+               rope,
+               group_ptr,
+               ws,
+               shift,
+               tag,
+               q,
+               k,
+               v,
+               gate);
   return std::make_tuple(q, k, v, gate);
 }
 
