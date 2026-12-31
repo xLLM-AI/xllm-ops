@@ -62,7 +62,7 @@ extern "C" __global__ __aicore__ void laser_attention(
         }
         if ASCEND_IS_AIV {
             ops::laser_attention::arch35::CallLaserAttentionArch35Aiv<DTYPE_VALUE, DTYPE_ATTENTION_OUT>(
-                attention_out_gm, tilingDataPtr);
+                attention_out_gm, softmax_log_max_sum_gm, tilingDataPtr);
         }
         AscendC::PipeBarrier<PIPE_ALL>();
     }

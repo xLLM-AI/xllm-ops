@@ -4,11 +4,14 @@
  * scheme (CV direct path + FA2 online softmax), simplified for laser to a
  * fixed 128-row q tile.
  *
- * Deep-pipeline constants: the AIC leads the softmax by 2 QK beats, L0B
+ * Synchronous AIC/AIV beat scheduling: LA_QK_LEAD = 0 and LA_S_RING = 1.
+ * Mode-4 cross-core flags are event registers (not counting semaphores): any
+ * QK issue-ahead makes the AIC set S_READY / PV_READY for a later beat before
+ * the AIV has consumed the current one, so repeated sets to the same flag id
+ * collapse into one event and the AIV reads stale PV / S UB slots. The rings
+ * P(L1)=4 / K=3 / V=2 / P(UB)=2 / PV=2 / dm=2 remain for MTE overlap; L0B
  * uses one shared 2 x 32 KB parity slot pair, L0C is fully used (S and PV
- * each 2 x 64 KB parity slots), the handshake rings run S=3 / P(L1)=4 /
- * K=3 / V=2 with per-slot paired events, and the dm/gm/lsum broadcast rows
- * use one 32 B unit per row.
+ * each 2 x 64 KB parity slots), and dm/gm/lsum rows use one 32 B unit per row.
  */
 #ifndef LASER_ATTENTION_ARCH35_COMMON_H
 #define LASER_ATTENTION_ARCH35_COMMON_H
@@ -35,15 +38,15 @@ constexpr uint32_t LA_KV_BLOCKS = LA_KV_TILE / LA_BLOCK_CUBE;
 // ---- Ring depths ----
 constexpr uint32_t LA_K_L1_SLOTS = 3;   // K panels prefetched 3 beats ahead
 constexpr uint32_t LA_V_L1_SLOTS = 2;   // V panels prefetched 2 beats ahead
-constexpr uint32_t LA_QK_LEAD = 2;      // AIC issues QK(i+2) ahead of PV(i)
-constexpr uint32_t LA_S_RING = 3;       // S UB slots (QK leads softmax by 2 beats)
+constexpr uint32_t LA_QK_LEAD = 0;      // no QK issue-ahead: mode-4 flags are event registers
+constexpr uint32_t LA_S_RING = 1;       // S UB slot follows QK lead (1)
 constexpr uint32_t LA_P_RING = 4;       // P L1 slots (softmax leads PV)
 constexpr uint32_t LA_P_UB_SLOTS = 2;   // P UB slots (MTE3 overlaps next softmax)
 constexpr uint32_t LA_PV_RING = 2;      // PV UB slots
 constexpr uint32_t LA_S_PARITY = 2;     // L0C S slots (2 x 64 KB, beat parity)
 constexpr uint32_t LA_PV_PARITY = 2;    // L0C PV slots (2 x 64 KB, pSeq parity)
 constexpr uint32_t LA_B2_PARITY = 2;    // L0B QK/PV shared slots (2 x 32 KB)
-constexpr uint32_t LA_DM_SLOTS = 1;     // dm written/read on the V pipe only: in-order
+constexpr uint32_t LA_DM_SLOTS = 2;     // dm(pseq) is read by OUpdateBeat(pseq-1) after SoftmaxRows(pseq)
 
 // ---- Cross-core flag ids (mode 4 intra block, ids split per sub) ----
 // Both sides reference each sub through the same two literal expressions
@@ -85,9 +88,9 @@ constexpr uint32_t LA_A_ELEMS = LA_R * LA_HEAD_DIM;  // 16384
 constexpr uint32_t LA_B_ELEMS = LA_KV_TILE * LA_HEAD_DIM;
 
 // ---- AIV-side UB layout (byte offsets; both subs share offsets) ----
-// 96K S + 32K P + 32K O + 64K PV + 3 x 2K dm/gm/lsum + 2 x 1K mask = 232 KB.
+// 96K S + 32K P + 32K O + 64K PV + (2+1+1) x 2K dm/gm/lsum + 2 x 1K mask = 234 KB.
 constexpr uint32_t LA_S_SLOT_BYTES = LA_SUB_ROWS * LA_HEAD_DIM * sizeof(float); // 32 KB
-constexpr uint32_t LA_UB_S = 0;                       // S ring: 3 x 32 KB
+constexpr uint32_t LA_UB_S = 0;                       // S ring: 1 x 32 KB
 constexpr uint32_t LA_UB_P = LA_UB_S + LA_S_RING * LA_S_SLOT_BYTES;  // P: 2 x 16 KB
 constexpr uint32_t LA_P_UB_SLOT_BYTES = LA_SUB_ROWS * LA_HEAD_DIM * 2; // 16 KB
 constexpr uint32_t LA_UB_O = LA_UB_P + LA_P_UB_SLOTS * LA_P_UB_SLOT_BYTES; // O_run: 32 KB
@@ -101,7 +104,7 @@ constexpr uint32_t LA_UB_ROWM = LA_UB_DM + LA_DM_SLOTS * LA_DM_BYTES;  // gm: 2 
 constexpr uint32_t LA_UB_LSUM = LA_UB_ROWM + LA_DM_BYTES;              // lsum: 2 KB
 constexpr uint32_t LA_UB_MASK = LA_UB_LSUM + LA_DM_BYTES;              // P clamp mask: 1 KB
 constexpr uint32_t LA_UB_MASKB = LA_UB_MASK + 1024;                    // max-pass mask: 1 KB
-constexpr uint32_t LA_UB_TOTAL = LA_UB_MASKB + 1024;  // 232 KB < 248 KB (npu_arch_3510)
+constexpr uint32_t LA_UB_TOTAL = LA_UB_MASKB + 1024;  // 234 KB < 248 KB (npu_arch_3510)
 
 // ---- Numeric constants ----
 constexpr float LA_MINV = -3.4e38f;

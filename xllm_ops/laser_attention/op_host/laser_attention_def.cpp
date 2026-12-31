@@ -109,7 +109,7 @@ public:
         a5.Input("alibi_mask").ParamType(OPTIONAL).DataType(qk).Format(nd);
         a5.Input("drop_mask").ParamType(OPTIONAL).DataType(
             {ge::DT_UINT8, ge::DT_UINT8, ge::DT_UINT8, ge::DT_UINT8}).Format(nd);
-        a5.Output("softmax_log_max_sum").ParamType(REQUIRED).DataType(
+        a5.Output("softmax_log_max_sum").ParamType(OPTIONAL).DataType(
             {ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT}).Format(nd);
         a5.Output("attention_out").ParamType(REQUIRED).DataType(out).Format(nd);
         this->AICore().AddConfig("ascend950", a5);

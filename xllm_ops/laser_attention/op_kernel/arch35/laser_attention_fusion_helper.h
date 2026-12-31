@@ -26,11 +26,11 @@ __aicore__ inline void CallLaserAttentionArch35Aic(GM_ADDR query, GM_ADDR key, G
 }
 
 template <class TV, class TOUT>
-__aicore__ inline void CallLaserAttentionArch35Aiv(GM_ADDR attnOut,
+__aicore__ inline void CallLaserAttentionArch35Aiv(GM_ADDR attnOut, GM_ADDR lse,
                                                    const __gm__ LaserAttentionArch35TilingData* tilingDataPtr)
 {
     LaAiv<TV, TOUT> op;
-    op.Init(tilingDataPtr, attnOut);
+    op.Init(tilingDataPtr, attnOut, lse);
     op.Process();
 }
 

@@ -16,12 +16,16 @@
  *     A3 formulas and the AIV clamps each beat's softmax to it.
  *
  * Pipeline per task (one AIC + two AIV subs, 64 rows per sub),
- * deep-pipeline form (QK lead = 2):
- *   prologue:  QK(0), QK(1)
- *   steady i:  QK(i+2)  [SplitB/Mmad/Fixpipe issued before PV(i)'s P wait]
- *              PV(i)    [WaitPReady -> SplitA/SplitB -> Mmad -> Fixpipe]
+ * beat-synchronous form (QK lead = 0):
+ *   steady i:  QK(i)  [SplitB/Mmad/Fixpipe -> S_READY]
+ *              PV(i)  [WaitPReady -> SplitA/SplitB -> Mmad -> Fixpipe]
  *   drain:     S_FREE x min(loops, S_RING), PV_FREE x min(loops, PV_RING)
- * The AIC hides softmax(i) under QK(i+2)+PV(i) pipe traffic. Slots:
+ * Mode-4 cross-core flags are event registers rather than counting
+ * semaphores: any QK issue-ahead makes the AIC set S_READY / PV_READY for a
+ * later beat before the AIV consumed the current beat's event, collapsing
+ * repeated sets into one and letting the AIV read an unready S/PV UB slot.
+ * Keeping the AIC and AIV on the same beat preserves one-to-one flag alternation
+ * (WriteLse's extra epilogue work otherwise exposes the race frequently). Slots:
  *   - L0B: one shared parity pair (2 x 32 KB); the slot of beat b is b & 1,
  *     so a SplitB only waits the M_MTE1 credit from the same-parity Mmad
  *     two beats back (QK and PV alternate taking the pair).
@@ -33,7 +37,7 @@
  * Every hard event and cross-core flag is issued through helpers whose Set
  * and Wait sites are textually paired (per-slot ids, both subs referenced
  * by the same literal expressions); first-touch credits use sentinel
- * skips, so no unpaired prime flags remain. Ring depths S=3, P(L1)=4,
+ * skips, so no unpaired prime flags remain. Ring depths S=1, P(L1)=4,
  * P UB=2, PV=2; credit counts stay conserved across tasks via per-task
  * drain.
  */
@@ -492,7 +496,7 @@ private:
     }
 
     // One QK beat: L0B slot = beat parity (shared with the same-beat PV split),
-    // L0C S slot = beat parity. Issued lead=2 ahead of the matching PV beat.
+    // L0C S slot = beat parity. Issued on the same beat as the matching PV beat.
     __aicore__ inline void QkBeat(const LaTaskDesc& d, uint32_t beat)
     {
         const uint32_t kSlot = beat % LA_K_L1_SLOTS;
@@ -603,9 +607,8 @@ private:
         for (uint32_t j = 0u; j < prologue; ++j) {
             QkBeat(d, j);
         }
-        // Steady: QK(i+2) issues SplitB/Mmad/Fixpipe before PV(i)'s WaitPReady,
-        // hiding softmax(i) under the AIC pipe traffic. Prefetch stays inside
-        // the task bound (no cross-task prefetch is added).
+        // Steady: QK(i) then PV(i) on the same beat keeps mode-4 flag sets and
+        // AIV waits strictly alternating. Prefetch stays inside the task bound.
         for (uint32_t i = 0u; i < loops; ++i) {
             if (i + LA_QK_LEAD < loops) {
                 QkBeat(d, i + LA_QK_LEAD);
@@ -645,10 +648,14 @@ private:
 template <typename Tv, typename Tout>
 class LaAiv {
 public:
-    __aicore__ inline void Init(const __gm__ LaserAttentionArch35TilingData* t, GM_ADDR attnOut)
+    __aicore__ inline void Init(const __gm__ LaserAttentionArch35TilingData* t, GM_ADDR attnOut, GM_ADDR lse)
     {
         tiling_ = t;
         outGm_.SetGlobalBuffer(reinterpret_cast<__gm__ Tout*>(attnOut));
+        hasLse_ = (lse != nullptr);
+        if (hasLse_) {
+            lseGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(lse));
+        }
         coreIdx_ = GetBlockIdx() >> 1;
         subIdx_ = GetSubBlockIdx();
         // GM scalars are read once into registers: taking a GM value directly as
@@ -675,6 +682,7 @@ private:
     static constexpr int32_t EV_MTE3_OUT = EVENT_ID1; // O buffer MTE3 read pair
     static constexpr int32_t EV_PUB0 = EVENT_ID2;     // P UB slot credits
     static constexpr int32_t EV_PUB1 = EVENT_ID3;
+    static constexpr int32_t EV_MTE3_LSE = EVENT_ID4; // scalar -> MTE3 for LSE store
     static constexpr uint32_t PUB_NEVER = 0xFFFFFFFFu;
 
     __aicore__ inline __local_mem__ float* UbF32(uint32_t off) const
@@ -778,7 +786,7 @@ private:
         __local_mem__ float* maskPtr = UbF32(LA_UB_MASK);
         __local_mem__ float* maskBPtr = UbF32(LA_UB_MASKB);
         __local_mem__ float* rowmPtr = UbF32(LA_UB_ROWM);
-        __local_mem__ float* dmPtr = UbF32(LA_UB_DM);
+        __local_mem__ float* dmPtr = UbF32(LA_UB_DM + (pseq % LA_DM_SLOTS) * LA_DM_BYTES);
         __local_mem__ Tv* pPtr = UbTv(LA_UB_P + (pseq % LA_P_UB_SLOTS) * LA_P_UB_SLOT_BYTES);
         const uint16_t nRows = static_cast<uint16_t>(nRows_);
         const float scale = scaleV_;
@@ -892,7 +900,7 @@ private:
         WaitPvReady();
         __local_mem__ float* oPtr = UbF32(LA_UB_O);
         __local_mem__ float* pvPtr = UbF32(LA_UB_PV + (pvseq % LA_PV_RING) * LA_PV_SLOT_BYTES);
-        __local_mem__ float* dmPtr = UbF32(LA_UB_DM);
+        __local_mem__ float* dmPtr = UbF32(LA_UB_DM + (pvseq % LA_DM_SLOTS) * LA_DM_BYTES);
         const uint16_t nRows = static_cast<uint16_t>(nRows_);
         __VEC_SCOPE__
         {
@@ -1075,10 +1083,62 @@ private:
             WaitPFree();
         }
         WriteOutput(d);
+        WriteLse(d);
+    }
+
+    // A3 contract: softmax_log_max_sum = row_max + ln(row_sum) in FP32,
+    // indexed by [B, N, qSeqlen]. A5's running gm already includes scale,
+    // and lsum is the scaled exp sum, so LSE = gm + logf(lsum). Reuse the
+    // P-clamp mask area (1 KB, dead after the last softmax beat) as staging.
+    __aicore__ inline void WriteLse(const LaTaskDesc& d)
+    {
+        if (!hasLse_) {
+            return;
+        }
+        LocalTensor<float> rowm = UbF32Tensor(LA_UB_ROWM, LA_SUB_ROWS * LA_DM_ROW_FLOATS);
+        LocalTensor<float> lsum = UbF32Tensor(LA_UB_LSUM, LA_SUB_ROWS * LA_DM_ROW_FLOATS);
+        LocalTensor<float> lseL(TPosition::VECCALC, LA_UB_MASK, LA_SUB_ROWS);
+        const uint16_t nRows = static_cast<uint16_t>(nRows_);
+        __local_mem__ float* rowmPtr = UbF32(LA_UB_ROWM);
+        __local_mem__ float* lsumPtr = UbF32(LA_UB_LSUM);
+        // Device has no scalar logf; compute gm + ln(lsum) with RegBase and
+        // park each row's LSE in its 32B-aligned lsum BRC unit for scalar gather.
+        __VEC_SCOPE__
+        {
+            Mapi::RegTensor<float> vM, vL, vLse;
+            uint32_t cRow = LA_DM_ROW_FLOATS;
+            Mapi::MaskReg mRow = Mapi::UpdateMask<float>(cRow);
+            for (uint16_t r = 0; r < nRows; ++r) {
+                const uint32_t rm = static_cast<uint32_t>(r) * LA_DM_ROW_FLOATS;
+                Mapi::DataCopy<float, Mapi::LoadDist::DIST_BRC_B32>(vM, rowmPtr + rm);
+                Mapi::DataCopy<float, Mapi::LoadDist::DIST_BRC_B32>(vL, lsumPtr + rm);
+                Mapi::Log<float, Mapi::MaskMergeMode::ZEROING>(vLse, vL, mRow);
+                Mapi::Add<float, Mapi::MaskMergeMode::ZEROING>(vLse, vLse, vM, mRow);
+                Mapi::DataCopy<float, Mapi::StoreDist::DIST_NORM>(lsumPtr + rm, vLse, mRow);
+            }
+        }
+        SetFlag<HardEvent::V_S>(EV_VS);
+        WaitFlag<HardEvent::V_S>(EV_VS);
+        for (uint16_t r = 0; r < nRows; ++r) {
+            lseL.SetValue(r, lsum.GetValue(static_cast<uint32_t>(r) * LA_DM_ROW_FLOATS));
+        }
+        SetFlag<HardEvent::S_MTE3>(EV_MTE3_LSE);
+        WaitFlag<HardEvent::S_MTE3>(EV_MTE3_LSE);
+        DataCopyParams cp;
+        cp.blockCount = 1;
+        cp.blockLen = static_cast<uint16_t>(nRows * sizeof(float) / 32u);  // 64 x 4B = 256B
+        cp.srcStride = 0;
+        cp.dstStride = 0;
+        const uint64_t lseRowBase = d.qBase / LA_HEAD_DIM + begin_;
+        DataCopy(lseGm_[lseRowBase], lseL, cp);
+        SetFlag<HardEvent::MTE3_S>(EV_MTE3_LSE);
+        WaitFlag<HardEvent::MTE3_S>(EV_MTE3_LSE);
     }
 
     const __gm__ LaserAttentionArch35TilingData* tiling_{nullptr};
     GlobalTensor<Tout> outGm_;
+    GlobalTensor<float> lseGm_;
+    bool hasLse_{false};
     uint32_t coreIdx_{0};
     uint32_t subIdx_{0};
     uint32_t begin_{0};

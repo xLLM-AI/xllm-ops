@@ -178,3 +178,52 @@ def test_laser_attention_long_kv():
     exp_out, _ = _laser_attention_golden_ext(q, k, v, scale, 1, sk, torch.float32)
     lse, out = _run_npu(q, k, v, scale, n, input_layout="BNSD")
     torch.testing.assert_close(out.cpu().to(torch.float32), exp_out, atol=6e-2, rtol=6e-2)
+
+
+# ------------------------------------------------------------ LSE contract ---
+@pytest.mark.parametrize("q_dtype,v_dtype,out_dtype", [
+    (torch.float16, torch.float16, torch.float32),
+    (torch.bfloat16, torch.bfloat16, torch.float32),
+    (torch.bfloat16, torch.float16, torch.bfloat16),
+])
+def test_laser_attention_lse(q_dtype, v_dtype, out_dtype):
+    """A3/A5 contract: softmax_log_max_sum = row_max + ln(row_sum) in FP32,
+    shaped [B, N, Sq]; requesting LSE must not change attention_out."""
+    torch.manual_seed(2026)
+    b, nq, nkv, sq, d = 1, 4, 2, 256, 128
+    g = nq // nkv
+    scale = 1.0 / math.sqrt(d)
+    q = (torch.randn(b, nq, sq, d, dtype=torch.float32) * 0.1).to(q_dtype)
+    k = (torch.randn(b, nkv, sq, d, dtype=torch.float32) * 0.1).to(q_dtype)
+    v = (torch.randn(b, nkv, sq, d, dtype=torch.float32) * 0.1).to(v_dtype)
+    exp_out, _ = _laser_attention_golden_ext(q, k, v, scale, g, sq, out_dtype)
+
+    no_lse, out_plain = _run_npu(q, k, v, scale, nq, input_layout="BNSD", return_lse=False)
+    assert no_lse is None
+    lse, out = _run_npu(q, k, v, scale, nq, input_layout="BNSD", return_lse=True)
+    assert lse is not None and lse.shape == (b, nq, sq) and lse.dtype == torch.float32
+    torch.testing.assert_close(out.cpu().to(torch.float32), out_plain.cpu().to(torch.float32), atol=0, rtol=0)
+    torch.testing.assert_close(out.cpu().to(torch.float32), exp_out, atol=6e-2, rtol=6e-2)
+
+    kv_idx = torch.arange(nq) // g
+    scores = torch.matmul(q.float(), k.float()[:, kv_idx].transpose(-1, -2)) * scale
+    exp_lse = torch.logsumexp(scores, dim=-1)
+    torch.testing.assert_close(lse.cpu(), exp_lse, atol=5e-2, rtol=1e-2)
+
+
+def test_laser_attention_lse_window():
+    """LSE must be reduced over the A3 visible columns only (pre_tokens tail mask)."""
+    torch.manual_seed(2026)
+    b, n, sq, sk, d = 1, 2, 128, 512, 128
+    w = 210
+    scale = 1.0 / math.sqrt(d)
+    visible = _a3_visible_cols(sk, w, False)
+    q = (torch.randn(b, n, sq, d, dtype=torch.float32) * 0.1).to(torch.float16)
+    k = (torch.randn(b, n, sk, d, dtype=torch.float32) * 0.1).to(torch.float16)
+    v = (torch.randn(b, n, sk, d, dtype=torch.float32) * 0.1).to(torch.float16)
+    exp_out, _ = _laser_attention_golden_ext(q, k, v, scale, 1, visible, torch.float32)
+    lse, out = _run_npu(q, k, v, scale, n, input_layout="BNSD", pre_tokens=w, return_lse=True)
+    torch.testing.assert_close(out.cpu().to(torch.float32), exp_out, atol=6e-2, rtol=6e-2)
+    scores = torch.matmul(q.float(), k.float().transpose(-1, -2)) * scale
+    scores = scores.masked_fill(torch.arange(sk) >= visible, float("-inf"))
+    torch.testing.assert_close(lse.cpu(), torch.logsumexp(scores, dim=-1), atol=5e-2, rtol=1e-2)
