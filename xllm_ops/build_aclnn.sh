@@ -409,6 +409,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "merge_fwd_bwd_kernel"
         "cross_attention"
         "split_qkv_norm_rope"
+        "laser_attention"
         "qkv_part_rmsnorm_rope"
         "fused_qkv_rmsnorm_rope_pa_kv_cache"
         "fused_matmul_add_rms_norm_bias"
