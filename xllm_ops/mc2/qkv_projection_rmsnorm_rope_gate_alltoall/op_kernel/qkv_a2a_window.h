@@ -3,7 +3,10 @@
 
 #include <cstdint>
 
-#include "qkv_a2a_arch.h"
+#include "kernel_operator.h"
+#if CATLASS_ARCH == 3510
+#include "adv_api/hccl/hccl.h"
+#endif
 
 // Shared-memory window access for the all-to-all fused into QkvProjectionRmsnormRopeGateAlltoall.
 // Every rank writes the heads it produces for a peer straight into that peer's HCCL window; the
@@ -25,6 +28,38 @@
 // or another chunk, or one that is still being written, is never taken for the current one.
 // The context layout is that of mc2's window_communicator.h (route B).
 namespace qkva2a {
+
+#if CATLASS_ARCH == 3510
+using HcclOpResParam = AscendC::HcclCombineOpParam;
+#else
+// A3 V2 context: the local window is localWindowsIn; the window of
+// remote rank r is remoteRes[r].nextDevicePtr->windowsIn, with remoteRes at
+// rWinStart bytes past the context.
+struct RankRelation {
+  uint32_t remoteUsrRankId;
+  uint32_t remoteWorldRank;
+  uint64_t windowsIn;
+  uint64_t windowsOut;
+  uint64_t windowsExp;
+};
+struct RemoteResPtr {
+  RankRelation* nextHostPtr;
+  RankRelation* nextDevicePtr;
+};
+struct HcclOpResParam {
+  uint64_t workSpace;
+  uint64_t workSpaceSize;
+  uint32_t rankId;
+  uint32_t rankNum;
+  uint64_t winSize;
+  uint64_t localWindowsIn;
+  uint64_t localWindowsOut;
+  char hcomId[128];
+  uint64_t winExpSize;
+  uint64_t localWindowsExp;
+  uint32_t rWinStart;
+};
+#endif
 
 constexpr int32_t kMaxRanks = 16;      // the tiling accepts 2, 4, 8 or 16 ranks
 constexpr int32_t kVectorBlocks = 2 * qkvrg::kMaxCubeBlocks;
@@ -84,9 +119,34 @@ class Window {
     }
     window_size_ = param->winSize;
     flag_base_ = window_size_ > kFlagAreaBytes ? window_size_ - kFlagAreaBytes : 0;
-    if (!ResolveWindows(param, rank_, ranks_, remote_, own_)) {
+#if CATLASS_ARCH == 3510
+    if (rank_ >= ranks_) {
       return false;
     }
+    // A5 AIV full mesh exposes the local and peer windows in rank order.
+    for (int32_t r = 0; r < ranks_; ++r) {
+      if (param->windowsIn[r] == 0) {
+        return false;
+      }
+      remote_[r] = reinterpret_cast<__gm__ bfloat16_t*>(param->windowsIn[r]);
+    }
+    own_ = remote_[rank_];
+#else
+    own_ = reinterpret_cast<__gm__ bfloat16_t*>(param->localWindowsIn);
+    auto* remote_res = reinterpret_cast<__gm__ RemoteResPtr*>(
+        reinterpret_cast<uintptr_t>(param) + param->rWinStart);
+    for (int32_t r = 0; r < ranks_; ++r) {
+      if (r == rank_) {
+        remote_[r] = own_;
+        continue;
+      }
+      // Entries beyond the valid range can hold garbage: keep plausible device addresses only.
+      auto* relation = remote_res[r].nextDevicePtr;
+      const bool plausible =
+          relation != nullptr && (reinterpret_cast<uintptr_t>(relation) >> 40) == 0x12ULL;
+      remote_[r] = plausible ? reinterpret_cast<__gm__ bfloat16_t*>(relation->windowsIn) : nullptr;
+    }
+#endif
     if (own_ == nullptr || flag_base_ <= 2 * kTokenAreaBytes) {
       return false;
     }
@@ -267,7 +327,11 @@ class Window {
   __aicore__ inline int32_t index() const { return index_; }
   // Window offsets use the maximum block count. Only launched blocks post markers.
   __aicore__ inline int32_t ActiveBlocks() const {
-    return qkvrg::kIsA5 ? count_ : kVectorBlocks;
+#if CATLASS_ARCH == 3510
+    return count_;
+#else
+    return kVectorBlocks;
+#endif
   }
 
   __aicore__ inline int32_t count() const { return count_; }
@@ -297,14 +361,17 @@ class Window {
     for (int32_t i = 0; i < 48; ++i) {
       Store(&words[64 + i], raw[i]);
     }
-    const uint32_t remote_start = RemoteStart(context_);
-    if (!qkvrg::kIsA5 && remote_start < (1U << 20)) {
+#if CATLASS_ARCH != 3510
+    const uint32_t remote_start =
+        reinterpret_cast<__gm__ HcclOpResParam*>(context_)->rWinStart;
+    if (remote_start < (1U << 20)) {
       const __gm__ int32_t* remote_res =
           reinterpret_cast<__gm__ int32_t*>(context_ + remote_start);
       for (int32_t i = 0; i < 16; ++i) {
         Store(&words[128 + i], remote_res[i]);
       }
     }
+#endif
   }
 
   // Token block of Vector block `block` of rank `source`, as written into the `kind` area of

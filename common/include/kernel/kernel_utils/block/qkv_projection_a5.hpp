@@ -3,10 +3,6 @@
 
 #include <type_traits>
 
-#include "catlass/gemm/block/block_mmad.hpp"
-#include "catlass/gemm/dispatch_policy.hpp"
-#include "catlass/gemm/gemm_type.hpp"
-#include "catlass/layout/layout.hpp"
 #include "kernel_utils/block/block_mmad_pingpong_tla_multi.hpp"
 
 namespace qkvrg {
@@ -59,12 +55,9 @@ class QkvProjectionA5 {
   MmBlock block;
 
  public:
-  template <typename Params>
-  CATLASS_DEVICE QkvProjectionA5(
-      Catlass::Arch::Resource<Catlass::Arch::Ascend950>& resource,
-      const Params& p)
-      : block(resource),
-        weight_cols_((p.q_heads + 2 * p.kv_heads) * kHeadDim + p.q_heads) {
+  CATLASS_DEVICE explicit QkvProjectionA5(
+      Catlass::Arch::Resource<Catlass::Arch::Ascend950>& resource)
+      : block(resource) {
     block.preSetFlags();
   }
   CATLASS_DEVICE ~QkvProjectionA5() { block.finalWaitFlags(); }
@@ -74,7 +67,7 @@ class QkvProjectionA5 {
                                  AscendC::GlobalTensor<bfloat16_t> gmC,
                                  int32_t valid_rows,
                                  int32_t valid_cols,
-                                 int32_t /*row*/,
+                                 int32_t weight_cols,
                                  int32_t first_col) {
     constexpr int32_t hidden = kHiddenSize;
     auto layoutA = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(
@@ -84,7 +77,7 @@ class QkvProjectionA5 {
     // CATLASS nZ copies these slabs directly into the existing L1 layout.
     constexpr int32_t col_stride = WeightNz ? 16 : hidden;
     auto layoutB = tla::MakeLayout<bfloat16_t, WeightLayout>(
-        hidden, WeightNz ? weight_cols_ : valid_cols);
+        hidden, WeightNz ? weight_cols : valid_cols);
     auto layoutC =
         tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(TileM, TileN);
     auto tA = tla::MakeTensor(gmA[0], layoutA, Catlass::Arch::PositionGM{});
@@ -105,10 +98,6 @@ class QkvProjectionA5 {
         GetTile(tC, tla::MakeCoord(0, 0), tla::MakeShape(shape.m(), shape.n()));
     block(bA, bB, bC, shape);
   }
-
- private:
-  // The NZ stride includes the gate columns even when the gate is not emitted.
-  int32_t weight_cols_;
 };
 
 // Match SplitQkvNormRope on Ascend 950. Each work item has one head,
@@ -179,14 +168,14 @@ __simd_vf__ inline void norm_rope_vf(__ubuf__ T* dst,
   }
 }
 
-template <int32_t Rows, typename Resource, typename Store>
-CATLASS_DEVICE void prepare_head(Resource& resource,
-                                 const AscendC::LocalTensor<bfloat16_t>& tile,
-                                 GM_ADDR freqs,
-                                 GM_ADDR gamma,
-                                 int32_t row,
-                                 int32_t rows,
-                                 Store store) {
+template <int32_t Rows, typename Resource>
+CATLASS_DEVICE AscendC::LocalTensor<bfloat16_t> prepare_a5(
+    Resource& resource,
+    const AscendC::LocalTensor<bfloat16_t>& tile,
+    GM_ADDR freqs,
+    GM_ADDR gamma,
+    int32_t row,
+    int32_t rows) {
   static_assert(Rows <= 128);
   // The projected head occupies the first plane of the AIV buffer.
   constexpr int32_t plane = Rows * 128 * sizeof(bfloat16_t);
@@ -218,6 +207,6 @@ CATLASS_DEVICE void prepare_head(Resource& resource,
       static_cast<uint16_t>(rows));
   AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
   AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-  store(output, row, rows);
+  return output;
 }
 }  // namespace qkvrg
