@@ -85,8 +85,68 @@ class TilingXAttentionFunc {
 
 void TilingXAttentionFunc::BalanceAicore()
 {
-  // Support dynamic calculation based on the amount of computation in the future.
   sharedBlockDim = cubeCoreNum / 2;
+  unsharedBlockDim = cubeCoreNum - sharedBlockDim;
+
+  auto beamSize = tiling_data_.baseInfo.get_beamSize();
+  auto kvHeads = tiling_data_.baseInfo.get_kvHeads();
+  auto groupSize = tiling_data_.baseInfo.get_groupSize();
+  auto batchSize = tiling_data_.baseInfo.get_batchSize();
+  auto maxDecodeStep = tiling_data_.baseInfo.get_maxDecodeStep();
+  if (beamSize == 0 || kvHeads == 0 || groupSize == 0 || batchSize == 0 || maxDecodeStep == 0) {
+    return;
+  }
+
+  uint32_t perBatchHeadTaskNum = (beamSize + Q_S_BLOCK_TILE - 1) / Q_S_BLOCK_TILE;
+  uint32_t sharedTaskNum = perBatchHeadTaskNum * tiling_data_.baseInfo.get_qHeads() * batchSize;
+  uint32_t totalGroupCount = beamSize * kvHeads;
+  uint32_t maxGroupCountPerLoop = std::min(UNSHARED_Q_TILE / groupSize, UNSHARED_KV_TILE / maxDecodeStep);
+  while (maxGroupCountPerLoop > 1 && (totalGroupCount % maxGroupCountPerLoop != 0)) {
+    --maxGroupCountPerLoop;
+  }
+  if (maxGroupCountPerLoop == 0) {
+    return;
+  }
+  uint32_t perBatchTaskNum = totalGroupCount / maxGroupCountPerLoop;
+  uint32_t unsharedTaskNum = perBatchTaskNum * batchSize;
+
+  int32_t avgSharedKv = isSharedPaged
+                            ? static_cast<int32_t>(tiling_data_.sharedInfo.get_maxBlocksPerBatch() *
+                                                   tiling_data_.sharedInfo.get_blockSize())
+                            : tiling_data_.baseInfo.get_sharedKvTokens() / static_cast<int32_t>(batchSize);
+  if (avgSharedKv <= 0) {
+    avgSharedKv = SHARED_KV_TILE;
+  }
+  // Shared tasks are KV-streaming bound, so their cost scales with the average
+  // KV length per task. Unshared tasks have a fixed per-task pipeline overhead
+  // plus a cost proportional to the tile work (blockQ * blockKv).
+  constexpr uint64_t SHARED_COST_SCALE = 1024;
+  constexpr uint64_t UNSHARED_FIXED_COST = 80000;
+  constexpr uint64_t UNSHARED_WORK_WEIGHT = 8;
+  uint64_t sharedTaskCost = static_cast<uint64_t>(avgSharedKv) * SHARED_COST_SCALE;
+  uint64_t unsharedBlockQ = static_cast<uint64_t>(maxGroupCountPerLoop) * groupSize;
+  uint64_t unsharedBlockKv = static_cast<uint64_t>(maxGroupCountPerLoop) * maxDecodeStep;
+  uint64_t unsharedTaskCost =
+      UNSHARED_FIXED_COST + unsharedBlockQ * unsharedBlockKv * UNSHARED_WORK_WEIGHT;
+
+  uint64_t bestTime = ~0ULL;
+  uint64_t bestSum = ~0ULL;
+  uint32_t bestShared = cubeCoreNum / 2;
+  for (uint32_t s = 1; s < cubeCoreNum; ++s) {
+    uint32_t u = cubeCoreNum - s;
+    uint64_t sharedPerCoreTaskNum = (sharedTaskNum + s - 1) / s;
+    uint64_t unsharedPerCoreTaskNum = (unsharedTaskNum + u - 1) / u;
+    uint64_t sharedTime = sharedPerCoreTaskNum * sharedTaskCost;
+    uint64_t unsharedTime = unsharedPerCoreTaskNum * unsharedTaskCost;
+    uint64_t curTime = std::max(sharedTime, unsharedTime);
+    uint64_t curSum = sharedTime + unsharedTime;
+    if (curTime < bestTime || (curTime == bestTime && curSum < bestSum)) {
+      bestTime = curTime;
+      bestSum = curSum;
+      bestShared = s;
+    }
+  }
+  sharedBlockDim = bestShared;
   unsharedBlockDim = cubeCoreNum - sharedBlockDim;
   return;
 }
@@ -371,17 +431,38 @@ ge::graphStatus TilingXAttentionFunc::RunTiling()
   vecCoreNum = platformInfo.GetCoreNumAiv();
   platformInfo.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
 
-  BalanceAicore();
+  tiling_data_.sharedInfo.set_fusedMode(0);
+
   auto ret = ParseInputShapeAndAttrs();
   if (ret != ge::GRAPH_SUCCESS) {
     OP_LOGE(tiling_context_->GetNodeName(), "fill basic tiling failed.");
     return ge::GRAPH_FAILED;
   }
 
+  BalanceAicore();
   FillSharedSplitCoreTilingData();
   FillUnsharedSplitCoreTilingData();
   FillCombineScaleTilingData();
   SetWorkspaces();
+
+  if (!isSharedPaged && isUnsharedPaged) {
+    int32_t groupSize = tiling_data_.baseInfo.get_groupSize();
+    int32_t headDim = tiling_data_.baseInfo.get_headDim();
+    int32_t maxDecodeStep = tiling_data_.baseInfo.get_maxDecodeStep();
+    int32_t beamSize = tiling_data_.baseInfo.get_beamSize();
+    if (headDim == 128 && (groupSize == 2 || groupSize == 4) &&
+        maxDecodeStep > 0 && maxDecodeStep <= 16) {
+      int32_t tt = 128 / groupSize;
+      if (beamSize >= tt && beamSize % tt == 0) {
+        int64_t totalTasks = static_cast<int64_t>(tiling_data_.baseInfo.get_batchSize()) *
+                             tiling_data_.baseInfo.get_kvHeads() * (beamSize / tt);
+        if (totalTasks > 0 && totalTasks % static_cast<int64_t>(cubeCoreNum) == 0) {
+          tiling_data_.sharedInfo.set_fusedMode(1);
+          tiling_data_.sharedInfo.set_usedCoreNum(static_cast<int32_t>(cubeCoreNum));
+        }
+      }
+    }
+  }
 
   // Save tilingData
   tiling_data_.SaveToBuffer(tiling_context_->GetRawTilingData()->GetData(),
@@ -496,7 +577,7 @@ ge::graphStatus TilingXAttentionFunc::ParseInputShapeAndAttrs()
 void TilingXAttentionFunc::BalanceAicore()
 {
   // Support dynamic calculation based on the amount of computation in the future.
-  sharedBlockDim = cubeCoreNum / 2;
+  sharedBlockDim = 12;
   unsharedBlockDim = cubeCoreNum - sharedBlockDim;
   return;
 }

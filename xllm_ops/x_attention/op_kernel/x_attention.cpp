@@ -68,15 +68,19 @@ extern "C" __global__ __aicore__ void x_attention(GM_ADDR query, GM_ADDR shared_
 
     #define CALL_A5_XATTN(INPUT_TYPE, SHARED_PAGED_FLAG, UNSHARED_PAGED_FLAG) \
         do { \
-            if (coreIdx < tiling_data.sharedInfo.usedCoreNum) { \
-                CallSharedInferKernel<INPUT_TYPE, DTYPE_SHARED_KV_LENS, SHARED_PAGED_FLAG>( \
-                    params, &tiling_data); \
+            if (tiling_data.sharedInfo.fusedMode) { \
+                CallFusedInferKernel<INPUT_TYPE, DTYPE_SHARED_KV_LENS>(params, &tiling_data); \
             } else { \
-                CallUnsharedInferKernel<INPUT_TYPE, DTYPE_SHARED_KV_LENS, DTYPE_UNSHARED_BLOCK_TABLE, \
-                                        UNSHARED_PAGED_FLAG>(params, &tiling_data); \
+                if (coreIdx < tiling_data.sharedInfo.usedCoreNum) { \
+                    CallSharedInferKernel<INPUT_TYPE, DTYPE_SHARED_KV_LENS, SHARED_PAGED_FLAG>( \
+                        params, &tiling_data); \
+                } else { \
+                    CallUnsharedInferKernel<INPUT_TYPE, DTYPE_SHARED_KV_LENS, DTYPE_UNSHARED_BLOCK_TABLE, \
+                                            UNSHARED_PAGED_FLAG>(params, &tiling_data); \
+                } \
+                AscendC::SyncAll<false>(); \
+                CallCombineScale<INPUT_TYPE>(params, &tiling_data); \
             } \
-            AscendC::SyncAll<false>(); \
-            CallCombineScale<INPUT_TYPE>(params, &tiling_data); \
         } while (0)
 
     if (TILING_KEY_IS(4)) {

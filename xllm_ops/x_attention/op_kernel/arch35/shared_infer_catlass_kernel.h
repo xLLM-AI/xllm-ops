@@ -373,6 +373,9 @@ class SharedFaInferKernel {
         int32_t sharedKvTokens{0};
         int32_t sharedBlockSize{0};
         int32_t maxBlocksPerBatch{0};
+        int32_t cachedKvBatchId{-1};
+        int32_t cachedKvLen{0};
+        int32_t cachedKvBatchOffset{0};
         int64_t coreNum;
         int64_t coreIdx;
         int64_t subVecIdx{0};
@@ -396,24 +399,36 @@ class SharedFaInferKernel {
             taskArgs.kvHeadId = qHeadId / groupSize;
             taskArgs.qBlockId = qBlockId;
             taskArgs.blockQLen = qBlockId == (perBatchHeadTaskNum - 1) ? (beamSize - qBlockId * qSeqlenTemplateType) : qSeqlenTemplateType;
-            taskArgs.actualKvLen = sharedKvLensGm.GetValue(batchId);
             taskArgs.qCoord = batchId * beamSize + qBlockId * qSeqlenTemplateType;
             taskArgs.qNCoord = qHeadId * headDim;
             taskArgs.kvNCoord = taskArgs.kvHeadId * headDim;
+
+            if (batchId != cachedKvBatchId) {
+                int32_t newKvLen = sharedKvLensGm.GetValue(batchId);
+                if constexpr (!SHARED_PAGED) {
+                    if (cachedKvBatchId >= 0 && batchId == cachedKvBatchId + 1) {
+                        cachedKvBatchOffset += cachedKvLen;
+                    } else {
+                        int32_t batchOffset = 0;
+                        for (int bId = 0; bId < batchId; bId++) {
+                            batchOffset += sharedKvLensGm.GetValue(bId);
+                        }
+                        cachedKvBatchOffset = batchOffset;
+                    }
+                }
+                cachedKvBatchId = batchId;
+                cachedKvLen = newKvLen;
+            }
+            taskArgs.actualKvLen = cachedKvLen;
+            if constexpr (!SHARED_PAGED) {
+                taskArgs.kvBatchOffset = cachedKvBatchOffset;
+            }
 
             if ASCEND_IS_AIV {
                 int32_t halfQLen = (taskArgs.blockQLen + 1) / 2;
                 taskArgs.halfBlockQLen = (subVecIdx == 0) ? halfQLen : (taskArgs.blockQLen - halfQLen);
                 taskArgs.halfBlockQOffset = (subVecIdx == 0) ? 0 : halfQLen;
                 taskArgs.maxOutOffset = (taskArgs.qCoord + taskArgs.halfBlockQOffset) * qHeads + qHeadId;
-            }
-
-            if constexpr (!SHARED_PAGED) {
-                int32_t batchOffset = 0;
-                for (int bId = 0; bId < batchId; bId++) {
-                    batchOffset += sharedKvLensGm.GetValue(bId);
-                }
-                taskArgs.kvBatchOffset = batchOffset;
             }
         }
 
