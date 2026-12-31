@@ -2,7 +2,7 @@
  * Ascend950 (arch35) native CV tiling for LaserAttention.
  *
  * Capability envelope mirrors the three A2/A3 host-reachable layout
- * implementations (see docs/design_a5_arch35.md section 6):
+ * implementations (see docs/design_a5_arch35.md section 2.1):
  *   1. BNSD [B,N,S,D]: dense fp16 / bf16, uniform MHA or GQA
  *      (queryDim % keyDim == 0), plus the A3 "mixed" form
  *      (bf16 Q/K + fp16 V -> bf16 attention_out, compactMode=1);
@@ -18,8 +18,9 @@
  *   - BNSD_V16 V is read linearly (16384 halfs per 128x128 NZ tile).
  *   - FP32 S on A5 removes the A3 2^16 FP16 score compensation, so
  *     scaleValue is the plain attention scale for all three layouts.
- * A5 still reproduces the A3 pre_tokens tail-mask formulas on BNSD and
- * accepts/ignores atten_mask / alibi_mask / drop_mask / keep_prob.
+ * A5 reproduces the A3 pre_tokens tail-mask formulas on BNSD / BNSD_V16.
+ * Uniform BNSD accepts and ignores atten_mask / alibi_mask / drop_mask /
+ * keep_prob; raw BSND and mixed (BNSD / BNSD_V16) reject them, matching A3.
  * The A5 tiling key is 3510; the kernel reads the POD in
  * op_kernel/arch35/laser_attention_tiling.h directly from GM.
  */

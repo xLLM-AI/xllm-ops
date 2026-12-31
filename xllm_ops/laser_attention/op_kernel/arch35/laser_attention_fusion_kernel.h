@@ -8,7 +8,7 @@
  *
  * Capability set mirrors the three A3 host-reachable layout implementations:
  *   - BNSD: uniform fp16 / bf16 QKV (Tout = float), or bf16 Q/K x fp16 V ->
- *     bf16 out (A3 mixed key2 route: S/P in fp16, PV accum fp32);
+ *     bf16 out (mixed; S is always FP32 on A5 and P uses the V dtype);
  *   - raw BSND: [B,S,N,128] bf16 Q/K/V -> [B,S,N,128] bf16 out, handled with
  *     stride-aware ND2NZ / MTE3 descriptors and valid-row clamping;
  *   - BNSD_V16: BNSD Q/K + V prepacked as 128x128 NZ tiles
@@ -702,9 +702,8 @@ private:
         // Q panel must be in L0A before the first Mmad: self-paired MTE1 -> M.
         SetFlag<HardEvent::MTE1_M>(EV_M_QK);
         WaitFlag<HardEvent::MTE1_M>(EV_M_QK);
-        // Prologue: lead the softmax by LA_QK_LEAD QK beats. With
-        // kvLoops <= 2 this is the whole schedule (degenerates to the
-        // same-beat ordering apart from the extra issue depth).
+        // Prologue: lead the softmax by LA_QK_LEAD QK beats (0 on A5, so empty;
+        // AIC and AIV advance on the same beat to keep mode-4 flags alternating).
         const uint32_t prologue = LaMinU32(loops, LA_QK_LEAD);
         for (uint32_t j = 0u; j < prologue; ++j) {
             QkBeat(d, j);
@@ -746,7 +745,7 @@ private:
 };
 
 // ============================ AIV (vector) ============================
-// Tv = P dtype; Tout = attention_out dtype (float, or bfloat16_t for mixed).
+// Tv = P dtype; Tout = attention_out dtype (float, or bfloat16_t for mixed / raw BSND).
 template <typename Tv, typename Tout>
 class LaAiv {
 public:
@@ -1048,8 +1047,9 @@ private:
         // float Tout: no cast needed (caller stores fp32 directly).
     }
 
-    // out = O_run / l, then FP32 store or BF16 cast (mixed) + store. The bf16
-    // staging reuses the P UB ring area (all its MTE3 reads completed).
+    // out = O_run / l, then FP32 store or BF16 cast (mixed / raw BSND) + store.
+    // The bf16 staging reuses the head of the O area already consumed by the
+    // current 16-row chunk (see the bf16 branch below).
     __aicore__ inline void WriteOutput(const LaTaskDesc& d)
     {
         __local_mem__ float* oPtr = UbF32(LA_UB_O);
