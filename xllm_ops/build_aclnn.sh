@@ -347,6 +347,7 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "gamma_add_rms_norm"
         "fused_gated_inject_group_rms_norm"
         "fused_gdn_conv_qkv_gate"
+        "alltoall_gate_matmul_rmsnorm_gate_add"
         "lightning_indexer_quant" 
         "lightning_indexer_quant_metadata"
         "compressor"

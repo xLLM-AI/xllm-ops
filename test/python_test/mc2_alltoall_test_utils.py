@@ -50,22 +50,22 @@ class Mc2AlltoallTestBase:
         group = dist.distributed_c10d._get_default_group()
         self.hcom = group._get_backend(torch.device(self.device)).get_hccl_comm_name(self.rank)
 
-    def make_inputs(self, rows, n):
+    def make_inputs(self, rows, n, heads_per_rank=HEADS_PER_RANK):
         """Deterministic inputs for the model shape: x1 [rankSize * rows, headsPerRank * headDim] on this rank,
         x2 [rankSize * headsPerRank * headDim, n], gate [rows, rankSize * headsPerRank]."""
         r = self.world_size
-        h = HEADS_PER_RANK * HEAD_DIM
+        h = heads_per_rank * HEAD_DIM
         torch.manual_seed(1234)
         x1 = (torch.randn(r * rows, h, dtype=torch.float32) * 0.5).roll(self.rank * 37, dims=0).to(DTYPE).npu()
         x2 = (torch.randn(r * h, n, dtype=torch.float32) * 0.05).to(DTYPE).npu()
         x2t = x2.t().contiguous()  # [n, k], for transpose_x2=True
         tt = torch.arange(rows, dtype=torch.float32).view(rows, 1, 1)
         ss = torch.arange(r, dtype=torch.float32).view(1, r, 1)
-        hh = torch.arange(HEADS_PER_RANK, dtype=torch.float32).view(1, 1, HEADS_PER_RANK)
-        gate = torch.sigmoid(0.021 * tt + 0.9 * ss - 1.7 * hh + 0.3 * torch.randn(rows, r, HEADS_PER_RANK))
-        gate = gate.reshape(rows, r * HEADS_PER_RANK).to(DTYPE).npu()
+        hh = torch.arange(heads_per_rank, dtype=torch.float32).view(1, 1, heads_per_rank)
+        gate = torch.sigmoid(0.021 * tt + 0.9 * ss - 1.7 * hh + 0.3 * torch.randn(rows, r, heads_per_rank))
+        gate = gate.reshape(rows, r * heads_per_rank).to(DTYPE).npu()
         # gate expanded to the K layout of the gathered rows: every coefficient repeats along headDim
-        wg = gate.view(rows, r, HEADS_PER_RANK, 1).expand(rows, r, HEADS_PER_RANK, HEAD_DIM)
+        wg = gate.view(rows, r, heads_per_rank, 1).expand(rows, r, heads_per_rank, HEAD_DIM)
         wg = wg.reshape(rows, r * h).contiguous()
         return x1, x2, x2t, gate, wg
 

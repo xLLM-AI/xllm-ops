@@ -8,11 +8,6 @@
 # PURPOSE. See the CANN Open Software License Agreement Version 2.0 for more details.
 # -----------------------------------------------------------------------------------------------------------
 
-# AlltoallGateMatmulRmsnormGateAdd: AlltoallGateMatmul (../alltoall_gate_matmul) fused with the
-# post-attention normalisation of joyo v2. It runs on the mc2 pipeline of the ops-transformer submodule;
-# the sources it shares with AlltoallGateMatmul and the build support for those sources are in
-# xllm_ops/mc2/common.
-
 add_op_to_compiled_list()
 
 add_ops_compile_options(
@@ -48,14 +43,35 @@ if (BUILD_OPEN_PROJECT)
 endif()
 
 if (NOT BUILD_OPS_RTY_KERNEL)
-    add_modules_sources(OPTYPE alltoall_gate_matmul_rmsnorm_gate_add ACLNNTYPE aclnn_inner)
-    target_include_directories(${OPHOST_NAME}_tiling_obj PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_CURRENT_SOURCE_DIR}/op_tiling
-        ${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel
-    )
-    # Host sources and kernel templates of the mc2 pipeline that the operator uses: compiled into the
-    # host targets once per build, and added to the include directories of this operator's kernel.
-    include(${OPS_XLLM_DIR}/mc2/common/mc2_common.cmake)
-    add_mc2_common_support(AlltoallGateMatmulRmsnormGateAdd)
+    if(_A2AMM_SOC_LOWER MATCHES "ascend950" OR _A2AMM_UNIT_LOWER MATCHES "ascend950")
+        set(_gate_norm_a5 ON)
+        add_ops_compile_options(
+            OP_NAME AlltoallGateMatmulRmsnormGateAdd
+            COMPUTE_UNIT ascend950
+            OPTIONS
+                -DCATLASS_ARCH=3510
+                -I${OPS_XLLM_COMMON_INC}/kernel
+                -I${CANN_3RD_LIB_PATH}/catlass/include
+                -mllvm -cce-aicore-dcci-before-kernel-end=false
+        )
+    endif()
+
+    if(_gate_norm_a5 AND NOT (_A2AMM_SOC_LOWER MATCHES "ascend910_93" OR _A2AMM_UNIT_LOWER MATCHES "ascend910_93"))
+        # Use a separate source root so the recursive tiling glob cannot pull in arch32.
+        add_subdirectory(arch35)
+    else()
+        add_modules_sources(OPTYPE alltoall_gate_matmul_rmsnorm_gate_add ACLNNTYPE aclnn_inner)
+        target_include_directories(${OPHOST_NAME}_tiling_obj PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/op_tiling
+            ${CMAKE_CURRENT_SOURCE_DIR}/../op_kernel
+        )
+        include(${OPS_XLLM_DIR}/mc2/common/mc2_common.cmake)
+        add_mc2_common_support(AlltoallGateMatmulRmsnormGateAdd)
+        if(_gate_norm_a5)
+            # A combined package has one ACLNN entry and one tiling dispatcher.
+            target_sources(${OPHOST_NAME}_tiling_obj PRIVATE arch35/gate_norm_tiling.cpp)
+            target_compile_definitions(${OPHOST_NAME}_tiling_obj PRIVATE XLLM_GATE_NORM_MIXED_SOC)
+        endif()
+    endif()
 endif()

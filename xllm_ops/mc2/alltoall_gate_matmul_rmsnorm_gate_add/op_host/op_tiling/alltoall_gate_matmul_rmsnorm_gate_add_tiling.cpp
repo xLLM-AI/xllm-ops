@@ -22,6 +22,12 @@ using namespace ge;
 using Ops::Transformer::OpTiling::TilingRegistryArch;
 using Ops::Transformer::OpTiling::TilingRegistryNew;
 
+#ifdef XLLM_GATE_NORM_MIXED_SOC
+namespace XLLM {
+ge::graphStatus GateNormTiling(gert::TilingContext* context);
+}
+#endif
+
 namespace MC2Tiling {
 
 static ge::graphStatus AlltoallGateMatmulRmsnormGateAddTilingFunc(gert::TilingContext* context)
@@ -29,6 +35,11 @@ static ge::graphStatus AlltoallGateMatmulRmsnormGateAddTilingFunc(gert::TilingCo
     auto platformInfo = context->GetPlatformInfo();
     platform_ascendc::PlatformAscendC ascendcPlatform(platformInfo);
     NpuArch npuArch = ascendcPlatform.GetCurNpuArch();
+#ifdef XLLM_GATE_NORM_MIXED_SOC
+    if (npuArch == NpuArch::DAV_3510) {
+        return XLLM::GateNormTiling(context);
+    }
+#endif
     if (npuArch == NpuArch::DAV_3510 || npuArch == NpuArch::DAV_9201) {
         return TilingRegistryArch::GetInstance().DoTilingImpl(context);
     }
