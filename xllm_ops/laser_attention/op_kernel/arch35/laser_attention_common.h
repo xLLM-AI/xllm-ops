@@ -28,8 +28,9 @@ constexpr uint32_t LA_HEAD_DIM = 128;
 constexpr uint32_t LA_KV_TILE = 128;
 constexpr uint32_t LA_C0 = 16;          // 32B / sizeof(bf16|fp16)
 constexpr uint32_t LA_BLOCK_CUBE = 16;  // fractal row count of one cube block
-// One task is always a full 128-row q tile (host tiling enforces
-// qSeqlen % 128 == 0), split across the two AIV subs on 64 rows.
+// One task is always a full 128-row q tile (host tiling enforces qSeqlen >= 128
+// for uniform BNSD and qSeqlen % 256 == 0 for mixed; tail rows are truncated as
+// on A3), split across the two AIV subs on 64 rows.
 constexpr uint32_t LA_R = 128;
 constexpr uint32_t LA_SUB_ROWS = 64;    // rows handled by one AIV sub
 constexpr uint32_t LA_R_BLOCKS = LA_R / LA_BLOCK_CUBE;
@@ -88,7 +89,7 @@ constexpr uint32_t LA_A_ELEMS = LA_R * LA_HEAD_DIM;  // 16384
 constexpr uint32_t LA_B_ELEMS = LA_KV_TILE * LA_HEAD_DIM;
 
 // ---- AIV-side UB layout (byte offsets; both subs share offsets) ----
-// 96K S + 32K P + 32K O + 64K PV + (2+1+1) x 2K dm/gm/lsum + 2 x 1K mask = 234 KB.
+// 32K S + 32K P + 32K O + 64K PV + 2x2K dm + 2K gm + 2K lsum + 2x1K mask = 170 KB.
 constexpr uint32_t LA_S_SLOT_BYTES = LA_SUB_ROWS * LA_HEAD_DIM * sizeof(float); // 32 KB
 constexpr uint32_t LA_UB_S = 0;                       // S ring: 1 x 32 KB
 constexpr uint32_t LA_UB_P = LA_UB_S + LA_S_RING * LA_S_SLOT_BYTES;  // P: 2 x 16 KB
@@ -104,7 +105,7 @@ constexpr uint32_t LA_UB_ROWM = LA_UB_DM + LA_DM_SLOTS * LA_DM_BYTES;  // gm: 2 
 constexpr uint32_t LA_UB_LSUM = LA_UB_ROWM + LA_DM_BYTES;              // lsum: 2 KB
 constexpr uint32_t LA_UB_MASK = LA_UB_LSUM + LA_DM_BYTES;              // P clamp mask: 1 KB
 constexpr uint32_t LA_UB_MASKB = LA_UB_MASK + 1024;                    // max-pass mask: 1 KB
-constexpr uint32_t LA_UB_TOTAL = LA_UB_MASKB + 1024;  // 234 KB < 248 KB (npu_arch_3510)
+constexpr uint32_t LA_UB_TOTAL = LA_UB_MASKB + 1024;  // 170 KB < 248 KB (npu_arch_3510)
 
 // ---- Numeric constants ----
 constexpr float LA_MINV = -3.4e38f;

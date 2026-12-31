@@ -113,6 +113,57 @@ def test_laser_attention_mixed():
     torch.testing.assert_close(out.cpu().to(torch.float32), exp_out, atol=6e-2, rtol=6e-2)
 
 
+def test_laser_attention_mixed_batched():
+    """Mixed BNSD must accept batch > 1 like A3 (#145 lifted the B=1 limit)."""
+    torch.manual_seed(2026)
+    b, nq, nkv, sq, d = 2, 3, 1, 256, 128
+    g = nq // nkv
+    scale = 1.0 / math.sqrt(d)
+    q = (torch.randn(b, nq, sq, d, dtype=torch.float32) * 0.1).to(torch.bfloat16)
+    k = (torch.randn(b, nkv, sq, d, dtype=torch.float32) * 0.1).to(torch.bfloat16)
+    v = (torch.randn(b, nkv, sq, d, dtype=torch.float32) * 0.1).to(torch.float16)
+    exp_out, out_dtype = _laser_attention_golden_ext(q, k, v, scale, g, sq, torch.bfloat16)
+    lse, out = _run_npu(q, k, v, scale, nq, input_layout="BNSD", return_lse=True)
+    assert out.dtype == torch.bfloat16, f"mixed output dtype: {out.dtype}"
+    assert out.shape == (b, nq, sq, d)
+    torch.testing.assert_close(out.cpu().to(torch.float32), exp_out, atol=6e-2, rtol=6e-2)
+    torch.testing.assert_close(lse.cpu(), torch.logsumexp(
+        torch.matmul(q.float(), k.float().repeat_interleave(g, dim=1).transpose(-1, -2)) * scale, dim=-1
+    ), atol=5e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_laser_attention_q_truncation(dtype):
+    """qSeqlen past the last whole 128 block behaves like A3: tail rows stay
+    zero in the pre-zeroed output buffer (blockRows_ = Sq / 128)."""
+    torch.manual_seed(2026)
+    b, n, sq, sk, d = 1, 4, 300, 256, 128
+    rows = (sq // 128) * 128
+    scale = 1.0 / math.sqrt(d)
+    q = (torch.randn(b, n, sq, d, dtype=torch.float32) * 0.1).to(dtype)
+    k = (torch.randn(b, n, sk, d, dtype=torch.float32) * 0.1).to(dtype)
+    v = (torch.randn(b, n, sk, d, dtype=torch.float32) * 0.1).to(dtype)
+    exp_out, _ = _laser_attention_golden_ext(q[:, :, :rows], k, v, scale, 1, sk, torch.float32)
+    lse, out = _run_npu(q, k, v, scale, n, input_layout="BNSD", return_lse=True)
+    torch.testing.assert_close(out.cpu().to(torch.float32)[:, :, :rows], exp_out, atol=6e-2, rtol=6e-2)
+    assert torch.equal(out.cpu()[..., rows:, :], torch.zeros_like(out.cpu()[..., rows:, :]))
+    exp_lse = torch.logsumexp(torch.matmul(q[:, :, :rows].float(), k.float().transpose(-1, -2)) * scale, dim=-1)
+    torch.testing.assert_close(lse.cpu()[..., :rows], exp_lse, atol=5e-2, rtol=1e-2)
+
+
+def test_laser_attention_mixed_rejects_dropout():
+    """A3 mixed rejects keep_prob != 1 and optional masks; A5 must match."""
+    torch.manual_seed(2026)
+    q = (torch.randn(1, 3, 256, 128) * 0.1).bfloat16()
+    k = (torch.randn(1, 1, 256, 128) * 0.1).bfloat16()
+    v = (torch.randn(1, 1, 256, 128) * 0.1).half()
+    with pytest.raises(RuntimeError):
+        _run_npu(q, k, v, 128 ** -0.5, 3, input_layout="BNSD", keep_prob=0.9)
+    mask = torch.zeros(1, 3, 256, 256, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError):
+        _run_npu(q, k, v, 128 ** -0.5, 3, input_layout="BNSD", atten_mask=mask)
+
+
 # ---------------------------------------------------- pre_tokens tail mask ---
 @pytest.mark.parametrize("dtype,bf16_path", [
     (torch.float16, False),

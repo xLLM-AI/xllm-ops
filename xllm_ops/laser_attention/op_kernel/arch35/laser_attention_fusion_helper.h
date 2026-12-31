@@ -1,11 +1,10 @@
 /**
- * LaserAttention Ascend950 native CV entry. All workspace offsets are
- * relative to the user region; the kernel classes live in the
- * ops::laser_attention::arch35 namespace.
+ * LaserAttention Ascend950 (arch35) native CV entry. The CV direct path uses
+ * no user workspace; kernel classes live in ops::laser_attention::arch35.
  *
  * Template args come from the build-time dtype macros:
  *   DTYPE_QUERY / DTYPE_VALUE  -> QK dtype and V/P dtype (mixed: bf16/fp16)
- *   DTYPE_ATTENTION_OUT        -> float (uniform) or bfloat16_t (mixed)
+ *   DTYPE_ATTENTION_OUT        -> float (uniform) or bfloat16_t (mixed / BSND)
  */
 #ifndef LASER_ATTENTION_ARCH35_FUSION_HELPER_H
 #define LASER_ATTENTION_ARCH35_FUSION_HELPER_H

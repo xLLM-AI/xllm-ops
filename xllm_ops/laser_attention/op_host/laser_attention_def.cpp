@@ -97,8 +97,8 @@ public:
             {ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT, ge::DT_FLOAT}).Format(nd);
         a3.Output("attention_out").ParamType(REQUIRED).DataType(out).Format(nd);
         this->AICore().AddConfig("ascend910_93", a3);
-        // Ascend950 (arch35) native CV kernel: same three-column signature as
-        // A3 (fp16 dense, bf16 dense, bf16 QK + fp16 V mixed -> bf16 out).
+        // Ascend950 (arch35) native CV kernel: same four-column signature as
+        // A3 (fp16 dense, bf16 dense, bf16 QK + fp16 V mixed, raw BSND bf16).
         // The A5 tiling (key 3510) rejects any shape outside the supported
         // envelope, so no misconfig can reach the kernel.
         OpAICoreConfig a5;
