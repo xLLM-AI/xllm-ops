@@ -17,6 +17,7 @@ limitations under the License.
 #define X_ATTN_CATLASS_HELPER_H
 #include "shared_infer_catlass_kernel.h"
 #include "unshared_infer_catlass_kernel.h"
+#include "fused_infer_catlass_kernel.h"
 #include "combine_kernel.h"
 
 template <typename INPUT_T, typename KVLEN_T, bool SHARED_PAGED>
@@ -114,6 +115,29 @@ CATLASS_DEVICE void CallUnsharedInferKernel(const XAttnKernelCommonParams& param
     unsharedInferKernel(params);
 }
 
+
+template <typename INPUT_T, typename KVLEN_T>
+CATLASS_DEVICE void CallFusedInferKernel(const XAttnKernelCommonParams& params, XAttentionTilingData* tilingData) {
+    int32_t groupSize = tilingData->baseInfo.groupSize;
+    if (groupSize == 4) {
+        int32_t tt = 128 / groupSize;
+        int32_t tasksPerBatchHead = tilingData->baseInfo.beamSize / tt;
+        int32_t totalTasks = tilingData->baseInfo.batchSize * tilingData->baseInfo.kvHeads * tasksPerBatchHead;
+        int32_t coreNum = tilingData->sharedInfo.usedCoreNum;
+        bool useGroup2 = (tasksPerBatchHead % 2 == 0) && (totalTasks > 0) && (totalTasks % 2 == 0) &&
+                         ((totalTasks / 2) % coreNum == 0);
+        if (useGroup2) {
+            FusedFaInferKernel<INPUT_T, KVLEN_T, 4, 2> fusedKernel(tilingData);
+            fusedKernel(params);
+        } else {
+            FusedFaInferKernel<INPUT_T, KVLEN_T, 4, 1> fusedKernel(tilingData);
+            fusedKernel(params);
+        }
+    } else {
+        FusedFaInferKernel<INPUT_T, KVLEN_T, 2, 1> fusedKernel(tilingData);
+        fusedKernel(params);
+    }
+}
 
 template <typename INPUT_T>
 CATLASS_DEVICE void CallCombineScale(const XAttnKernelCommonParams& params, XAttentionTilingData* tilingData) {

@@ -327,6 +327,8 @@ class UnSharedInferKernel {
         int32_t halfVecRowOffset;
         int32_t blockQLen;
         int32_t blockKvLen;
+        int32_t cachedBatchId{-1};
+        int32_t cachedCacheBlockId{0};
         int32_t coreNum;
         int64_t coreIdx;
         int64_t subVecIdx{0};
@@ -345,7 +347,11 @@ class UnSharedInferKernel {
             int32_t batchId = groupTaskId / perBatchTaskNum;
             int32_t cacheBlockId = batchId;
             if constexpr (UNSHARED_PAGED) {
-                cacheBlockId = blockTableGm.GetValue(batchId);
+                if (batchId != cachedBatchId) {
+                    cachedBatchId = batchId;
+                    cachedCacheBlockId = blockTableGm.GetValue(batchId);
+                }
+                cacheBlockId = cachedCacheBlockId;
             }
             int32_t groupCountBlockId = groupTaskId % perBatchTaskNum;
             
