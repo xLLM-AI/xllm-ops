@@ -43,6 +43,7 @@ struct QkvLaunchParams {
   int32_t kvHeads;
   int32_t columns;
   int32_t kShift;
+  int32_t weightNz;
 };
 
 // Each Cube owns two bounded tiles, shared with its two Vector subcores.
@@ -85,17 +86,29 @@ class QkvgCv final {
     int32_t kv_heads;
     int32_t projection_columns;
     int32_t k_shift = 0;
+    bool weight_nz = false;
   };
   template <int32_t Core = g_coreType>
   CATLASS_DEVICE void operator()(const QkvLaunchParams& launch) {
     using namespace qkvrg;
     const Params p{
-        launch.x, launch.weight, launch.q, launch.k, launch.gate, launch.workspace,
-        launch.rows, launch.qGamma, launch.kGamma, launch.rope, launch.v, launch.rows,
+        launch.x,
+        launch.weight,
+        launch.q,
+        launch.k,
+        launch.gate,
+        launch.workspace,
+        launch.rows,
+        launch.qGamma,
+        launch.kGamma,
+        launch.rope,
+        launch.v,
+        launch.rows,
         ReferenceHeads ? kReferenceQHeads : launch.qHeads,
         ReferenceHeads ? kReferenceKvHeads : launch.kvHeads,
         ReferenceHeads ? kReferenceColumns : launch.columns,
         launch.kShift,
+        launch.weightNz != 0,
     };
     if constexpr (Core == AscendC::AIC) {
       cube(p);
@@ -136,7 +149,11 @@ class QkvgCv final {
 
   CATLASS_DEVICE void cube(const Params& p) {
 #if CATLASS_ARCH == 3510
-    cube_tiles<TileN>(p);
+    if (p.weight_nz) {
+      cube_tiles<TileN, true>(p);
+    } else {
+      cube_tiles<TileN>(p);
+    }
 #else
     if (p.k_shift != 0 && p.rows <= 48) {
       cube_tiles<64>(p);
@@ -146,10 +163,12 @@ class QkvgCv final {
 #endif
   }
 
-  template <int32_t ComputeN>
+  template <int32_t ComputeN, bool WeightNz = false>
   CATLASS_DEVICE void cube_tiles(const Params& p) {
 #if CATLASS_ARCH == 3510
-    qkvrg::QkvProjectionA5<TileM, TileN, TileK> block(resource_);
+    qkvrg::QkvProjectionA5<TileM, TileN, TileK, WeightNz> block(resource_);
+    const int32_t weight_cols =
+        (p.q_heads + 2 * p.kv_heads) * qkvrg::kHeadDim + p.q_heads;
 #else
     using NativeL1 = Catlass::GemmShape<TileM, ComputeN, TileK>;
     using NativeL0 = Catlass::GemmShape<TileM, ComputeN, 64>;
@@ -197,10 +216,12 @@ class QkvgCv final {
                                         : ComputeN);
 #if CATLASS_ARCH == 3510
         block(x[static_cast<int64_t>(row) * qkvrg::kHiddenSize],
-              w[static_cast<int64_t>(start_column) * qkvrg::kHiddenSize],
+              w,
               workspace[(core * 2 + slot) * TileM * TileN + inner],
               valid_rows,
-              valid_cols);
+              valid_cols,
+              weight_cols,
+              start_column);
 #else
         block(x[static_cast<int64_t>(row) * 6144],
               layout_a,
@@ -556,9 +577,22 @@ extern "C" __global__ __aicore__ void qkv_projection_rmsnorm_rope_gate(
     GET_TILING_DATA(data, tiling);
     using namespace qkvrg;
     QkvLaunchParams params{
-        x, weight, q, k, v, gate, AscendC::GetUserWorkspace(workspace),
-        qGamma, kGamma, rope, data.rows,
-        data.qHeads, data.kvHeads, data.columns, data.kShift,
+        x,
+        weight,
+        q,
+        k,
+        v,
+        gate,
+        AscendC::GetUserWorkspace(workspace),
+        qGamma,
+        kGamma,
+        rope,
+        data.rows,
+        data.qHeads,
+        data.kvHeads,
+        data.columns,
+        data.kShift,
+        data.weightNz,
     };
     // Preserve fixed strides and the aligned gate transfer for the common
     // 48Q/16KV shape, with a separate dynamic instantiation for other heads.

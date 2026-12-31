@@ -153,9 +153,9 @@ ge::graphStatus Tiling(gert::TilingContext* context)
     auto platform = platform_ascendc::PlatformAscendC(context->GetPlatformInfo());
     const bool isA5 =
         platform.GetSocVersion() == platform_ascendc::SocVersion::ASCEND950;
-    // The A5 projection kernel reads row-major weights only.
-    if (isA5 && weightFormat != ge::FORMAT_ND) {
-        return ge::GRAPH_FAILED;
+    if (isA5 && weightFormat == ge::FORMAT_FRACTAL_NZ &&
+        !FitsNzStride(weightShape.GetDim(0))) {
+      return ge::GRAPH_FAILED;
     }
     const uint32_t blocks =
         isA5 ? std::min<uint32_t>(platform.GetCoreNumAic(), kMaxA5Blocks)

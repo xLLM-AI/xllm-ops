@@ -53,6 +53,13 @@ inline bool DecodeHeads(int64_t columns, bool dynamic, HeadGeometry& heads)
     return true;
 }
 
+// A5 nZ copies encode the gap between K slabs in a 16-bit count of
+// 32-byte blocks. Each slab stores one block per padded BF16 column.
+inline bool FitsNzStride(int64_t columns) {
+  return columns > 0 &&
+         columns <= (std::numeric_limits<uint16_t>::max() / 16) * 16;
+}
+
 inline bool CheckShapes(const gert::Shape& x, const gert::Shape& weight, const gert::Shape& qGamma,
                         const gert::Shape& kGamma, const gert::Shape& rope, bool dynamic, HeadGeometry& heads)
 {

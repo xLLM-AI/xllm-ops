@@ -105,6 +105,33 @@ class QkvProjectionRmsnormRopeGateAlltoallRunner(Mc2AlltoallTestBase):
         torch.npu.synchronize()
         return q, k, v, gate
 
+    def _check_a5_nz(self, x: torch.Tensor, weight: torch.Tensor, q_gamma: torch.Tensor,
+                     k_gamma: torch.Tensor, rope: torch.Tensor, expected: tuple[torch.Tensor, ...]) -> None:
+        """Exercise both NZ readers against the ND projection and explicit exchange."""
+        import custom_ops_lib
+
+        nz = torch_npu.npu_format_cast(weight, 29)
+        assert torch_npu.get_npu_format(nz) == 29
+        fused = self.fused(x, nz, q_gamma, k_gamma, rope, 3, fill_nan=True)
+        for actual, ref in zip(fused, expected):
+            assert torch.equal(actual, ref)
+        del fused
+        local = tuple(x.new_full((ROWS, heads, HEAD_DIM), float("nan"))
+                      for heads in (Q_HEADS, KV_HEADS, KV_HEADS))
+        gate = torch.full_like(expected[3], float("nan"))
+        custom_ops_lib.qkv_projection_rmsnorm_rope_gate(
+            x, nz, q_gamma, k_gamma, rope, K_SHIFT, *local, gate)
+        assert torch.equal(gate, expected[3])
+        exchanged = self.reshard(*local, Q_HEADS // KV_HEADS, KV_HEADS // self.world_size)
+        for actual, ref in zip(exchanged, expected[:3]):
+            assert torch.equal(actual, ref)
+        # Excluding gate changes the projection width but not the NZ slab stride.
+        qkv = tuple(torch.full_like(t, float("nan")) for t in local)
+        custom_ops_lib.qkv_projection_rmsnorm_rope_gate(
+            x, nz, q_gamma, k_gamma, rope, K_SHIFT, *qkv, None)
+        for actual, ref in zip(qkv, local):
+            assert torch.equal(actual, ref)
+
     def run(self) -> bool:
         torch_npu.npu.set_device(self.rank)
         x, w, q_gamma, k_gamma, rope = self.make_inputs()
@@ -126,6 +153,9 @@ class QkvProjectionRmsnormRopeGateAlltoallRunner(Mc2AlltoallTestBase):
         q2, k2, v2, gate2 = self.fused(x, w, q_gamma, k_gamma, rope, 2)
         assert torch.equal(q, q2) and torch.equal(k, k2) and torch.equal(v, v2) and torch.equal(gate, gate2), \
             "two calls gave different results"
+        if "950" in torch.npu.get_device_name(self.rank):
+            del q, k, v, gate, q2, k2, v2, gate2
+            self._check_a5_nz(x, w, q_gamma, k_gamma, rope, (q_ref, k_ref, v_ref, gate_ref))
         return True
 
     def all_to_all_4d(self, t):

@@ -201,7 +201,11 @@ class QkvgCv final {
 
   CATLASS_DEVICE void cube(const Params& p) {
 #if CATLASS_ARCH == 3510
-    cube_tiles<TileN>(p);
+    if (p.weight_nz) {
+      cube_tiles<TileN, true>(p);
+    } else {
+      cube_tiles<TileN>(p);
+    }
 #else
     if (ShiftedK(p)) {
       if (p.rows <= 48) {
@@ -285,10 +289,12 @@ class QkvgCv final {
 #endif
 
   // Tiles of the K order of the installed MatMulV2, one 128-column tile per task.
-  template <int32_t ComputeN>
+  template <int32_t ComputeN, bool WeightNz = false>
   CATLASS_DEVICE void cube_tiles(const Params& p) {
 #if CATLASS_ARCH == 3510
-    qkvrg::QkvProjectionA5<TileM, TileN, TileK> block(resource_);
+    qkvrg::QkvProjectionA5<TileM, TileN, TileK, WeightNz> block(resource_);
+    const int32_t weight_cols =
+        (p.q_heads + 2 * p.kv_heads) * qkvrg::kHeadDim + p.q_heads;
 #else
     using NativeL1 = Catlass::GemmShape<TileM, ComputeN, TileK>;
     using NativeL0 = Catlass::GemmShape<TileM, ComputeN, 64>;
@@ -336,10 +342,12 @@ class QkvgCv final {
                                         : ComputeN);
 #if CATLASS_ARCH == 3510
         block(x[static_cast<int64_t>(row) * qkvrg::kHiddenSize],
-              w[static_cast<int64_t>(start_column) * qkvrg::kHiddenSize],
+              w,
               workspace[(core * 2 + slot) * TileM * TileN + inner],
               valid_rows,
-              valid_cols);
+              valid_cols,
+              weight_cols,
+              start_column);
 #else
         block(x[static_cast<int64_t>(row) * 6144],
               layout_a,

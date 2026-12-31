@@ -10,6 +10,8 @@ BEGIN_TILING_DATA_DEF(QkvProjectionRmsnormRopeGateTilingData)
     TILING_DATA_FIELD_DEF(int32_t, qHeads);
     TILING_DATA_FIELD_DEF(int32_t, kvHeads);
     TILING_DATA_FIELD_DEF(int32_t, columns);
-END_TILING_DATA_DEF;
-REGISTER_TILING_DATA_CLASS(QkvProjectionRmsnormRopeGate, QkvProjectionRmsnormRopeGateTilingData)
+    TILING_DATA_FIELD_DEF(int32_t, weightNz);
+    END_TILING_DATA_DEF;
+    REGISTER_TILING_DATA_CLASS(QkvProjectionRmsnormRopeGate,
+                               QkvProjectionRmsnormRopeGateTilingData)
 }  // namespace optiling

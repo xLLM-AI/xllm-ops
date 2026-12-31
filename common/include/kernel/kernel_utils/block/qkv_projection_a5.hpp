@@ -1,6 +1,8 @@
 /* Copyright 2026 The xLLM Authors. SPDX-License-Identifier: Apache-2.0 */
 #pragma once
 
+#include <type_traits>
+
 #include "kernel_utils/block/block_mmad_pingpong_tla_multi.hpp"
 
 namespace qkvrg {
@@ -25,8 +27,11 @@ CATLASS_DEVICE int64_t projection_task(int64_t index,
 
 // Both frontends share the same BF16 rounding boundary. Keep the workspace
 // pitch at TileN even for a partial gate tile, as expected by both AIVs.
-template <int32_t TileM, int32_t TileN, int32_t TileK>
+template <int32_t TileM, int32_t TileN, int32_t TileK, bool WeightNz>
 class QkvProjectionA5 {
+  using WeightLayout = std::conditional_t<WeightNz,
+                                          Catlass::layout::nZ,
+                                          Catlass::layout::ColumnMajor>;
   using MmPolicy = Catlass::Gemm::
       MmadPingpongTlaMulti<Catlass::Arch::Ascend950, true, false>;
   using MmTileCopy =
@@ -34,7 +39,7 @@ class QkvProjectionA5 {
                                              bfloat16_t,
                                              Catlass::layout::RowMajor,
                                              bfloat16_t,
-                                             Catlass::layout::ColumnMajor,
+                                             WeightLayout,
                                              bfloat16_t,
                                              Catlass::layout::RowMajor>;
   using MmL1 = tla::Shape<tla::Int<TileM>, tla::Int<TileN>, tla::Int<TileK>>;
@@ -61,16 +66,24 @@ class QkvProjectionA5 {
                                  AscendC::GlobalTensor<bfloat16_t> gmB,
                                  AscendC::GlobalTensor<bfloat16_t> gmC,
                                  int32_t valid_rows,
-                                 int32_t valid_cols) {
+                                 int32_t valid_cols,
+                                 int32_t weight_cols,
+                                 int32_t first_col) {
     constexpr int32_t hidden = kHiddenSize;
     auto layoutA = tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(
         valid_rows, hidden);
-    auto layoutB = tla::MakeLayout<bfloat16_t, Catlass::layout::ColumnMajor>(
-        hidden, valid_cols);
+    // The logical [N, K] weight is transposed for GEMM. NZ stores each
+    // K/16 slab across the full padded N, including any unused gate columns.
+    // CATLASS nZ copies these slabs directly into the existing L1 layout.
+    constexpr int32_t col_stride = WeightNz ? 16 : hidden;
+    auto layoutB = tla::MakeLayout<bfloat16_t, WeightLayout>(
+        hidden, WeightNz ? weight_cols : valid_cols);
     auto layoutC =
         tla::MakeLayout<bfloat16_t, Catlass::layout::RowMajor>(TileM, TileN);
     auto tA = tla::MakeTensor(gmA[0], layoutA, Catlass::Arch::PositionGM{});
-    auto tB = tla::MakeTensor(gmB[0], layoutB, Catlass::Arch::PositionGM{});
+    auto tB = tla::MakeTensor(gmB[static_cast<int64_t>(first_col) * col_stride],
+                              layoutB,
+                              Catlass::Arch::PositionGM{});
     auto tC = tla::MakeTensor(gmC[0], layoutC, Catlass::Arch::PositionGM{});
     // arch35 GemmCoord::Index is unsigned; brace-init from signed int32_t dims
     // is a C++11 narrowing error. Dims are always positive, so cast explicitly.
