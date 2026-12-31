@@ -83,6 +83,12 @@ TILING_DATA_FIELD_DEF(uint32_t, outDtype);
 TILING_DATA_FIELD_DEF(uint32_t, tilingVersion);
 TILING_DATA_FIELD_DEF(uint32_t, reserved0);
 TILING_DATA_FIELD_DEF(uint32_t, reserved1);
+TILING_DATA_FIELD_DEF(uint32_t, layoutMode);
+TILING_DATA_FIELD_DEF(uint32_t, qValidRows);
+TILING_DATA_FIELD_DEF(uint32_t, kValidRows);
+TILING_DATA_FIELD_DEF(uint32_t, qRowStride);
+TILING_DATA_FIELD_DEF(uint32_t, kvRowStride);
+TILING_DATA_FIELD_DEF(uint32_t, vTileNum);
 TILING_DATA_FIELD_DEF(uint64_t, userWsBytes);
 END_TILING_DATA_DEF;
 

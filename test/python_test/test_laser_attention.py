@@ -104,10 +104,11 @@ def test_laser_attention_npu(batch, head_num, seq_len, head_dim, dtype):
 
 @pytest.fixture
 def a3_device():
+    """Full-layout device fixture: A3 and A5 both implement BNSD / raw BSND."""
     torch_npu.npu.set_device(int(os.getenv("NPU_DEVICE_ID", os.getenv("ASCEND_DEVICE_ID", "0"))))
     name = torch_npu.npu.get_device_name()
-    if "910_93" not in name and "910C" not in name:
-        pytest.skip("Mixed Q/K and V dtypes and raw BSND require Ascend A3")
+    if "910_93" not in name and "910C" not in name and "950" not in name:
+        pytest.skip("Mixed Q/K and V dtypes and raw BSND require Ascend A3 or A5")
 
 
 def test_laser_attention_ring_lse(a3_device):
@@ -232,3 +233,35 @@ def test_laser_attention_mixed_large_scale(a3_device):
     )
     torch.testing.assert_close(out.cpu(), torch.ones_like(q), rtol=0, atol=0)
     torch.testing.assert_close(lse.cpu(), torch.full_like(lse.cpu(), math.log(256)), rtol=0, atol=0.01)
+
+
+def _pack_value_v16(value):
+    """Prepack [B, Nkv, S, 128] fp16 V into BNSD_V16 fractals [S/16, D/16, 16, 16]."""
+    b, kvh, s, d = value.shape
+    assert d == 128 and s % 16 == 0
+    return (value.reshape(b, kvh, s // 16, 16, d // 16, 16)
+            .permute(0, 1, 2, 4, 3, 5)
+            .contiguous()
+            .reshape(b, kvh, s, d))
+
+
+@pytest.mark.parametrize("batch,seq_len", [(1, 256), (1, 512), (2, 256)])
+def test_laser_attention_bnsd_v16(a3_device, batch, seq_len):
+    """BNSD_V16: mixed BNSD Q/K with prepacked fp16 V (headNum=3, kvHeads=1)."""
+    torch.manual_seed(4242)
+    heads = 3
+    q = (torch.randn(batch, heads, seq_len, 128) * 0.5).bfloat16()
+    k = (torch.randn(batch, 1, seq_len, 128) * 0.5).bfloat16()
+    v = (torch.randn(batch, 1, seq_len, 128) * 0.5).half()
+    scale = 128 ** -0.5
+    packed = _pack_value_v16(v)
+    args = q.npu(), k.npu(), packed.npu(), scale, heads
+    absent, plain = custom_ops.laser_attention_npu(*args, input_layout="BNSD_V16")
+    lse, out = custom_ops.laser_attention_npu(*args, input_layout="BNSD_V16", return_lse=True)
+    assert absent is None and out.dtype == torch.bfloat16 and out.is_contiguous()
+    torch.testing.assert_close(plain.cpu(), out.cpu(), rtol=0, atol=0)
+    expected_lse, expected = _laser_attention_golden(
+        q, k.expand(batch, heads, -1, -1), v.expand(batch, heads, -1, -1), scale
+    )
+    torch.testing.assert_close(out.cpu().float(), expected, rtol=0.01, atol=0.003)
+    torch.testing.assert_close(lse.cpu(), expected_lse, rtol=0, atol=0.01)

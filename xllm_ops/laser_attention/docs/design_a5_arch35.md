@@ -118,8 +118,8 @@ SetTilingKey(3510)；SetBlockDim(coreNum)。
 A3 摸底关键事实（详见语义提取报告，代码行号为准）：
 - `isTriangle=false`、`sparseMode=0` 在 A3 tiling 中**硬编码**（tiling.cpp:198-201），causal/滑窗/sparse 是休眠半成品；
 - `atten_mask/alibi_mask/drop_mask/keep_prob/next_tokens/isHighPrecision` 在 A3 全部可达形态中**被接受但忽略**（kernel 无实际消费点）；
-- A3 真实能力 = fp16 dense（key0）+ bf16 dense（key1）+ **GQA**（headGroupSize 寻址）+ **mixed**（bf16 QK × fp16 V → bf16 out，key2：B=1、q/kv 行 %256、≤147456、w<256）+ **pre_tokens 尾区剔除**；
-- k 维非 128 倍数时 A3 按 `floor(Sk/128)` 截断（超出列不参与计算）；q 维截断丢弃（尾行输出未定义 → A5 维持拒绝，属安全超集）。
+- A3 真实能力 = fp16 dense（key0）+ bf16 dense（key1）+ **GQA**（headGroupSize 寻址）+ **mixed**（bf16 QK × fp16 V → bf16 out，key2：任意 batch、q/kv 行 %256、w<256；`#145` 已放开 B=1 与 147456 行上限）+ **pre_tokens 尾区剔除**；
+- k 维非 128 倍数时 A3 按 `floor(Sk/128)` 截断（超出列不参与计算）；q 维同样按 `floor(Sq/128)` 截断丢弃尾行（输出缓冲区预置零），A5 的 `qTileNum` 与 `LaValidOutRows` 复刻该行为；
 
 **对齐项**：GQA、bf16 用例、mixed 精度签名、pre_tokens 尾区剔除（复刻 A3 公式）、可选输入接受并忽略（与 A3 一致）、k 尾截断语义。
 **不做**：causal/sparse 真实语义（A3 无基准）、atten/alibi/dropout 的真实效果（A3 亦无）。
@@ -153,7 +153,7 @@ outBase(b,n) = qBase
 
 dtype 三元组 `(Tqk=bf16, Tv=fp16, Tout=bf16)`：QK bf16×bf16→L0C fp32（与现路径一致，arch35 Mmad 原生支持）；P 按 **fp16** 折半写回（与 fp16 dense 同模板参数）；PV fp16×fp16→fp32；输出 Cast 到 **bf16**（RINT，fp16→bf16 经 fp32 中转）。kernel 模板改为 `<Tqk, Tv, Tout>`，入口用 `DTYPE_QUERY / DTYPE_VALUE / DTYPE_ATTENTION_OUT` 注入。
 
-A3 的 compact diagonal / dense-fast 属性能实现（语义与通用路径相同），A5 不复刻；mixed 的 tiling 校验对齐 A3：`batch==1`、q/kv 行 `%256==0`、`<=147456`、`k.dim1==v.dim1`、`0<=w<256`。
+A3 的 compact diagonal / dense-fast 属性能实现（语义与通用路径相同），A5 不复刻；mixed 的 tiling 校验对齐 A3 HEAD（`#145` 后）：任意 batch（q/k/v 的 dim0 必须一致）、q/kv 行 `%256==0`、`k.dim1==v.dim1`、`0<=w<256`，不再限制 `batch==1` 或 147456 行。
 
 ### 6.5 def 签名（ascend950 换成带参注册）
 
@@ -193,3 +193,31 @@ A3 的 compact diagonal / dense-fast 属性能实现（语义与通用路径相�
 | AIC/AIV flag 死锁 | 首版串行流水（非深度 ping-pong），先跑通再优化 |
 | `-n` 单算子构建后 vendor 只剩 laser，其它 A5 用例受影响 | 构建前备份 vendor，测试后恢复/或全量重建 |
 | tiling key 3510 未进 ini 导致 kernel 走不到 arch35 分支 | CMake 同时配 `--tiling_key=3510` 与 `add_ops_tiling_keys`（V2 双机制，照抄 cross_attention） |
+
+
+## 8. v3：输入布局三实现对齐（2026-12-31）
+
+A3 host 可达的三个输入布局实现全部在 A5 落地，接口契约与 A3 一致（调用方无需感知芯片差异）：
+
+| 布局 | 形状 / dtype | A5 实现方式 |
+|------|--------------|-------------|
+| `BNSD` | `[B,N,S,128]`，fp16/bf16 同型，或 mixed（bf16 QK × fp16 V → bf16 out） | 原路径；LSE FP32 `[B,N,S]` |
+| raw `BSND` | Q `[B,Sq,N,128]`、K/V `[B,Skv,Nkv,128]` bf16 → bf16 out | stride-aware ND2NZ（`srcDValue = N*128 / Nkv*128`）直接读原张量，无 GM 预处理；输出 MTE3 跨头写回；LSE `[B,N,Align256(Sq)]` |
+| `BNSD_V16` | BNSD Q/K（bf16）+ 预打包 fp16 V（`[S/16,D/16,16,16]` 分形顺序 `(n1,d1)`），`headNum=3, kvHeads=1` | V 按分形块线性重排进 L1（ND2NZ 生成顺序是 `(d1,n1)`，需按 16×16 b16 分形互换） |
+
+共同点：
+- A5 的 S 始终 FP32（L0C/UB），无 A3 的 FP16 score 2^16 补偿，三布局都用 `scaleValue = *pScale`。
+- `BSND` 的 `qSeqlen/kSeqlen` 与 A3 一样向上对齐到 256，`visibleCols = kValidRows`（等价 A3 `windowLen = Align256(Skv) - Skv` 的尾部剔除）；输出与 LSE 只写有效行（LSE 写回按 8 float 对齐补 0，落在对齐区内的无效行）。
+- `BSND` / mixed（`BNSD` mixed 与 `BNSD_V16`）拒绝可选 mask 且要求 `keep_prob == 1.0`；`BSND` 要求 `pre_tokens == INT32_MAX` 且 `|scale| <= 65504`（与 A3 `TileRawBsnd` / mixed 校验一致）。
+- A5 对 A3 未显式校验但 kernel 行为未定义的输入保留更严的显式拒绝：`headDim != 128`、非 `BSND` 时 `pre_tokens < 0 || >= 256`（A3 fp16 尾掩码公式在 `w >= 256` 时 `tailLen = (256-w)%128` 为负）、非 mixed 的 `BNSD_V16` 及未知 `input_layout` 字符串；正常模型调用不会命中这些边界。
+- tiling POD `LA_TILING_VERSION = 3`，新增 `layoutMode / qValidRows / kValidRows / qRowStride / kvRowStride / vTileNum`（`sizeof == 112`，`offsetof(userWsBytes) == 104`）。
+
+### 8.1 修复：PV 拍 MTE1→M 屏障位置（raw BSND 尾块不确定性的根因）
+
+现象：仅 raw `BSND` 且 `kValidRows % 128 != 0`（尾拍 `nValue < 128`）时输出随运行次数随机出错；LSE 始终正确，错误只在 O/PV 累加。
+
+根因：`PvBeat` 中的 `SetFlag<HardEvent::MTE1_M>(EV_M_PV)` 在 `SplitAWholeP` 之后、**`SplitBForPv` 之前**发出，只保证了 P（L0A）落地就绪，`Mmad` 可能读到尚未搬入 L0B 的 V。短 `nValue` 的 ND2NZ + `FillPanelTail` 让该拍的 V 加载更慢，窗口被放大，因此该形态高频复现；K/V 都按整块 128 行加载时窗口消失（与诊断结论一致）。
+
+修复：把 MTE1→M 屏障移到 `SplitBForPv` 之后，两次 Split（P 进 L0A、V 进 L0B）都在同一个 flag 之前完成，与 `cross_attention` 的做法一致（其 `PvBeat` 在 SplitA/SplitB 之后分别 set/wait 两个 `MTE1_M` flag）。
+
+验证：`test_laser_attention.py` + `test_laser_attention_ext.py` 共 35 passed，1 failed 仅因环境缺少 `ring_attention_merge` 算子（LA 部分断言通过）；raw BSND 尾长 1..127 与 skv 128..513 随机数据 `maxdev <= 0.0021`；`(1,16,512,128)` 60 次重复采样 `TOTAL_BAD=0`；新增 `test_laser_attention_bnsd_v16[256/512]` 通过（`maxdev 2.6e-4`，LSE 误差 0）。

@@ -3,15 +3,17 @@
  *
  * Structure follows cross_attention's arch35 fusion kernel with the
  * laser-specific simplifications: fixed 128-row q tiles, dense attention,
- * FP32 or BF16 attention_out written back by the AIV, and
- * softmax_log_max_sum left untouched (same externally visible behavior as
- * the A2/A3 kernels).
+ * FP32 or BF16 attention_out and FP32 softmax_log_max_sum written back by the
+ * AIV (row_max + ln(row_sum), matching A3).
  *
- * Capability set mirrors the A3 host-reachable shapes:
- *   - uniform fp16 / bf16 QKV (Tqk == Tv == the dtype, Tout = float);
+ * Capability set mirrors the three A3 host-reachable layout implementations:
+ *   - BNSD: uniform fp16 / bf16 QKV (Tout = float), or bf16 Q/K x fp16 V ->
+ *     bf16 out (A3 mixed key2 route: S/P in fp16, PV accum fp32);
+ *   - raw BSND: [B,S,N,128] bf16 Q/K/V -> [B,S,N,128] bf16 out, handled with
+ *     stride-aware ND2NZ / MTE3 descriptors and valid-row clamping;
+ *   - BNSD_V16: BNSD Q/K + V prepacked as 128x128 NZ tiles
+ *     ([S/16,D/16,16,16]), loaded linearly into L1;
  *   - GQA via headGroupSize (q head n -> kv head n / g, A3 addressing);
- *   - mixed bf16 Q/K x fp16 V -> bf16 out (A3 key2 numeric route: S/P in
- *     fp16, PV accum fp32, final cast to bf16);
  *   - pre_tokens tail masking: the host precomputes visibleCols with the
  *     A3 formulas and the AIV clamps each beat's softmax to it.
  *
@@ -89,6 +91,10 @@ constexpr Mapi::CastTrait LA_CAST_F32_TO_BF16 = {Mapi::RegLayout::ZERO, Mapi::Sa
 struct LaTaskDesc {
     uint64_t qBase;      // element offset of the 128 x 128 Q panel in GM
     uint64_t kvBase;     // element offset of the mapped K/V [kSeqlen x 128] panels
+    uint64_t vPackedBase; // BNSD_V16: packed NZ V base for this (b, kvh)
+    uint64_t lseRowBase; // [B,N,qSeqlen] logical LSE row base
+    uint32_t qRowBase;   // first Q row of this task (in padded qSeqlen)
+    uint32_t qRows;      // valid Q rows in this 128-row tile (GM clamp)
     uint32_t kvLoops;    // beats = ceil(visibleCols / 128)
     uint32_t visibleCols; // softmax-visible columns (pre_tokens tail mask folded in)
 };
@@ -102,11 +108,35 @@ __aicore__ inline void LaParseTask(const __gm__ LaserAttentionArch35TilingData* 
     // A3 GQA mapping: q head n uses kv head n / headGroupSize
     // (AddressMappingForwardOnline.h:217-219).
     const uint32_t kvh = n / t->headGroupSize;
-    d.qBase = (static_cast<uint64_t>(b * t->headNum + n) * t->qSeqlen +
-               static_cast<uint64_t>(qTile) * LA_R) * LA_HEAD_DIM;
-    d.kvBase = (static_cast<uint64_t>(b * t->kvHeads + kvh) * t->kSeqlen) * LA_HEAD_DIM;
+    if (t->layoutMode == LA_LAYOUT_BSND) {
+        // Raw BSND: Q/out [B,qValidRows,N,128], K/V [B,kValidRows,Nkv,128].
+        d.qBase = ((static_cast<uint64_t>(b) * t->qValidRows + qTile * LA_R) * t->headNum + n) *
+                  LA_HEAD_DIM;
+        d.kvBase = (static_cast<uint64_t>(b) * t->kValidRows * t->kvHeads + kvh) * LA_HEAD_DIM;
+    } else {
+        // BNSD / BNSD_V16: [B,N,S,128] Q/K, fp32 LSE [B,N,qSeqlen].
+        d.qBase = (static_cast<uint64_t>(b * t->headNum + n) * t->qSeqlen +
+                   static_cast<uint64_t>(qTile) * LA_R) * LA_HEAD_DIM;
+        d.kvBase = (static_cast<uint64_t>(b * t->kvHeads + kvh) * t->kSeqlen) * LA_HEAD_DIM;
+    }
+    d.vPackedBase = t->layoutMode == LA_LAYOUT_BNSD_V16
+                        ? static_cast<uint64_t>(b * t->kvHeads + kvh) * t->vTileNum * LA_A_ELEMS
+                        : d.kvBase;
+    d.lseRowBase = static_cast<uint64_t>(b * t->headNum + n) * t->qSeqlen +
+                   static_cast<uint64_t>(qTile) * LA_R;
+    d.qRowBase = qTile * LA_R;
+    const uint32_t qRemain = t->qValidRows > d.qRowBase ? t->qValidRows - d.qRowBase : 0u;
+    d.qRows = qRemain < LA_R ? qRemain : LA_R;
     d.kvLoops = t->kvLoops;
     d.visibleCols = t->visibleCols;
+}
+
+// Number of valid GM output/LSE rows in [rowBase, rowBase + count).
+__aicore__ inline uint32_t LaValidOutRows(const __gm__ LaserAttentionArch35TilingData* t,
+                                           uint32_t rowBase, uint32_t count)
+{
+    const uint32_t remain = t->qValidRows > rowBase ? t->qValidRows - rowBase : 0u;
+    return remain < count ? remain : count;
 }
 
 // Visible K columns for a beat (A3 tail-mask semantics).
@@ -126,7 +156,7 @@ __aicore__ inline uint32_t LaBeatVisible(const LaTaskDesc& d, uint32_t beat)
 __aicore__ inline uint32_t LaBeatGmRows(const __gm__ LaserAttentionArch35TilingData* t, uint32_t beat)
 {
     const uint32_t base = beat * LA_KV_TILE;
-    const uint32_t remain = t->kSeqlen - base;
+    const uint32_t remain = t->kValidRows > base ? t->kValidRows - base : 0u;
     return remain < LA_KV_TILE ? remain : LA_KV_TILE;
 }
 
@@ -290,39 +320,95 @@ private:
     }
 
     // ---- GM -> L1 ND2NZ: one whole-panel interleaved NZ descriptor ----
-    __aicore__ inline void LoadPanel(GlobalTensor<Tqk>& src, uint64_t off, LocalTensor<Tqk>& dst, uint32_t nRows)
+    // rowStride is the GM element offset between adjacent rows (128 for BNSD,
+    // headNum*128 / kvHeads*128 for raw BSND).
+    __aicore__ inline void LoadPanel(GlobalTensor<Tqk>& src, uint64_t off, LocalTensor<Tqk>& dst,
+                                     uint32_t nRows, uint32_t rowStride)
     {
         Nd2NzParams nd;
         nd.ndNum = 1;
         nd.nValue = static_cast<uint16_t>(nRows);
         nd.dValue = LA_HEAD_DIM;
         nd.srcNdMatrixStride = 0;
-        nd.srcDValue = LA_HEAD_DIM;
+        nd.srcDValue = rowStride;
         nd.dstNzC0Stride = static_cast<uint16_t>(LA_KV_TILE);   // panel row pitch in NZ
         nd.dstNzNStride = 1;
         nd.dstNzMatrixStride = 0;
         DataCopy(dst, src[off], nd);
     }
 
-    __aicore__ inline void LoadVPanel(GlobalTensor<Tv>& src, uint64_t off, LocalTensor<Tv>& dst, uint32_t nRows)
+    __aicore__ inline void LoadVPanel(GlobalTensor<Tv>& src, uint64_t off, LocalTensor<Tv>& dst,
+                                      uint32_t nRows, uint32_t rowStride)
     {
         Nd2NzParams nd;
         nd.ndNum = 1;
         nd.nValue = static_cast<uint16_t>(nRows);
         nd.dValue = LA_HEAD_DIM;
         nd.srcNdMatrixStride = 0;
-        nd.srcDValue = LA_HEAD_DIM;
+        nd.srcDValue = rowStride;
         nd.dstNzC0Stride = static_cast<uint16_t>(LA_KV_TILE);
         nd.dstNzNStride = 1;
         nd.dstNzMatrixStride = 0;
         DataCopy(dst, src[off], nd);
     }
 
+    // Tail of a <128-row GM panel duplicates its leading valid rows so every
+    // lane multiplies against finite data (0 * stale-NaN would poison O).
+    // NZ row r of a panel lives at (d1 * LA_KV_TILE + r) * LA_C0, so a copy
+    // whose destination base is r0 * LA_C0 with dstNzC0Stride = LA_KV_TILE
+    // lands on row slots [r0, r0 + nValue). The fill repeats the panel's own
+    // leading q = min(nValue, 16) rows with ndNum matrices (dstNzMatrixStride
+    // advances a matrix by q rows: q * LA_C0, counted in elements), then one
+    // last descriptor for the remainder, so at most 3 MTE2 descriptors run
+    // per tail panel instead of one per row.
+    template <typename T>
+    __aicore__ inline void FillPanelTail(GlobalTensor<T>& src, uint64_t off, LocalTensor<T>& dst,
+                                         uint32_t nRows, uint32_t rowStride)
+    {
+        if (nRows >= LA_KV_TILE) {
+            return;
+        }
+        Nd2NzParams fill;
+        fill.ndNum = 1;
+        fill.nValue = static_cast<uint16_t>(nRows < LA_BLOCK_CUBE ? nRows : LA_BLOCK_CUBE);
+        fill.dValue = LA_HEAD_DIM;
+        fill.srcNdMatrixStride = 0;
+        fill.srcDValue = rowStride;
+        fill.dstNzC0Stride = static_cast<uint16_t>(LA_KV_TILE);
+        fill.dstNzNStride = 1;
+        fill.dstNzMatrixStride = static_cast<uint32_t>(fill.nValue) * LA_C0;
+        const uint32_t tail = LA_KV_TILE - nRows;
+        const uint32_t q = fill.nValue;
+        uint32_t dstRow = nRows;
+        if (tail >= q) {
+            fill.ndNum = static_cast<uint16_t>(tail / q);
+            DataCopy(dst[dstRow * LA_C0], src[off], fill);
+            dstRow += (tail / q) * q;
+        }
+        if ((tail % q) != 0u) {
+            fill.ndNum = 1;
+            fill.nValue = static_cast<uint16_t>(tail % q);
+            fill.dstNzMatrixStride = static_cast<uint32_t>(fill.nValue) * LA_C0;
+            DataCopy(dst[dstRow * LA_C0], src[off], fill);
+        }
+    }
+
     __aicore__ inline void LoadQ(const LaTaskDesc& d)
     {
         LocalTensor<Tqk> a1(TPosition::A1, LA_L1_ADDR_Q, LA_A_ELEMS);
         if (qSeen_ != 0u) { WaitFlag<HardEvent::MTE1_MTE2>(EV_QF); } else { qSeen_ = 1u; }
-        LoadPanel(qGm_, d.qBase, a1, LA_R);
+        const uint32_t rowStride = tiling_->qRowStride;
+        if (d.qRows > 0u) {
+            LoadPanel(qGm_, d.qBase, a1, d.qRows, rowStride);
+            FillPanelTail(qGm_, d.qBase, a1, d.qRows, rowStride);
+        } else {
+            // BSND pads qSeqlen to 256: a whole 128-row tile can sit past the
+            // valid rows. Its output is never written; load the head's first
+            // row instead so no out-of-bounds read or stale L1 panel occurs.
+            const uint64_t headBase = d.qBase - static_cast<uint64_t>(d.qRowBase) * rowStride;
+            LoadPanel(qGm_, headBase, a1, 1u, rowStride);
+            FillPanelTail(qGm_, headBase, a1, 1u, rowStride);
+        }
         SetFlag<HardEvent::MTE2_MTE1>(EV_Q);
     }
 
@@ -336,46 +422,59 @@ private:
         // K rows: the visible window is masked in the AIV; the copy covers the
         // whole 128-row block whenever the GM has them (A3 computes whole
         // blocks; columns past visibleCols never win the max / feed exp).
-        LoadPanel(kGm_, d.kvBase + static_cast<uint64_t>(beat) * LA_KV_TILE * LA_HEAD_DIM, b1,
-                  LA_KV_TILE);
+        const uint64_t off = d.kvBase +
+                             static_cast<uint64_t>(beat) * LA_KV_TILE * tiling_->kvRowStride;
+        const uint32_t nValue = LaBeatGmRows(tiling_, beat);
+        const uint32_t rowStride = tiling_->kvRowStride;
+        if (nValue > 0u) {
+            LoadPanel(kGm_, off, b1, nValue, rowStride);
+            FillPanelTail(kGm_, off, b1, nValue, rowStride);
+        } else {
+            LoadPanel(kGm_, d.kvBase, b1, 1u, rowStride);
+            FillPanelTail(kGm_, d.kvBase, b1, 1u, rowStride);
+        }
         SetKLoaded(slot);
     }
 
     // Load one V tile; the tail duplicates leading valid rows so every PV lane
     // multiplies against finite data (0 * stale-NaN would poison O).
+    // BNSD_V16 stores V prepacked as 128x128 fractal tiles whose fractal order
+    // is (n1=S/16, d1=D/16) while the L1 panel ND2NZ produces (d1, n1); each
+    // fractal is 16x16 b16 (512 B, 16 blocks of 32 B). Re-order one fractal
+    // (16 blocks) per copy with a one-block source stride.
     __aicore__ inline void LoadV(const LaTaskDesc& d, uint32_t beat)
     {
         const uint32_t slot = beat % LA_V_L1_SLOTS;
         LocalTensor<Tv> b1(TPosition::B1, VL1Off(beat), LA_B_ELEMS);
         if (vSeen_[slot] != 0u) { WaitVFree(slot); } else { vSeen_[slot] = 1u; }
-        const uint64_t off = d.kvBase + static_cast<uint64_t>(beat) * LA_KV_TILE * LA_HEAD_DIM;
-        const uint32_t nValue = LaBeatGmRows(tiling_, beat);
-        Nd2NzParams nd;
-        nd.ndNum = 1;
-        nd.nValue = static_cast<uint16_t>(nValue);
-        nd.dValue = LA_HEAD_DIM;
-        nd.srcNdMatrixStride = 0;
-        nd.srcDValue = LA_HEAD_DIM;
-        nd.dstNzC0Stride = LA_KV_TILE;
-        nd.dstNzNStride = 1;
-        nd.dstNzMatrixStride = 0;
-        DataCopy(b1, vGm_[off], nd);
-        if (nValue < LA_KV_TILE) {
-            const uint32_t fill = LA_KV_TILE - nValue;
-            const uint32_t q = (nValue < LA_BLOCK_CUBE) ? nValue : LA_BLOCK_CUBE;
-            Nd2NzParams nf = nd;
-            nf.dstNzMatrixStride = static_cast<uint32_t>(q) * LA_C0;
-            nf.nValue = static_cast<uint16_t>(q);
-            uint32_t dst = nValue * LA_C0;
-            if (fill >= q) {
-                nf.ndNum = static_cast<uint16_t>(fill / q);
-                DataCopy(b1[dst], vGm_[off], nf);
-                dst += (fill / q) * q * LA_C0;
+        if (tiling_->layoutMode == LA_LAYOUT_BNSD_V16) {
+            constexpr uint32_t nFrac = LA_KV_TILE / LA_BLOCK_CUBE;
+            constexpr uint32_t dFrac = LA_HEAD_DIM / LA_BLOCK_CUBE;
+            constexpr uint32_t fracElems = LA_BLOCK_CUBE * LA_C0;
+            const uint64_t tileOff = d.vPackedBase + static_cast<uint64_t>(beat) * LA_A_ELEMS;
+            DataCopyParams cp;
+            cp.blockCount = static_cast<uint16_t>(LA_BLOCK_CUBE);
+            cp.blockLen = 1u;                                   // 32 B
+            cp.srcStride = 0u;
+            cp.dstStride = 0u;
+            for (uint32_t d1 = 0; d1 < dFrac; ++d1) {
+                for (uint32_t n1 = 0; n1 < nFrac; ++n1) {
+                    const uint32_t srcOff = (n1 * dFrac + d1) * fracElems;
+                    const uint32_t dstOff = (d1 * nFrac + n1) * fracElems;
+                    DataCopy(b1[dstOff], vGm_[tileOff + srcOff], cp);
+                }
             }
-            if ((fill % q) != 0u) {
-                nf.ndNum = 1;
-                nf.nValue = static_cast<uint16_t>(fill % q);
-                DataCopy(b1[dst], vGm_[off], nf);
+        } else {
+            const uint64_t off = d.kvBase +
+                                 static_cast<uint64_t>(beat) * LA_KV_TILE * tiling_->kvRowStride;
+            const uint32_t nValue = LaBeatGmRows(tiling_, beat);
+            const uint32_t rowStride = tiling_->kvRowStride;
+            if (nValue > 0u) {
+                LoadVPanel(vGm_, off, b1, nValue, rowStride);
+                FillPanelTail(vGm_, off, b1, nValue, rowStride);
+            } else {
+                LoadVPanel(vGm_, d.kvBase, b1, 1u, rowStride);
+                FillPanelTail(vGm_, d.kvBase, b1, 1u, rowStride);
             }
         }
         SetVLoaded(slot);
@@ -556,7 +655,6 @@ private:
         WaitPReady();                            // both subs wrote this beat's P
         SplitAWholeP(a2, a1);
         NotifyPFree();                           // L1 P slot read: AIV may overwrite
-        SetFlag<HardEvent::MTE1_M>(EV_M_PV);     // (paired below after the B split)
 
         WaitVLoaded(vSlot);
         if (l0bSeen_[bSlot] != 0u) { WaitL0BFree(bSlot); } else { l0bSeen_[bSlot] = 1u; }
@@ -565,7 +663,11 @@ private:
         if (beat + LA_V_L1_SLOTS < d.kvLoops) {
             LoadV(d, beat + LA_V_L1_SLOTS);
         }
-        WaitFlag<HardEvent::MTE1_M>(EV_M_PV);    // P panel in L0A (ordered on MTE1)
+        // One MTE1 -> M flag issued after BOTH splits: the M pipe must see P (L0A) and
+        // V (L0B) landed before Mmad reads them. Issuing it between the two splits (as
+        // this used to) only orders the P move; Mmad could start on a stale L0B.
+        SetFlag<HardEvent::MTE1_M>(EV_M_PV);
+        WaitFlag<HardEvent::MTE1_M>(EV_M_PV);
 
         if (fixPVSeen_[cSlot] != 0u) { WaitFixmPV(cSlot); } else { fixPVSeen_[cSlot] = 1u; }
         MmadParams mp;
@@ -953,6 +1055,13 @@ private:
         __local_mem__ float* oPtr = UbF32(LA_UB_O);
         __local_mem__ float* lsumPtr = UbF32(LA_UB_LSUM);
         const uint16_t nRows = static_cast<uint16_t>(nRows_);
+        const bool bsndOut = tiling_->layoutMode == LA_LAYOUT_BSND;
+        const uint64_t outRowStride = bsndOut
+            ? static_cast<uint64_t>(tiling_->headNum) * LA_HEAD_DIM
+            : LA_HEAD_DIM;
+        const uint16_t outDstStride = bsndOut
+            ? static_cast<uint16_t>((tiling_->headNum - 1u) * (LA_HEAD_DIM * sizeof(Tout) / 32u))
+            : 0u;
         if constexpr (AscendC::IsSameType<Tout, float>::value) {
             __VEC_SCOPE__
             {
@@ -974,20 +1083,23 @@ private:
             SetFlag<HardEvent::V_MTE3>(EV_MTE3_OUT);
             WaitFlag<HardEvent::V_MTE3>(EV_MTE3_OUT);
             LocalTensor<float> outL = UbF32Tensor(LA_UB_O, LA_SUB_ROWS * LA_HEAD_DIM);
-            DataCopyParams cp;
-            cp.blockCount = nRows;                     // 64 rows
-            cp.blockLen = static_cast<uint16_t>(LA_HEAD_DIM * sizeof(float) / 32u);  // 512B
-            cp.srcStride = 0;
-            cp.dstStride = 0;
-            DataCopy(outGm_[d.qBase + static_cast<uint64_t>(begin_) * LA_HEAD_DIM], outL, cp);
+            const uint32_t outRows = LaValidOutRows(tiling_, d.qRowBase + begin_, nRows);
+            if (outRows > 0u) {
+                DataCopyParams cp;
+                cp.blockCount = static_cast<uint16_t>(outRows);
+                cp.blockLen = static_cast<uint16_t>(LA_HEAD_DIM * sizeof(float) / 32u);  // 512B
+                cp.srcStride = 0;
+                cp.dstStride = outDstStride;
+                DataCopy(outGm_[d.qBase + static_cast<uint64_t>(begin_) * outRowStride], outL, cp);
+            }
             SetFlag<HardEvent::MTE3_V>(EV_MTE3_OUT);
             WaitFlag<HardEvent::MTE3_V>(EV_MTE3_OUT);
         } else {
-            // bf16 (mixed): per 16-row chunks, cast into the head of the O area
-            // (which the chunk itself has just consumed: 16 bf16 rows = 4 KB =
-            // the first 8 fp32 O rows' bytes, below the next chunk's reads) and
-            // store with one multi-block descriptor. Avoids staging through the
-            // P ring, whose last MTE3 read has no paired credit here.
+            // bf16 (mixed / raw BSND): per 16-row chunks, cast into the head of
+            // the O area (which the chunk itself has just consumed: 16 bf16 rows
+            // = 4 KB = the first 8 fp32 O rows' bytes, below the next chunk's
+            // reads) and store with one multi-block descriptor. Avoids staging
+            // through the P ring, whose last MTE3 read has no paired credit here.
             LocalTensor<Tout> oView(TPosition::VECCALC, LA_UB_O, 8);
             __local_mem__ Tout* outPtr = (__local_mem__ Tout*)oView.GetPhyAddr();
             for (uint32_t c = 0; c < LA_SUB_ROWS / LA_BLOCK_CUBE; ++c) {
@@ -1014,14 +1126,18 @@ private:
                 }
                 SetFlag<HardEvent::V_MTE3>(EV_MTE3_OUT);
                 WaitFlag<HardEvent::V_MTE3>(EV_MTE3_OUT);
-                LocalTensor<Tout> outL(TPosition::VECCALC, LA_UB_O, LA_BLOCK_CUBE * LA_HEAD_DIM);
-                DataCopyParams cp;
-                cp.blockCount = static_cast<uint16_t>(LA_BLOCK_CUBE);
-                cp.blockLen = static_cast<uint16_t>(LA_HEAD_DIM * sizeof(Tout) / 32u);  // 256B
-                cp.srcStride = 0;
-                cp.dstStride = 0;
-                DataCopy(outGm_[d.qBase + (static_cast<uint64_t>(begin_) + c * LA_BLOCK_CUBE) * LA_HEAD_DIM],
-                         outL, cp);
+                const uint32_t firstRow = d.qRowBase + begin_ + c * LA_BLOCK_CUBE;
+                const uint32_t outRows = LaValidOutRows(tiling_, firstRow, LA_BLOCK_CUBE);
+                if (outRows > 0u) {
+                    LocalTensor<Tout> outL(TPosition::VECCALC, LA_UB_O, LA_BLOCK_CUBE * LA_HEAD_DIM);
+                    DataCopyParams cp;
+                    cp.blockCount = static_cast<uint16_t>(outRows);
+                    cp.blockLen = static_cast<uint16_t>(LA_HEAD_DIM * sizeof(Tout) / 32u);  // 256B
+                    cp.srcStride = 0;
+                    cp.dstStride = outDstStride;
+                    DataCopy(outGm_[d.qBase + (static_cast<uint64_t>(begin_) + c * LA_BLOCK_CUBE) * outRowStride],
+                             outL, cp);
+                }
                 // MTE3 has read the staged 4 KB; the next chunk's cast may overwrite it.
                 SetFlag<HardEvent::MTE3_V>(EV_MTE3_OUT);
                 WaitFlag<HardEvent::MTE3_V>(EV_MTE3_OUT);
@@ -1098,7 +1214,11 @@ private:
         LocalTensor<float> rowm = UbF32Tensor(LA_UB_ROWM, LA_SUB_ROWS * LA_DM_ROW_FLOATS);
         LocalTensor<float> lsum = UbF32Tensor(LA_UB_LSUM, LA_SUB_ROWS * LA_DM_ROW_FLOATS);
         LocalTensor<float> lseL(TPosition::VECCALC, LA_UB_MASK, LA_SUB_ROWS);
-        const uint16_t nRows = static_cast<uint16_t>(nRows_);
+        const uint16_t nRows =
+            static_cast<uint16_t>(LaValidOutRows(tiling_, d.qRowBase + begin_, nRows_));
+        if (nRows == 0u) {
+            return;
+        }
         __local_mem__ float* rowmPtr = UbF32(LA_UB_ROWM);
         __local_mem__ float* lsumPtr = UbF32(LA_UB_LSUM);
         // Device has no scalar logf; compute gm + ln(lsum) with RegBase and
@@ -1122,14 +1242,21 @@ private:
         for (uint16_t r = 0; r < nRows; ++r) {
             lseL.SetValue(r, lsum.GetValue(static_cast<uint32_t>(r) * LA_DM_ROW_FLOATS));
         }
+        // MTE3 blockLen is in 32 B blocks: pad the store to 8 floats. Raw BSND
+        // allocates LSE padded to Align256, so the extra lanes stay in bounds
+        // and belong to rows outside the valid window.
+        const uint16_t nStore = static_cast<uint16_t>((nRows + 7u) / 8u * 8u);
+        for (uint16_t r = nRows; r < nStore; ++r) {
+            lseL.SetValue(r, 0.0f);
+        }
         SetFlag<HardEvent::S_MTE3>(EV_MTE3_LSE);
         WaitFlag<HardEvent::S_MTE3>(EV_MTE3_LSE);
         DataCopyParams cp;
         cp.blockCount = 1;
-        cp.blockLen = static_cast<uint16_t>(nRows * sizeof(float) / 32u);  // 64 x 4B = 256B
+        cp.blockLen = static_cast<uint16_t>(nStore * sizeof(float) / 32u);
         cp.srcStride = 0;
         cp.dstStride = 0;
-        const uint64_t lseRowBase = d.qBase / LA_HEAD_DIM + begin_;
+        const uint64_t lseRowBase = d.lseRowBase + begin_;
         DataCopy(lseGm_[lseRowBase], lseL, cp);
         SetFlag<HardEvent::MTE3_S>(EV_MTE3_LSE);
         WaitFlag<HardEvent::MTE3_S>(EV_MTE3_LSE);
