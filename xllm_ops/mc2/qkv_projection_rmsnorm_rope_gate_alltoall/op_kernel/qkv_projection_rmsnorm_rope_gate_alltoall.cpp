@@ -4,34 +4,16 @@
 #endif
 #include <cstdint>
 
-#ifndef CATLASS_ARCH
-#if (defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510) || \
-    (defined(__CCE_AICORE__) && __CCE_AICORE__ == 310)
-#define CATLASS_ARCH 3510
-#else
-#define CATLASS_ARCH 2201
-#endif
-#endif
-
-#include "kernel_operator.h"
 #include "qkv_projection_rmsnorm_rope_gate_common.h"
-#include "qkv_projection_rmsnorm_rope_gate_stream.h"
+
+// The projection uses the tile constants shared with host tiling above.
+#include "kernel_utils/block/qkv_projection.hpp"
 #include "qkv_a2a_window.h"
 
-#include "catlass/arch/arch.hpp"
-#include "catlass/arch/resource.hpp"
-#include "catlass/gemm/block/block_mmad.hpp"
-#if CATLASS_ARCH != 3510
-#include "catlass/gemm/block/block_mmad_stream.hpp"
-#endif
-#include "catlass/gemm/dispatch_policy.hpp"
-#include "catlass/gemm/gemm_type.hpp"
-#include "catlass/layout/layout.hpp"
-#if CATLASS_ARCH == 3510
-#include "kernel_utils/block/qkv_projection_a5.hpp"
-#endif
-
 namespace {
+using qkvrg::kTileM;
+using qkvrg::kTileN;
+
 struct QkvLaunchParams {
   GM_ADDR x;
   GM_ADDR weight;
@@ -65,8 +47,6 @@ constexpr int32_t kDbgProgress = 256;    // every Vector block: phase markers in
 
 // Rows of one head tile handled by one Vector subcore.
 constexpr int32_t kSubTileRows = 64;
-// Upper bound on the chunks a call is split into.
-constexpr int32_t kMaxChunks = 64;
 // Chunks of the resident plan (see the class comment): the copy-out of a chunk overlaps the
 // multiply-adds of the chunks behind it, so only the last one is copied out after the Cube.
 constexpr int32_t kResidentChunks = 4;
@@ -98,26 +78,9 @@ constexpr int32_t kMaxPlanes = 6;
 // then covers every chunk: nothing else may write into this rank's window slots (not the next
 // call, nor another operator on the same communicator) before every peer has read them.
 
-#if CATLASS_ARCH == 3510
-constexpr int32_t kTileM = qkvrg::kA5TileM;
-#else
-constexpr int32_t kTileM = qkvrg::kA3TileM;
-#endif
-template <int32_t TileM, int32_t TileN, int32_t TileK, bool ReferenceHeads>
+template <bool ReferenceHeads>
 class QkvgCv final {
  public:
-#if CATLASS_ARCH == 3510
-  using ArchTag = Catlass::Arch::Ascend950;
-#else
-  using ArchTag = Catlass::Arch::AtlasA2;
-  using A = Catlass::Gemm::GemmType<bfloat16_t, Catlass::layout::RowMajor>;
-  using B = Catlass::Gemm::GemmType<bfloat16_t, Catlass::layout::ColumnMajor>;
-  using C = Catlass::Gemm::GemmType<bfloat16_t, Catlass::layout::RowMajor>;
-  using L1 = Catlass::GemmShape<TileM, TileN, TileK>;
-  using L0 = Catlass::GemmShape<TileM, TileN, 64>;
-  using Policy = Catlass::Gemm::MmadAtlasA2Pingpong<true>;
-  using Block = Catlass::Gemm::Block::BlockMmad<Policy, L1, L0, A, B, C>;
-#endif
   struct Params {
     GM_ADDR x;
     GM_ADDR w;
@@ -155,7 +118,7 @@ class QkvgCv final {
         launch.weightNz != 0,
     };
     if constexpr (Core == AscendC::AIC) {
-      cube(p);
+      qkva2a::Project(resource_, p);
     }
     if constexpr (Core == AscendC::AIV) {
       vector(p);
@@ -163,213 +126,10 @@ class QkvgCv final {
   }
 
  private:
-  // Match the installed MatMulV2 ShiftBlockAccess pass. The K=6144
-  // reduction contains twelve 512-element outer blocks; odd logical
-  // partitions reverse those blocks, preserving forward order inside each.
-  CATLASS_DEVICE uint32_t native_k_order(const Params& p,
-                                         int32_t row,
-                                         int32_t column) {
-    if (p.k_shift == 0 || p.rows >= 4096) return 0;
-    int32_t index = 0;
-    int32_t extent = 0;
-    bool overlap = false;
-    if (p.rows <= 48) {
-      index = column / 448;
-      extent = 23;
-      overlap = index >= 21;
-    } else if (p.rows == 737 || p.rows == 738) {
-      index = row / 128;
-      extent = 6;
-      overlap = index >= 4;
-    } else if (p.rows == 807 || p.rows == 808) {
-      index = column / 896;
-      extent = 12;
-      overlap = index >= 10;
-    }
-    if (extent < 4 || extent > 25 || overlap) return 0;
-    const uint32_t offset = (12 / (extent / 2)) * ((index / 2) % (extent / 2));
-    return offset | ((index % 2) ? 256U : 0U);
-  }
-
-  // Whether any tile follows the reordered K of the installed MatMulV2 (see native_k_order). Those
-  // tiles keep the ping-pong block, which reproduces that order. It reads the weight row by row,
-  // so a weight in the fractal NZ storage keeps the usual order instead.
-  static CATLASS_DEVICE bool ShiftedK(const Params& p) {
-    return !p.weight_nz && p.k_shift != 0 &&
-           (p.rows <= 48 || p.rows == 737 || p.rows == 738 || p.rows == 807 || p.rows == 808);
-  }
-
-  CATLASS_DEVICE void cube(const Params& p) {
-#if CATLASS_ARCH == 3510
-    if (p.weight_nz) {
-      cube_tiles<TileN, true>(p);
-    } else {
-      cube_tiles<TileN>(p);
-    }
-#else
-    if (ShiftedK(p)) {
-      if (p.rows <= 48) {
-        cube_tiles<64>(p);
-      } else {
-        cube_tiles<128>(p);
-      }
-    } else if (p.weight_nz) {
-      cube_stream<true>(p);
-    } else {
-      cube_stream<false>(p);
-    }
-#endif
-  }
-
-#if CATLASS_ARCH != 3510
-  // Output tiles of kStreamN columns in one stream (BlockMmadStream): A of every K stage is loaded
-  // once for two 128-column accumulators, and the first stages of the next tile are on their way
-  // while the current tile is still being multiplied.
-  // WeightNz: the weight is in the fractal NZ storage, one plain copy per K stage lands it in L1
-  // in the layout of the tile; otherwise it is row-major and every column of a K stage is a
-  // separate 2 * kStreamK-byte run.
-  template <bool WeightNz>
-  CATLASS_DEVICE void cube_stream(const Params& p) {
-    using namespace qkvrg;
-    using Stream = Catlass::Gemm::Block::BlockMmadStream<
-        kStreamStagesA, kStreamStagesB, WeightNz,
-        Catlass::GemmShape<TileM, kStreamN, kStreamK>,
-        Catlass::GemmShape<TileM, kStreamN, 64>, A, B, C>;
-    using StreamTile = typename Stream::Tile;
-    AscendC::GlobalTensor<bfloat16_t> workspace;
-    workspace.SetGlobalBuffer(
-        reinterpret_cast<__gm__ bfloat16_t*>(p.workspace));
-    const Catlass::layout::RowMajor layout_a(p.rows, 6144);
-    const Catlass::layout::ColumnMajor layout_b(6144, p.projection_columns);
-    const Catlass::layout::RowMajor layout_c(TileM, kStreamN);
-    Stream stream(resource_, layout_a, layout_b, 6144);
-    const int32_t core = AscendC::GetBlockIdx();
-    const int32_t core_count = AscendC::GetBlockNum();
-    const int64_t row_tiles = RowTiles(p);
-    const int32_t column_tiles = (p.projection_columns + kStreamN - 1) / kStreamN;
-    const int64_t tasks = row_tiles * column_tiles;
-    int32_t iteration = 0;
-    for (int64_t task = core; task < tasks; task += core_count, ++iteration) {
-      const StreamTile tile = StreamTileOf<StreamTile>(p, task, column_tiles);
-      const int64_t following = task + core_count;
-      StreamTile next{};
-      if (following < tasks) {
-        next = StreamTileOf<StreamTile>(p, following, column_tiles);
-      }
-      stream.Compute(tile, following < tasks, next);
-      const int32_t slot = iteration % 2;
-      // The accumulators go into this tile's slot: wait until both Vector subcores have copied
-      // the tile that was stored there out.
-      AscendC::CrossCoreWaitFlag(2 + slot);
-      stream.Store(tile, workspace[(core * 2 + slot) * TileM * kStreamN], layout_c);
-      AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(slot);
-    }
-    AscendC::CrossCoreWaitFlag(2);
-    AscendC::CrossCoreWaitFlag(3);
-    AscendC::PipeBarrier<PIPE_ALL>();
-  }
-
-  // Output tile `task` of a kStreamN stream: its operands and valid extents.
-  template <class StreamTile>
-  static CATLASS_DEVICE StreamTile StreamTileOf(const Params& p, int64_t task,
-                                                 int32_t column_tiles) {
-    using namespace qkvrg;
-    const int32_t row = static_cast<int32_t>((task / column_tiles) * TileM);
-    const int32_t column = static_cast<int32_t>((task % column_tiles) * kStreamN);
-    StreamTile tile{};
-    tile.a = p.x + static_cast<int64_t>(row) * 6144 * sizeof(bfloat16_t);
-    tile.b = p.w + static_cast<int64_t>(column) * 6144 * sizeof(bfloat16_t);
-    tile.column = column;
-    tile.rows = p.rows - row < TileM ? p.rows - row : TileM;
-    tile.columns = p.projection_columns - column < kStreamN ? p.projection_columns - column
-                                                            : kStreamN;
-    return tile;
-  }
-
-#endif
-
-  // Tiles of the K order of the installed MatMulV2, one 128-column tile per task.
-  template <int32_t ComputeN, bool WeightNz = false>
-  CATLASS_DEVICE void cube_tiles(const Params& p) {
-#if CATLASS_ARCH == 3510
-    qkvrg::QkvProjectionA5<TileM, TileN, TileK, WeightNz> block(resource_);
-    const int32_t weight_cols =
-        (p.q_heads + 2 * p.kv_heads) * qkvrg::kHeadDim + p.q_heads;
-#else
-    using NativeL1 = Catlass::GemmShape<TileM, ComputeN, TileK>;
-    using NativeL0 = Catlass::GemmShape<TileM, ComputeN, 64>;
-    using NativeBlock =
-        Catlass::Gemm::Block::BlockMmad<Policy, NativeL1, NativeL0, A, B, C>;
-    NativeBlock block(resource_);
-#endif
-    AscendC::GlobalTensor<bfloat16_t> x, w, workspace;
-    x.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(p.x));
-    w.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(p.w));
-    workspace.SetGlobalBuffer(
-        reinterpret_cast<__gm__ bfloat16_t*>(p.workspace));
-    const int32_t core = AscendC::GetBlockIdx();
-    const int32_t core_count = AscendC::GetBlockNum();
-    const int64_t row_tiles = RowTiles(p);
-    const int32_t column_tiles = (p.projection_columns + TileN - 1) / TileN;
-#if CATLASS_ARCH != 3510
-    const Catlass::layout::RowMajor layout_a(p.rows, 6144);
-    const Catlass::layout::ColumnMajor layout_b(6144, p.projection_columns);
-    const Catlass::layout::RowMajor layout_c(TileM, TileN);
-#endif
-    int32_t iteration = 0;
-    for (int64_t task = core; task < row_tiles * column_tiles;
-         task += core_count, ++iteration) {
-#if CATLASS_ARCH == 3510
-      const int64_t tile_index =
-          qkvrg::projection_task(task, row_tiles, column_tiles);
-#else
-      const int64_t tile_index = task;
-#endif
-      const int32_t row =
-          static_cast<int32_t>((tile_index / column_tiles) * TileM);
-      const int32_t column =
-          static_cast<int32_t>((tile_index % column_tiles) * TileN);
-      const int32_t valid_rows = (p.rows - row < TileM ? p.rows - row : TileM);
-      const int32_t slot = iteration % 2;
-      AscendC::CrossCoreWaitFlag(2 + slot);
-      // The two 64-column Cube tiles are internal to this same mixed kernel.
-      // They rejoin the original 128-column head before its Vector RMS/RoPE.
-      for (int32_t inner = 0; inner < TileN; inner += ComputeN) {
-        const int32_t start_column = column + inner;
-        if (start_column >= p.projection_columns) break;
-        const int32_t valid_cols = (p.projection_columns - start_column < ComputeN
-                                        ? p.projection_columns - start_column
-                                        : ComputeN);
-#if CATLASS_ARCH == 3510
-        block(x[static_cast<int64_t>(row) * qkvrg::kHiddenSize],
-              w,
-              workspace[(core * 2 + slot) * TileM * TileN + inner],
-              valid_rows,
-              valid_cols,
-              weight_cols,
-              start_column);
-#else
-        block(x[static_cast<int64_t>(row) * 6144],
-              layout_a,
-              w[static_cast<int64_t>(start_column) * 6144],
-              layout_b,
-              workspace[(core * 2 + slot) * TileM * TileN + inner],
-              layout_c,
-              Catlass::GemmCoord(valid_rows, valid_cols, 6144),
-              native_k_order(p, row, start_column));
-#endif
-      }
-      AscendC::CrossCoreSetFlag<0x2, PIPE_FIX>(slot);
-    }
-    AscendC::CrossCoreWaitFlag(2);
-    AscendC::CrossCoreWaitFlag(3);
-    AscendC::PipeBarrier<PIPE_ALL>();
-  }
-
   // ---- all-to-all bookkeeping (Vector side only) ----
 
   static CATLASS_DEVICE int64_t RowTiles(const Params& p) {
-    return p.rows / TileM + (p.rows % TileM != 0);
+    return p.rows / kTileM + (p.rows % kTileM != 0);
   }
 
   // Heads this rank keeps after the all-to-all, i.e. per peer and plane.
@@ -381,45 +141,23 @@ class QkvgCv final {
     return static_cast<int64_t>(QueryLocal(p) + 2 * KvLocal(p)) * 128 * sizeof(bfloat16_t);
   }
 
-  // Chunks contain whole row tiles. A5 swizzles tasks within each row group,
-  // so only the last chunk may end with a partial group.
-  // A peer's slot is indexed by its rank (see StoreHead), so the range covers
-  // world-size slots although this rank's own slot stays unused. Returns 0 when
-  // even kMaxChunks chunks do not fit. The caller checks for this before
-  // writing any data.
+  // Slots are indexed by peer rank, including the unused self slot.
   CATLASS_DEVICE int32_t PlanChunks(const Params& p) {
-#if CATLASS_ARCH == 3510
-    const int64_t tiles = RowTiles(p);
     const int64_t slot_bytes =
-        static_cast<int64_t>(p.world) * TileM * SlotRowBytes(p);
-    const int64_t limit = window_.capacity() / slot_bytes;
-    const int64_t per_chunk =
-        limit >= tiles ? tiles : limit / qkvrg::kRowGroup * qkvrg::kRowGroup;
-    if (per_chunk == 0 || tiles > kMaxChunks * per_chunk) return 0;
-    tiles_per_chunk_ = static_cast<int32_t>(per_chunk);
-    return static_cast<int32_t>((tiles + per_chunk - 1) / per_chunk);
-#else
-    const int64_t tiles = RowTiles(p);
-    const int64_t capacity = static_cast<int64_t>(window_.capacity());
-    for (int32_t chunks = 1; chunks <= kMaxChunks; ++chunks) {
-      const int64_t largest = (tiles + chunks - 1) / chunks * TileM;
-      if (static_cast<int64_t>(p.world) * largest * SlotRowBytes(p) <= capacity) {
-        return chunks;
-      }
-    }
-    return 0;
-#endif
+        static_cast<int64_t>(p.world) * kTileM * SlotRowBytes(p);
+    return qkva2a::PlanChunks(
+        RowTiles(p), window_.capacity(), slot_bytes, tiles_per_chunk_);
   }
 
   CATLASS_DEVICE int32_t ChunkRow0(int32_t chunk) const {
-    return chunk * tiles_per_chunk_ * TileM;
+    return chunk * tiles_per_chunk_ * kTileM;
   }
 
   // Rows of chunk `chunk`; the last tile of the last chunk may be partial.
   CATLASS_DEVICE int32_t ChunkRows(const Params& p, int32_t chunk) const {
     const int64_t limit = static_cast<int64_t>(chunk + 1) * tiles_per_chunk_;
     const int64_t end_tile = limit < RowTiles(p) ? limit : RowTiles(p);
-    const int64_t end = end_tile * TileM;
+    const int64_t end = end_tile * kTileM;
     return static_cast<int32_t>((end < p.rows ? end : p.rows) - ChunkRow0(chunk));
   }
 
@@ -434,7 +172,8 @@ class QkvgCv final {
   // peer whose chunks this block copies out.
   CATLASS_DEVICE bool PlanResident(const Params& p) {
     const int64_t tiles = RowTiles(p);
-    if (static_cast<int64_t>(p.world) * tiles * TileM * SlotRowBytes(p) > window_.capacity()) {
+    if (static_cast<int64_t>(p.world) * tiles * kTileM * SlotRowBytes(p) >
+        window_.capacity()) {
       return false;
     }
     chunk_count_ = tiles < kResidentChunks ? static_cast<int32_t>(tiles) : kResidentChunks;
@@ -700,15 +439,12 @@ class QkvgCv final {
 
   CATLASS_DEVICE void vector(const Params& p) {
     using namespace qkvrg;
-    constexpr int32_t half_rows = TileM / 2;
-    // Columns of one Cube tile: kStreamN when the Cube streams (its accumulators of 128 columns
-    // lie side by side in the workspace tile and in UB), otherwise TileN.
-#if CATLASS_ARCH == 3510
-    constexpr int32_t tile_n = TileN;
-#else
-    const int32_t tile_n = ShiftedK(p) ? TileN : kStreamN;
-#endif
-    const int32_t parts = tile_n / TileN;
+    constexpr int32_t half_rows = kTileM / 2;
+    // Columns of one Cube tile: kStreamN when the Cube streams (its
+    // accumulators of 128 columns lie side by side in the workspace tile and in
+    // UB), otherwise kTileN.
+    const int32_t tile_n = qkva2a::TileColumns(p);
+    const int32_t parts = tile_n / kTileN;
     auto tile = resource_.ubBuf.template GetBufferByByte<bfloat16_t>(0);
     const int32_t tile_bytes = half_rows * tile_n * sizeof(bfloat16_t);
     auto value = resource_.ubBuf.template GetBufferByByte<float>(tile_bytes);
@@ -745,23 +481,16 @@ class QkvgCv final {
     rank_ = comm_ ? window_.rank() : 0;
     chunk_count_ = comm_ ? PlanChunks(p) : 0;
     if (chunk_count_ == 0) {
-#if CATLASS_ARCH == 3510
-      // Invalid A5 windows must not leave a partially populated output.
-      AscendC::Trap();
-      return;
-#else
-      // Keep the existing A3 local-only behavior for an unusable window.
+      if (!qkva2a::UseLocalFallback()) {
+        return;
+      }
       comm_ = false;
       rank_ = 0;
       chunk_count_ = 1;
       tiles_per_chunk_ = static_cast<int32_t>(row_tiles);
-    } else {
-      tiles_per_chunk_ = static_cast<int32_t>((row_tiles + chunk_count_ - 1) / chunk_count_);
-#endif
     }
-#if CATLASS_ARCH != 3510
-    resident_ = comm_ && kResidentPlan && PlanResident(p);
-#endif
+    resident_ =
+        qkva2a::kSupportsResident && comm_ && kResidentPlan && PlanResident(p);
     if ((p.dbg_flags & kDbgDumpContext) != 0 && AscendC::GetBlockIdx() == 0) {
       window_.DumpContext(p.gate);
     }
@@ -781,14 +510,10 @@ class QkvgCv final {
         }
         ++chunk_;
       }
-#if CATLASS_ARCH == 3510
       const int64_t tile_index =
           qkvrg::projection_task(task, row_tiles, column_tiles);
-#else
-      const int64_t tile_index = task;
-#endif
       const int32_t row =
-          static_cast<int32_t>((tile_index / column_tiles) * TileM) +
+          static_cast<int32_t>((tile_index / column_tiles) * kTileM) +
           subcore * half_rows;
       const int32_t tile_column =
           static_cast<int32_t>((tile_index % column_tiles) * tile_n);
@@ -809,22 +534,22 @@ class QkvgCv final {
       AscendC::PipeBarrier<PIPE_ALL>();
       // Every 128-column part of the Cube tile gets its own place in UB.
       for (int32_t part = 0; part < parts; ++part) {
-        const int32_t column = tile_column + part * TileN;
+        const int32_t column = tile_column + part * kTileN;
         if (valid_rows <= 0 || column >= p.projection_columns) {
           continue;
         }
         // The Cube writes rows tile_n wide: a part starts at its column of the row.
-        const int64_t offset =
-            (core * 2 + slot) * TileM * tile_n + subcore * half_rows * tile_n +
-            part * TileN;
-        const int32_t width = column >= gate_start ? p.q_heads : TileN;
+        const int64_t offset = (core * 2 + slot) * kTileM * tile_n +
+                               subcore * half_rows * tile_n + part * kTileN;
+        const int32_t width = column >= gate_start ? p.q_heads : kTileN;
         if (width % block_elements == 0) {
           const AscendC::DataCopyParams copy{
               static_cast<uint16_t>(valid_rows),
               static_cast<uint16_t>(width / block_elements),
               static_cast<uint16_t>((tile_n - width) / block_elements),
               0};
-          AscendC::DataCopy(tile[part * half_rows * TileN], workspace[offset], copy);
+          AscendC::DataCopy(
+              tile[part * half_rows * kTileN], workspace[offset], copy);
         } else {
           // GM rows are tile_n wide. In UB, each gate row occupies just
           // its actual width rounded up to one 32-byte DMA alignment.
@@ -836,7 +561,8 @@ class QkvgCv final {
               0};
           const AscendC::DataCopyPadExtParams<bfloat16_t> pad{
               true, 0, static_cast<uint8_t>(gate_stride - width), 0};
-          AscendC::DataCopyPad(tile[part * half_rows * TileN], workspace[offset], copy, pad);
+          AscendC::DataCopyPad(
+              tile[part * half_rows * kTileN], workspace[offset], copy, pad);
         }
       }
       AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
@@ -844,11 +570,11 @@ class QkvgCv final {
       // Release only after both Vector subcores have copied their rows.
       AscendC::CrossCoreSetFlag<0x2, PIPE_MTE2>(2 + slot);
       for (int32_t part = 0; part < parts; ++part) {
-        const int32_t column = tile_column + part * TileN;
+        const int32_t column = tile_column + part * kTileN;
         if (valid_rows <= 0 || column >= p.projection_columns) {
           continue;
         }
-        const auto head = tile[part * half_rows * TileN];
+        const auto head = tile[part * half_rows * kTileN];
         if (column < gate_start) {
           const int32_t kv_column = column / 128 - p.q_heads;
           if (column < p.q_heads * 128 || kv_column % 2 == 0) {
@@ -908,200 +634,43 @@ class QkvgCv final {
       window_.DumpCallInfo(p.gate);
     }
   }
-  // Batch 32 rows: reduce and broadcast entirely on Vector, with no scalar
-  // GetValue rendezvous. Only sample boundaries split the final DMA stores.
+  struct HeadStore {
+    QkvgCv& kernel;
+    const Params& p;
+    bool is_query;
+    int32_t head;
+
+    CATLASS_DEVICE void operator()(
+        const AscendC::LocalTensor<bfloat16_t>& output,
+        int32_t begin,
+        int32_t count) const {
+      kernel.StoreHead(p,
+                       is_query ? HeadKind::kQuery : HeadKind::kKey,
+                       head,
+                       output,
+                       begin,
+                       count);
+    }
+  };
+
   CATLASS_DEVICE void prepare_head(const Params& p,
                                    const AscendC::LocalTensor<bfloat16_t>& tile,
                                    int32_t row,
                                    int32_t rows,
                                    int32_t column) {
-#if CATLASS_ARCH == 3510
     const bool is_query = column < p.q_heads * 128;
     const int32_t head =
         is_query ? column / 128 : (column / 128 - p.q_heads) / 2;
-    auto output = qkvrg::prepare_a5<TileM / 2>(
-        resource_, tile, p.freqs, is_query ? p.qw : p.kw, row, rows);
-    StoreHead(p,
-              is_query ? HeadKind::kQuery : HeadKind::kKey,
-              head,
-              output,
-              row,
-              rows);
-#else
-    constexpr int32_t batch = 32;
-    constexpr int32_t count = batch * 128;
-    constexpr int32_t plane = batch * 64;
-    constexpr int32_t base = 32768;
-    auto value = resource_.ubBuf.template GetBufferByByte<float>(base);
-    auto squares =
-        resource_.ubBuf.template GetBufferByByte<float>(base + 16384);
-    auto frequency =
-        resource_.ubBuf.template GetBufferByByte<float>(base + 32768);
-    auto frequency_bf16 =
-        resource_.ubBuf.template GetBufferByByte<bfloat16_t>(base + 49152);
-    auto normalized =
-        resource_.ubBuf.template GetBufferByByte<bfloat16_t>(base + 57344);
-    auto products =
-        resource_.ubBuf.template GetBufferByByte<float>(base + 65536);
-    auto rounded =
-        resource_.ubBuf.template GetBufferByByte<bfloat16_t>(base + 98304);
-    auto output =
-        resource_.ubBuf.template GetBufferByByte<bfloat16_t>(base + 114688);
-    auto weight_bf16 =
-        resource_.ubBuf.template GetBufferByByte<bfloat16_t>(base + 122880);
-    auto weight =
-        resource_.ubBuf.template GetBufferByByte<float>(base + 123136);
-    auto sum = resource_.ubBuf.template GetBufferByByte<float>(base + 123648);
-    auto ones = resource_.ubBuf.template GetBufferByByte<float>(base + 123904);
-    auto inverse =
-        resource_.ubBuf.template GetBufferByByte<float>(base + 124160);
-    AscendC::GlobalTensor<bfloat16_t> weights;
-    weights.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t*>(
-        column < p.q_heads * 128 ? p.qw : p.kw));
-    AscendC::GlobalTensor<float> frequencies;
-    frequencies.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(p.freqs));
-    AscendC::DataCopy(weight_bf16, weights, 128);
-    AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-    AscendC::Cast(weight, weight_bf16, AscendC::RoundMode::CAST_NONE, 128);
-    AscendC::Duplicate(ones, 1.0f, 64);
-    AscendC::PipeBarrier<PIPE_V>();
-    for (int32_t local_row = 0; local_row < rows; local_row += batch) {
-      AscendC::PipeBarrier<PIPE_ALL>();
-      const int32_t active =
-          rows - local_row < batch ? rows - local_row : batch;
-      AscendC::DataCopy(
-          frequency,
-          frequencies[static_cast<int64_t>(row + local_row) * 128],
-          active * 128);
-      AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-      AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(EVENT_ID0);
-      AscendC::Duplicate(value, 0.0f, count);
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Cast(value,
-                    tile[local_row * 128],
-                    AscendC::RoundMode::CAST_NONE,
-                    active * 128);
-      AscendC::Cast(
-          frequency_bf16, frequency, AscendC::RoundMode::CAST_RINT, count);
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Cast(
-          frequency, frequency_bf16, AscendC::RoundMode::CAST_NONE, count);
-      AscendC::Mul(squares, value, value, count);
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Add<float, true>(
-          squares,
-          squares,
-          squares[64],
-          static_cast<uint64_t>(64),
-          batch,
-          AscendC::BinaryRepeatParams(1, 1, 1, 16, 16, 16));
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::WholeReduceSum<float, true>(
-          sum, squares, static_cast<uint64_t>(64), batch, 1, 1, 16);
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Muls(sum, sum, 1.0f / 128, batch);
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Adds(sum, sum, 1e-6f, batch);
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Sqrt(sum, sum, batch);
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Div(sum, ones, sum, batch);
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Brcb(inverse, sum, 4, AscendC::BrcbRepeatParams(1, 8));
-      AscendC::PipeBarrier<PIPE_V>();
-      // Four groups of eight rows, each row's reciprocal repeated in a block.
-      for (int32_t group = 0; group < batch; group += 8) {
-        AscendC::Mul<float, true>(
-            value[group * 128],
-            value[group * 128],
-            inverse[group * 8],
-            static_cast<uint64_t>(64),
-            16,
-            AscendC::BinaryRepeatParams(16, 16, 1, 1, 1, 0));
-      }
-      AscendC::PipeBarrier<PIPE_V>();
-      for (int32_t half = 0; half < 2; ++half) {
-        AscendC::Mul<float, true>(
-            value[half * 64],
-            value[half * 64],
-            weight[half * 64],
-            static_cast<uint64_t>(64),
-            batch,
-            AscendC::BinaryRepeatParams(1, 1, 1, 16, 16, 0));
-      }
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Cast(normalized, value, AscendC::RoundMode::CAST_RINT, count);
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Cast(value, normalized, AscendC::RoundMode::CAST_NONE, count);
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Mul<float, true>(
-          products,
-          value,
-          frequency,
-          static_cast<uint64_t>(64),
-          batch,
-          AscendC::BinaryRepeatParams(1, 1, 1, 8, 16, 16));
-      AscendC::Mul<float, true>(
-          products[plane],
-          value[64],
-          frequency[64],
-          static_cast<uint64_t>(64),
-          batch,
-          AscendC::BinaryRepeatParams(1, 1, 1, 8, 16, 16));
-      AscendC::Mul<float, true>(
-          products[2 * plane],
-          value[64],
-          frequency,
-          static_cast<uint64_t>(64),
-          batch,
-          AscendC::BinaryRepeatParams(1, 1, 1, 8, 16, 16));
-      AscendC::Mul<float, true>(
-          products[3 * plane],
-          value,
-          frequency[64],
-          static_cast<uint64_t>(64),
-          batch,
-          AscendC::BinaryRepeatParams(1, 1, 1, 8, 16, 16));
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Cast(
-          rounded, products, AscendC::RoundMode::CAST_RINT, 4 * plane);
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Cast(
-          products, rounded, AscendC::RoundMode::CAST_NONE, 4 * plane);
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Sub(products, products, products[plane], plane);
-      AscendC::Add(
-          products[plane], products[2 * plane], products[3 * plane], plane);
-      AscendC::PipeBarrier<PIPE_V>();
-      AscendC::Cast<bfloat16_t, float, true>(
-          output,
-          products,
-          AscendC::RoundMode::CAST_RINT,
-          static_cast<uint64_t>(64),
-          batch,
-          AscendC::UnaryRepeatParams(1, 1, 8, 8));
-      AscendC::Cast<bfloat16_t, float, true>(
-          output[64],
-          products[plane],
-          AscendC::RoundMode::CAST_RINT,
-          static_cast<uint64_t>(64),
-          batch,
-          AscendC::UnaryRepeatParams(1, 1, 8, 8));
-      AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-      AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(EVENT_ID0);
-      const bool is_query = column < p.q_heads * 128;
-      StoreHead(p,
-                is_query ? HeadKind::kQuery : HeadKind::kKey,
-                is_query ? column / 128 : (column / 128 - p.q_heads) / 2,
-                output,
-                row + local_row,
-                active);
-    }
-#endif
+    qkvrg::prepare_head<kTileM / 2>(resource_,
+                                    tile,
+                                    p.freqs,
+                                    is_query ? p.qw : p.kw,
+                                    row,
+                                    rows,
+                                    HeadStore{*this, p, is_query, head});
     AscendC::PipeBarrier<PIPE_ALL>();
   }
-  Catlass::Arch::Resource<ArchTag> resource_;
+  qkvrg::ProjectionResource resource_;
   qkva2a::Window window_;
   // All-to-all state of this Vector block, set at the start of vector().
   bool comm_ = false;
@@ -1135,11 +704,11 @@ extern "C" __global__ __aicore__ void qkv_projection_rmsnorm_rope_gate_alltoall(
     // Preserve fixed strides and the aligned gate transfer for the common
     // 48Q/16KV shape, with a separate dynamic instantiation for other heads.
     if (data.columns == kReferenceColumns) {
-        QkvgCv<kTileM, kTileN, kTileK, true> kernel;
-        kernel(params);
+      QkvgCv<true> kernel;
+      kernel(params);
     } else {
-        QkvgCv<kTileM, kTileN, kTileK, false> kernel;
-        kernel(params);
+      QkvgCv<false> kernel;
+      kernel(params);
     }
 }
 
