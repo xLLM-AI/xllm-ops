@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-pytest test for alltoall_gate_matmul_rmsnorm_gate_add (xllm-ops mc2, Ascend 910_93):
+pytest test for alltoall_gate_matmul_rmsnorm_gate_add (xllm-ops mc2, A3 and A5):
     y      = (alltoall(x1) * gate) @ x2
     h      = residual + rmsnorm(y) * gate_table[ids]
     ffn_in = rmsnorm(h) * (1 + scale[ids]) + shift[ids]
-i.e. alltoall_gate_matmul fused with the post-attention normalisation of joyo v2, on the window
-direct-write communicator (XLLM_A2AMM_WINCOMM=1).
+A3 uses window communication. On A5, pair XLLM_A2AMM_A5_COMM=ai_cpu with
+HCCL_OP_EXPANSION_MODE=AI_CPU, or ccu with CCU_SCHED. Use WORLD_SIZE=8 and
+A2AMM_ROWS=15098 or 30324 for the graded pipeline. A5 checks both x2 layouts.
 
 Checks on every rank:
   1. y against the fp32 matmul of the same bf16 A.
@@ -15,7 +16,7 @@ Checks on every rank:
   3. Two calls give bit-identical results.
   4. Output buffers poisoned with NaN before the first call are completely overwritten (the normalisation
      of the previous task runs while the matmul of the current task is still writing y).
-  5. The default graded task table (XLLM_A2AMM_TASKS unset) and the equal-task split (XLLM_A2AMM_TASKS=0)
+  5. On A3 the default graded task table (XLLM_A2AMM_TASKS unset) and equal split (XLLM_A2AMM_TASKS=0)
      give bit-identical results.
 
 Dependencies: custom_ops_lib (built from RegisterOps.cpp), the operator package on the library path
@@ -30,8 +31,6 @@ import torch_npu
 from mc2_alltoall_test_utils import HEAD_DIM, HEADS_PER_RANK, DTYPE, TABLE_ROWS, Mc2AlltoallTestBase, \
     run_ranks, world_size_for_test
 
-os.environ.setdefault("XLLM_A2AMM_WINCOMM", "1")
-
 ROWS = int(os.environ.get("A2AMM_ROWS", "7827"))   # rows per rank after the all-to-all (single-sample shape)
 N = int(os.environ.get("A2AMM_N", "6144"))         # columns of x2 / y / h / ffn_in
 EPSILON = 1e-6
@@ -39,7 +38,13 @@ EPSILON = 1e-6
 
 class AlltoallGateMatmulRmsnormGateAddRunner(Mc2AlltoallTestBase):
     def run(self) -> bool:
-        x1, x2, x2t, gate, wg = self.make_inputs(ROWS, N)
+        is_a5 = "950" in torch_npu.npu.get_device_name(self.rank)
+        if is_a5:
+            assert self.world_size in (2, 4, 8, 16)
+        else:
+            os.environ.setdefault("XLLM_A2AMM_WINCOMM", "1")
+        heads = 48 // self.world_size if is_a5 else HEADS_PER_RANK
+        x1, x2, x2t, gate, wg = self.make_inputs(ROWS, N, heads)
         torch.manual_seed(4321)
         residual = (torch.randn(ROWS, N, dtype=torch.float32) * 0.5).to(DTYPE).npu()
         norm_w = (1.0 + 0.1 * torch.randn(N, dtype=torch.float32)).to(DTYPE).npu()
@@ -55,10 +60,10 @@ class AlltoallGateMatmulRmsnormGateAddRunner(Mc2AlltoallTestBase):
         torch_npu.npu.set_device(self.rank)
         import custom_ops_lib
 
-        def run_op(y, h, ffn_in):
+        def run_op(y, h, ffn_in, transpose=True):
             custom_ops_lib.alltoall_gate_matmul_rmsnorm_gate_add(
-                x1, x2t, gate, residual, norm_w, gate_table, next_w, scale, shift, ids,
-                self.hcom, True, HEADS_PER_RANK, HEAD_DIM, EPSILON, y, h, ffn_in)
+                x1, x2t if transpose else x2, gate, residual, norm_w, gate_table, next_w, scale, shift, ids,
+                self.hcom, transpose, heads, HEAD_DIM, EPSILON, y, h, ffn_in)
             torch.npu.synchronize()
 
         y = self.empty(ROWS, N)
@@ -96,6 +101,14 @@ class AlltoallGateMatmulRmsnormGateAddRunner(Mc2AlltoallTestBase):
         assert torch.equal(y, y2) and torch.equal(h, h2) and torch.equal(ffn_in, f2), \
             "two calls gave different results"
 
+        if is_a5:
+            # A non-square output also exercises the weight stride and partial N tiles.
+            for t in (y2, h2, f2):
+                t.fill_(float("nan"))
+            run_op(y2, h2, f2, transpose=False)
+            assert torch.equal(y, y2) and torch.equal(h, h2) and torch.equal(ffn_in, f2), \
+                "weight layouts gave different results"
+            return True
         # 4. default task table against the equal-task split
         os.environ["XLLM_A2AMM_TASKS"] = "0"
         try:
@@ -143,7 +156,7 @@ def worker(rank: int, world_size: int, port: int, queue):
 def test_alltoall_gate_matmul_rmsnorm_gate_add_kernel():
     world_size = world_size_for_test()
     assert world_size >= 2, "the operator needs at least 2 ranks"
-    results = run_ranks(worker, world_size)
+    results = run_ranks(worker, world_size, timeout=300)
     failures = [r for r in results if r is not True]
     assert not failures, f"{len(failures)} rank(s) failed, first error: {failures[0] if failures else ''}"
 

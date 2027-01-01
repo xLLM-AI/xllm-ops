@@ -240,6 +240,16 @@ bool XllmWindowCommEnabled()
     const bool planOff = (aivPlanEnv != nullptr && aivPlanEnv[0] == '0');
     return !off && !planOff;
 }
+
+static const char* GetCommMode() {
+  if (GetCurrentPlatformInfo().GetCurNpuArch() == NpuArch::DAV_3510) {
+    const char* mode = getenv("XLLM_A2AMM_A5_COMM");
+    if (mode != nullptr && mode[0] != '\0') {
+      return mode;
+    }
+  }
+  return "ai_cpu";
+}
 } // namespace
 
 extern "C" void __attribute__((weak)) NnopbaseSetHcclServerType(void* executor, NnopbaseHcclServerType sType);
@@ -276,16 +286,20 @@ extern "C" aclnnStatus InnerAlltoallGateMatmulRmsnormGateAddGetWorkspaceSize(
     int64_t x1QuantDtype = GE_UNDEFINED;
     int64_t commQuantDtype = GE_UNDEFINED;
     int64_t groupSize = 0;
-    char* str_commMode = const_cast<char*>("ai_cpu");
+    const char* commMode = GetCommMode();
+    char* str_commMode = const_cast<char*>(commMode);
     bool all2AllOutFlag = false;
-    // xllm-ops routeB：窗口直写通信向 L0 传 "aiv" 计划（无 AICPU server 任务配对）。
-    if (XllmWindowCommEnabled()) {
-        str_commMode = const_cast<char*>("aiv");
+    // xllm-ops routeB：窗口直写通信向 L0 传 "aiv" 计划（无 AICPU server
+    // 任务配对）。
+    if (GetCurrentPlatformInfo().GetSocVersion() == SocVersion::ASCEND910_93 &&
+        XllmWindowCommEnabled()) {
+      str_commMode = const_cast<char*>("aiv");
     }
     OP_LOGD("AlltoallGateMatmulRmsnormGateAdd commmode is . %s", str_commMode);
 
     uint8_t commModeEnum = 0;
-    aclnnStatus checkCommModeRet = CheckAndHandleCommMode("alltoall_gate_matmul_rmsnorm_gate_add", group, "ai_cpu", commModeEnum);
+    aclnnStatus checkCommModeRet = CheckAndHandleCommMode(
+        "alltoall_gate_matmul_rmsnorm_gate_add", group, commMode, commModeEnum);
     CHECK_RET(checkCommModeRet == ACLNN_SUCCESS, checkCommModeRet);
 
     // 输入 x1, x2, bias, x1_scale, x2_scale, comm_scale, x1_offset, x2_offset, gate, residual, norm_weight, gate_table,
@@ -443,13 +457,22 @@ extern "C" aclnnStatus aclnnAlltoallGateMatmulRmsnormGateAddGetWorkspaceSize(
     // 2. x1 / x2 / y 沿用 AlltoallGateMatmul 的全部规则
     aclnnStatus checkX2Ret = CheckX2Valid("alltoall_gate_matmul_rmsnorm_gate_add", x2);
     CHECK_RET(checkX2Ret == ACLNN_SUCCESS, checkX2Ret);
-    // 只支持 A3，A3 上 x2 必须连续
+    // Both architectures require a contiguous weight.
     OP_API_CHECK(!MC2Aclnn::IsTensorContiguous(x2), {
-        OP_LOGE(ACLNN_ERR_PARAM_INVALID, "The x2 must be contiguous, but it is non-contiguous.");
-        return ACLNN_ERR_PARAM_INVALID;
+      OP_LOGE(ACLNN_ERR_PARAM_INVALID,
+              "The x2 must be contiguous, but it is non-contiguous.");
+      return ACLNN_ERR_PARAM_INVALID;
     });
-    aclnnStatus retParam = CheckAndHandleParams(x1, x2, nullptr, alltoAllAxesOptional, group, "ai_cpu", false,
-                                                transposeX2, y, nullptr);
+    aclnnStatus retParam = CheckAndHandleParams(x1,
+                                                x2,
+                                                nullptr,
+                                                alltoAllAxesOptional,
+                                                group,
+                                                GetCommMode(),
+                                                false,
+                                                transposeX2,
+                                                y,
+                                                nullptr);
     CHECK_RET(retParam == ACLNN_SUCCESS, retParam);
 
     return InnerAlltoallGateMatmulRmsnormGateAddGetWorkspaceSize(
@@ -467,9 +490,19 @@ extern "C" aclnnStatus aclnnAlltoallGateMatmulRmsnormGateAdd(void* workspace, ui
             NnopbaseSetHcclServerType(executor, XllmWindowCommEnabled()
                 ? NnopbaseHcclServerType::NNOPBASE_HCCL_SERVER_TYPE_MTE
                 : NnopbaseHcclServerType::NNOPBASE_HCCL_SERVER_TYPE_AICPU);
+        } else if (GetCurrentPlatformInfo().GetCurNpuArch() ==
+                   NpuArch::DAV_3510) {
+          const auto mode =
+              reinterpret_cast<uintptr_t>(NnopbaseGetUserHandle(executor));
+          NnopbaseSetHcclServerType(
+              executor,
+              mode == Mc2Comm::COMM_MODE_CCU
+                  ? NnopbaseHcclServerType::NNOPBASE_HCCL_SERVER_TYPE_CCU
+                  : NnopbaseHcclServerType::NNOPBASE_HCCL_SERVER_TYPE_AICPU);
         } else {
-            OP_LOGE(ACLNN_ERR_PARAM_INVALID, "aclnnAlltoallGateMatmulRmsnormGateAdd only supports Ascend910_93.");
-            return ACLNN_ERR_PARAM_INVALID;
+          OP_LOGE(ACLNN_ERR_PARAM_INVALID,
+                  "aclnnAlltoallGateMatmulRmsnormGateAdd requires A3 or A5.");
+          return ACLNN_ERR_PARAM_INVALID;
         }
     }
     aclnnStatus ret = aclnnInnerAlltoallGateMatmulRmsnormGateAdd(workspace, workspaceSize, executor, stream);

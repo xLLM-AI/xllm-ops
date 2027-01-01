@@ -9,7 +9,6 @@
  * 只支持 A3（ascend910_93）、非量化、bf16（模型使用的数据类型）。
  */
 #include <register/op_def_registry.h>
-#include "common/include/op_host/op_const_def_transformer.h"
 
 namespace ops {
 class AlltoallGateMatmulRmsnormGateAdd : public OpDef {
@@ -255,6 +254,7 @@ public:
             .ExtendCfgInfo("multiKernelSupportDynamicGraph.value", "multi_kernel")
             .ExtendCfgInfo("opFile.value", "alltoall_gate_matmul_rmsnorm_gate_add");
         this->AICore().AddConfig("ascend910_93", aicoreConfig_910_93);
+        this->AICore().AddConfig("ascend950", aicoreConfig_910_93);
         this->MC2().HcclGroup("group");
     }
 };
